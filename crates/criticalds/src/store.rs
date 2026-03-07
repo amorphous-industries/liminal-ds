@@ -9,7 +9,8 @@ use crate::error::CriticalDsError;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, SystemMetadata};
 use crate::object_key::{
-    data_key, metadata_key, object_key, objects_prefix, validate_item_name, ParsedObjectKey,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name,
+    ParsedObjectKey,
 };
 use crate::timestamp::CdsTimestamp;
 
@@ -422,10 +423,37 @@ impl Store {
         Ok(results)
     }
 
-    /// Writes a deletion marker for the latest version of `name`.
+    /// Writes a deletion marker for `name` to the last layer.
     ///
-    /// Returns the `SystemMetadata` of the version that was marked deleted.
-    pub async fn delete(&self, name: &str) -> Result<SystemMetadata, CriticalDsError> {
-        todo!()
+    /// The marker is written as `objects/{name}.{version}.DELETED` where `version`
+    /// is a freshly generated CDS timestamp. Subsequent reads and listings will
+    /// treat the item as deleted.
+    pub async fn delete(&self, name: &str) -> Result<(), CriticalDsError> {
+        validate_item_name(name)?;
+
+        let layer = self
+            .layers
+            .last()
+            .ok_or_else(|| CriticalDsError::S3("no layers configured".to_string()))?;
+
+        let (bucket, _) = layer
+            .bucket_and_prefix()
+            .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+        let bucket = bucket.to_string();
+
+        let version = CdsTimestamp::now();
+        let del_key = deletion_key(name, &version);
+        let full_key = layer.full_key(&del_key);
+
+        self.client
+            .put_object()
+            .bucket(&bucket)
+            .key(full_key)
+            .body(ByteStream::from(Bytes::new()))
+            .send()
+            .await
+            .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+
+        Ok(())
     }
 }

@@ -77,4 +77,4 @@ The store should support "layering":
 - `get(version?: CDS timestamp)` -> data, metadata
 - `list(prefix?: string)` -> metadata — lists all versions of all items under an optional name prefix, sorted lexicographically by name then version. Deletion markers are included. Callers that want only the latest version per item must do the reduction client-side.
 - `list_versions(name: string)` -> [metadata] — returns all versions of a single named item in ascending version order, including deletion markers.
-- `delete` -> metadata
+- `delete` -> ()
