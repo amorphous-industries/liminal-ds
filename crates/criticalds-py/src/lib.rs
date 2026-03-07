@@ -4,7 +4,7 @@ use criticalds_core::CriticalDS;
 
 /// Python wrapper around `criticalds::CriticalDS`.
 #[pyclass(name = "CriticalDS")]
-pub struct PyStore {
+pub struct PyCriticalDS {
     inner: CriticalDS,
 }
 
@@ -23,7 +23,7 @@ fn datetime_to_cds(_py: Python<'_>, _dt: PyObject) -> PyResult<String> {
 /// The `criticalds` Python extension module.
 #[pymodule]
 fn criticalds(_py: Python<'_>, m: &PyModule) -> PyResult<()> {
-    m.add_class::<PyStore>()?;
+    m.add_class::<PyCriticalDS>()?;
     m.add_function(wrap_pyfunction!(cds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_cds, m)?)?;
     Ok(())
