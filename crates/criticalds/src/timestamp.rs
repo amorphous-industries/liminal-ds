@@ -14,10 +14,15 @@ pub struct CdsTimestamp(DateTime<Utc>);
 
 impl CdsTimestamp {
     pub fn now() -> Self {
-        CdsTimestamp(Utc::now())
+        Self::from_datetime(Utc::now())
     }
 
     pub fn from_datetime(dt: DateTime<Utc>) -> Self {
+        use chrono::Timelike;
+        // CDS format stores microsecond precision only; truncate sub-microsecond
+        // digits so that round-trip through format/parse is lossless.
+        let micros = dt.timestamp_subsec_micros();
+        let dt = dt.with_nanosecond(micros * 1_000).unwrap_or(dt);
         CdsTimestamp(dt)
     }
 
