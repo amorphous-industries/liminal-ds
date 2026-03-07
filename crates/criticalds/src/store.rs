@@ -442,8 +442,8 @@ impl Store {
         let bucket = bucket.to_string();
 
         let version = CdsTimestamp::now();
-        let deletion_key = crate::object_key::deletion_key(name, &version);
-        let full_key = layer.full_key(&deletion_key);
+        let del_key = deletion_key(name, &version);
+        let full_key = layer.full_key(&del_key);
 
         self.client
             .put_object()

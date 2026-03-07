@@ -91,7 +91,7 @@ async fn test_delete_invalid_name_rejected() {
     let result = store.delete("bad.name").await;
     assert!(
         matches!(result, Err(CriticalDsError::InvalidItemName { .. })),
-        "expected InvalidName, got: {:?}",
+        "expected InvalidItemName, got: {:?}",
         result
     );
 }
