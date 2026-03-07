@@ -104,6 +104,25 @@ async fn test_get_not_found() {
 #[tokio::test]
 #[ignore]
 async fn test_get_respects_deletion() {
-    // delete() is not yet implemented; revisit when it is.
-    todo!("delete() is not yet implemented")
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    store
+        .put(
+            "sensor",
+            Bytes::from_static(b"data"),
+            ContentType::Binary { mime_type: "application/octet-stream".to_string() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store.delete("sensor").await.expect("delete should succeed");
+
+    let result = store.get("sensor", None).await;
+    assert!(
+        matches!(result, Err(CriticalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound after deletion, got: {:?}",
+        result
+    );
 }
