@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use criticalds::{ContentType, CriticalDsError, Store, SystemMetadata};
+use criticalds::{ContentType, CriticalDsError, CriticalDS, SystemMetadata};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-critical-ds";
@@ -9,7 +9,7 @@ fn test_root() -> String {
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 
-/// Fetch raw bytes from S3 using a fresh client (bypasses Store internals).
+/// Fetch raw bytes from S3 using a fresh client (bypasses CriticalDS internals).
 async fn fetch_s3_bytes(bucket: &str, key: &str) -> Bytes {
     let config = aws_config::from_env().load().await;
     let client = aws_sdk_s3::Client::new(&config);
@@ -67,7 +67,7 @@ async fn test_put_binary() {
     // Extract the prefix from "s3://test-critical-ds/{uuid}" -> "{uuid}" (owned so root can move).
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     let data = Bytes::from_static(b"hello world");
     let meta = store
@@ -115,7 +115,7 @@ async fn test_put_json() {
     let root = test_root();
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     let data = Bytes::from_static(b"{\"foo\":\"bar\"}");
     let meta = store
@@ -144,7 +144,7 @@ async fn test_put_json() {
 #[ignore]
 async fn test_put_invalid_name() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     let result = store
         .put(
@@ -168,7 +168,7 @@ async fn test_put_writes_in_order() {
     let root = test_root();
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     let meta = store
         .put(

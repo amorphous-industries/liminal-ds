@@ -8,5 +8,5 @@ pub mod timestamp;
 pub use error::CriticalDsError;
 pub use layer::Layer;
 pub use metadata::{ContentType, SystemMetadata};
-pub use store::Store;
+pub use store::CriticalDS;
 pub use timestamp::CdsTimestamp;

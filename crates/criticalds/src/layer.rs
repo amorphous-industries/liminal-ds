@@ -1,6 +1,6 @@
-/// A single S3-backed storage root that forms one layer of a `Store`.
+/// A single S3-backed storage root that forms one layer of a `CriticalDS`.
 ///
-/// A store may have multiple layers; writes go to the last layer while
+/// A `CriticalDS` may have multiple layers; writes go to the last layer while
 /// listings merge all layers together.
 #[derive(Debug, Clone)]
 pub struct Layer {

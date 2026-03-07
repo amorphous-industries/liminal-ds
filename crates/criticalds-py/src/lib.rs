@@ -1,11 +1,11 @@
 use pyo3::prelude::*;
 
-use criticalds_core::Store;
+use criticalds_core::CriticalDS;
 
-/// Python wrapper around `criticalds::Store`.
-#[pyclass(name = "Store")]
-pub struct PyStore {
-    inner: Store,
+/// Python wrapper around `criticalds::CriticalDS`.
+#[pyclass(name = "CriticalDS")]
+pub struct PyCriticalDS {
+    inner: CriticalDS,
 }
 
 /// Convert a CDS timestamp string to a Python `datetime.datetime`.
@@ -23,7 +23,7 @@ fn datetime_to_cds(_py: Python<'_>, _dt: PyObject) -> PyResult<String> {
 /// The `criticalds` Python extension module.
 #[pymodule]
 fn criticalds(_py: Python<'_>, m: &PyModule) -> PyResult<()> {
-    m.add_class::<PyStore>()?;
+    m.add_class::<PyCriticalDS>()?;
     m.add_function(wrap_pyfunction!(cds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_cds, m)?)?;
     Ok(())

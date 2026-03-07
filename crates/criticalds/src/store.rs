@@ -16,16 +16,16 @@ use crate::timestamp::CdsTimestamp;
 
 /// An S3-backed append-only distributed data store.
 ///
-/// A store consists of one or more `Layer`s (S3 roots). Writes always go to
+/// A `CriticalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
 /// the last layer. Reads and listings merge all layers, with last-writer-wins
 /// semantics based on CDS timestamp.
-pub struct Store {
+pub struct CriticalDS {
     pub(crate) client: aws_sdk_s3::Client,
     layers: Vec<Layer>,
 }
 
-impl Store {
-    /// Creates a new `Store` by loading AWS config from the environment.
+impl CriticalDS {
+    /// Creates a new `CriticalDS` by loading AWS config from the environment.
     ///
     /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
     pub async fn new(layers: Vec<String>) -> Result<Self, CriticalDsError> {
@@ -34,10 +34,10 @@ impl Store {
         Ok(Self::with_client(client, layers))
     }
 
-    /// Creates a `Store` with a pre-built client (useful for testing).
+    /// Creates a `CriticalDS` with a pre-built client (useful for testing).
     pub fn with_client(client: aws_sdk_s3::Client, layers: Vec<String>) -> Self {
         let layers = layers.into_iter().map(Layer::new).collect();
-        Store { client, layers }
+        CriticalDS { client, layers }
     }
 
     /// Writes a new version of `name` with the given data payload.
