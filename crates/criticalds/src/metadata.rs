@@ -18,6 +18,9 @@ pub enum ContentType {
         /// A MIME type string, e.g. `application/octet-stream`.
         mime_type: String,
     },
+    /// Sentinel variant used in `list` / `list_versions` results to represent
+    /// a deletion marker.  Never stored in real metadata blobs.
+    Deleted,
 }
 
 /// Serialization helper for `ContentType`. We flatten type-specific fields
@@ -45,6 +48,11 @@ impl Serialize for ContentType {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("content_type", "binary")?;
                 map.serialize_entry("mime_type", mime_type)?;
+                map.end()
+            }
+            ContentType::Deleted => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("content_type", "deleted")?;
                 map.end()
             }
         }
@@ -85,9 +93,10 @@ impl<'de> Deserialize<'de> for ContentType {
                     .to_string();
                 Ok(ContentType::Binary { mime_type })
             }
+            "deleted" => Ok(ContentType::Deleted),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["arrow", "json", "binary"],
+                &["arrow", "json", "binary", "deleted"],
             )),
         }
     }
