@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::907366600011:role/github-actions-integration-tests
+          aws-region: us-west-1
+
+      - name: Unit tests
+        run: cargo test -p criticalds --lib
+
+      - name: Integration tests
+        run: |
+          cargo test -p criticalds --test integration_put -- --ignored
+          cargo test -p criticalds --test integration_get -- --ignored
+          cargo test -p criticalds --test integration_list -- --ignored
+          cargo test -p criticalds --test integration_delete -- --ignored
