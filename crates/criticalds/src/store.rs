@@ -6,7 +6,9 @@ use uuid::Uuid;
 use crate::error::CriticalDsError;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, SystemMetadata};
-use crate::object_key::{data_key, metadata_key, object_key, validate_item_name};
+use crate::object_key::{
+    data_key, metadata_key, object_key, objects_prefix, validate_item_name, ParsedObjectKey,
+};
 use crate::timestamp::CdsTimestamp;
 
 /// An S3-backed append-only distributed data store.
@@ -108,6 +110,44 @@ impl Store {
         Ok(metadata)
     }
 
+    /// Fetches an S3 object and returns its body bytes.
+    ///
+    /// Maps `NoSuchKey` → `CriticalDsError::ItemNotFound`; everything else
+    /// maps to `CriticalDsError::S3`.
+    async fn get_object_bytes(
+        &self,
+        bucket: &str,
+        key: &str,
+        name: &str,
+    ) -> Result<Bytes, CriticalDsError> {
+        use aws_sdk_s3::error::SdkError;
+        use aws_sdk_s3::operation::get_object::GetObjectError;
+
+        let resp = self
+            .client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| match &e {
+                SdkError::ServiceError(se)
+                    if matches!(se.err(), GetObjectError::NoSuchKey(_)) =>
+                {
+                    CriticalDsError::ItemNotFound {
+                        name: name.to_string(),
+                    }
+                }
+                _ => CriticalDsError::S3(e.to_string()),
+            })?;
+
+        resp.body
+            .collect()
+            .await
+            .map(|data| data.into_bytes())
+            .map_err(|e| CriticalDsError::S3(e.to_string()))
+    }
+
     /// Retrieves a specific version of `name`, or the latest version if
     /// `version` is `None`.
     ///
@@ -117,7 +157,121 @@ impl Store {
         name: &str,
         version: Option<&CdsTimestamp>,
     ) -> Result<(Bytes, SystemMetadata), CriticalDsError> {
-        todo!()
+        if let Some(v) = version {
+            // Specific version: scan all layers for objects/{name}.{version}.
+            let rel_key = object_key(name, v);
+            for layer in &self.layers {
+                let (bucket, _) = match layer.bucket_and_prefix() {
+                    Some(bp) => bp,
+                    None => continue,
+                };
+                let bucket = bucket.to_string();
+                let full_key = layer.full_key(&rel_key);
+
+                match self.get_object_bytes(&bucket, &full_key, name).await {
+                    Ok(metadata_bytes) => {
+                        let metadata: SystemMetadata =
+                            serde_json::from_slice(&metadata_bytes)?;
+                        let data_full_key = layer.full_key(&data_key(&metadata.id));
+                        let data =
+                            self.get_object_bytes(&bucket, &data_full_key, name).await?;
+                        return Ok((data, metadata));
+                    }
+                    Err(CriticalDsError::ItemNotFound { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(CriticalDsError::ItemNotFound {
+                name: name.to_string(),
+            })
+        } else {
+            // Latest version: list all layers, collect all version/deletion keys, apply LWW.
+            let prefix = objects_prefix(name);
+            let mut all_entries: Vec<(CdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
+
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let (bucket, key_prefix) = match layer.bucket_and_prefix() {
+                    Some(bp) => bp,
+                    None => continue,
+                };
+                let bucket = bucket.to_string();
+                let key_prefix = key_prefix.to_string();
+                let full_prefix = layer.full_key(&prefix);
+
+                let mut continuation_token: Option<String> = None;
+                loop {
+                    let mut req = self
+                        .client
+                        .list_objects_v2()
+                        .bucket(&bucket)
+                        .prefix(&full_prefix);
+                    if let Some(ref token) = continuation_token {
+                        req = req.continuation_token(token);
+                    }
+                    let resp = req
+                        .send()
+                        .await
+                        .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+
+                    for obj in resp.contents() {
+                        if let Some(key) = obj.key() {
+                            // Strip the layer key prefix to get the relative key.
+                            let rel = if key_prefix.is_empty() {
+                                key.to_string()
+                            } else {
+                                key.strip_prefix(&format!("{key_prefix}/"))
+                                    .unwrap_or(key)
+                                    .to_string()
+                            };
+                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                                let ts = match &parsed {
+                                    ParsedObjectKey::Version { version, .. } => *version,
+                                    ParsedObjectKey::Deletion { version, .. } => *version,
+                                };
+                                all_entries.push((ts, layer_idx, parsed));
+                            }
+                        }
+                    }
+
+                    if resp.is_truncated().unwrap_or(false) {
+                        continuation_token =
+                            resp.next_continuation_token().map(|s| s.to_string());
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if all_entries.is_empty() {
+                return Err(CriticalDsError::ItemNotFound {
+                    name: name.to_string(),
+                });
+            }
+
+            // Last-writer-wins: entry with the highest CdsTimestamp wins.
+            let (_, layer_idx, winning) =
+                all_entries.into_iter().max_by_key(|(ts, _, _)| *ts).unwrap();
+
+            match winning {
+                ParsedObjectKey::Deletion { .. } => Err(CriticalDsError::ItemNotFound {
+                    name: name.to_string(),
+                }),
+                ParsedObjectKey::Version { version, .. } => {
+                    let layer = &self.layers[layer_idx];
+                    let (bucket, _) = layer
+                        .bucket_and_prefix()
+                        .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+                    let bucket = bucket.to_string();
+                    let obj_full_key = layer.full_key(&object_key(name, &version));
+                    let metadata_bytes =
+                        self.get_object_bytes(&bucket, &obj_full_key, name).await?;
+                    let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+                    let data_full_key = layer.full_key(&data_key(&metadata.id));
+                    let data = self.get_object_bytes(&bucket, &data_full_key, name).await?;
+                    Ok((data, metadata))
+                }
+            }
+        }
     }
 
     /// Lists item metadata across all layers, optionally filtered by name prefix.
