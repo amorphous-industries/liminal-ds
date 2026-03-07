@@ -94,3 +94,115 @@ impl ParsedObjectKey {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_ts() -> CdsTimestamp {
+        let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
+            .unwrap()
+            .and_hms_micro_opt(19, 10, 28, 123_456)
+            .unwrap()
+            .and_utc();
+        CdsTimestamp::from_datetime(dt)
+    }
+
+    #[test]
+    fn validate_valid_name() {
+        assert!(validate_item_name("valid/name").is_ok());
+    }
+
+    #[test]
+    fn validate_name_with_dot_errors() {
+        let result = validate_item_name("bad.name");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::CriticalDsError::InvalidItemName { name } => {
+                assert_eq!(name, "bad.name");
+            }
+            other => panic!("expected InvalidItemName, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_empty_name_ok() {
+        assert!(validate_item_name("").is_ok());
+    }
+
+    #[test]
+    fn object_key_format() {
+        let ts = fixed_ts();
+        let key = object_key("my/item", &ts);
+        assert_eq!(key, format!("objects/my/item.{ts}"));
+    }
+
+    #[test]
+    fn deletion_key_format() {
+        let ts = fixed_ts();
+        let key = deletion_key("my/item", &ts);
+        assert_eq!(key, format!("objects/my/item.{ts}.DELETED"));
+    }
+
+    #[test]
+    fn data_key_format() {
+        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert_eq!(data_key(&id), "data/550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn metadata_key_format() {
+        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert_eq!(
+            metadata_key(&id),
+            "metadata/550e8400-e29b-41d4-a716-446655440000"
+        );
+    }
+
+    #[test]
+    fn schema_key_format() {
+        assert_eq!(schema_key("abc123"), "schemas/abc123");
+    }
+
+    #[test]
+    fn parse_version_key() {
+        let ts = fixed_ts();
+        let key = object_key("my/item", &ts);
+        let parsed = ParsedObjectKey::parse(&key).expect("should parse");
+        match parsed {
+            ParsedObjectKey::Version { name, version } => {
+                assert_eq!(name, "my/item");
+                assert_eq!(version, ts);
+            }
+            other => panic!("expected Version, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_deletion_key() {
+        let ts = fixed_ts();
+        let key = deletion_key("my/item", &ts);
+        let parsed = ParsedObjectKey::parse(&key).expect("should parse");
+        match parsed {
+            ParsedObjectKey::Deletion { name, version } => {
+                assert_eq!(name, "my/item");
+                assert_eq!(version, ts);
+            }
+            other => panic!("expected Deletion, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_returns_none_for_wrong_prefix() {
+        let ts = fixed_ts();
+        let key = format!("data/my/item.{ts}");
+        assert!(ParsedObjectKey::parse(&key).is_none());
+    }
+
+    #[test]
+    fn parse_returns_none_for_no_cds_component() {
+        // No CDS timestamp in the key
+        let key = "objects/my/item.notacdskey";
+        assert!(ParsedObjectKey::parse(key).is_none());
+    }
+}

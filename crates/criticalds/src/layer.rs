@@ -53,3 +53,38 @@ impl Layer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_and_prefix_simple() {
+        let layer = Layer::new("s3://mybucket/myprefix");
+        assert_eq!(layer.bucket_and_prefix(), Some(("mybucket", "myprefix")));
+    }
+
+    #[test]
+    fn bucket_and_prefix_deep() {
+        let layer = Layer::new("s3://mybucket/deep/prefix");
+        assert_eq!(layer.bucket_and_prefix(), Some(("mybucket", "deep/prefix")));
+    }
+
+    #[test]
+    fn full_key_no_prefix() {
+        let layer = Layer::new("s3://mybucket");
+        assert_eq!(layer.full_key("objects/foo"), "objects/foo");
+    }
+
+    #[test]
+    fn full_key_with_prefix() {
+        let layer = Layer::new("s3://mybucket/myprefix");
+        assert_eq!(layer.full_key("objects/foo"), "myprefix/objects/foo");
+    }
+
+    #[test]
+    fn new_strips_trailing_slash() {
+        let layer = Layer::new("s3://mybucket/myprefix/");
+        assert_eq!(layer.root, "s3://mybucket/myprefix");
+    }
+}
