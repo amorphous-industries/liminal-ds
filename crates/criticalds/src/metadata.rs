@@ -128,6 +128,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn content_type_deleted_round_trip() {
+        let ct = ContentType::Deleted;
+        let json = serde_json::to_string(&ct).expect("serialize");
+        assert_eq!(json, r#"{"content_type":"deleted"}"#);
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
     fn content_type_binary_round_trip() {
         let ct = ContentType::Binary {
             mime_type: "application/octet-stream".to_string(),

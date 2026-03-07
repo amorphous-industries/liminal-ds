@@ -9,7 +9,7 @@ use crate::error::CriticalDsError;
 /// A CDS-format timestamp, e.g. `CDS20260307.191028.123456Z`.
 ///
 /// Fixed-width, lexicographically sortable, microsecond precision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CdsTimestamp(DateTime<Utc>);
 
 impl CdsTimestamp {

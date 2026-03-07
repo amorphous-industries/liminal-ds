@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
@@ -355,13 +357,19 @@ impl Store {
                 version: *version,
                 size: 0,
                 content_type: ContentType::Deleted,
-                written_at: Utc::now(),
+                // Use the actual deletion time encoded in the version timestamp,
+                // not the current wall clock time.
+                written_at: *version.as_datetime(),
                 user_metadata: serde_json::Value::Null,
             }),
         }
     }
 
     /// Lists item metadata across all layers, optionally filtered by name prefix.
+    ///
+    /// **Performance:** makes one `GetObject` call per version entry (O(n) S3
+    /// round-trips). Concurrent fetching is a future improvement (see batch
+    /// API future work).
     ///
     /// Deletion markers are included; callers can detect them via
     /// `content_type == ContentType::Deleted`.  Results are sorted
@@ -370,20 +378,23 @@ impl Store {
         &self,
         prefix: Option<&str>,
     ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
+        // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
-            Some(p) => format!("objects/{p}"),
-            None => "objects/".to_string(),
+            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            _ => "objects/".to_string(),
         };
 
-        let mut results = Vec::new();
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
         for layer in &self.layers {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
                 let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                results.push(metadata);
+                map.insert((metadata.name.clone(), metadata.version), metadata);
             }
         }
 
+        let mut results: Vec<SystemMetadata> = map.into_values().collect();
         results.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
         Ok(results)
     }
@@ -396,15 +407,17 @@ impl Store {
     ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
         let prefix = objects_prefix(name);
 
-        let mut results = Vec::new();
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
         for layer in &self.layers {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
                 let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                results.push(metadata);
+                map.insert((metadata.name.clone(), metadata.version), metadata);
             }
         }
 
+        let mut results: Vec<SystemMetadata> = map.into_values().collect();
         results.sort_by_key(|m| m.version);
         Ok(results)
     }
