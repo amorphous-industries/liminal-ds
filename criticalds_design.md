@@ -75,6 +75,6 @@ The store should support "layering":
 ## API Design
 - `put` -> metadata
 - `get(version?: CDS timestamp)` -> data, metadata
-- `list(prefix?: string, latest_only?: bool)` -> metadata — lists items under an optional name prefix. Returns all versions sorted lexicographically by name then version. If `latest_only` is true, the library scans all matching versions and returns only the highest-version entry per name; this is O(total versions under the prefix) since S3 has no native "last key per group" operation. Deletion markers are respected in both modes.
+- `list(prefix?: string)` -> metadata — lists all versions of all items under an optional name prefix, sorted lexicographically by name then version. Deletion markers are included. Callers that want only the latest version per item must do the reduction client-side.
 - `list_versions(name: string)` -> [metadata] — returns all versions of a single named item in ascending version order, including deletion markers.
 - `delete` -> metadata
