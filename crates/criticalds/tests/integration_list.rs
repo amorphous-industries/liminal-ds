@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use criticalds::{ContentType, Store};
+use criticalds::{ContentType, CriticalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-critical-ds";
@@ -12,7 +12,7 @@ fn test_root() -> String {
 #[ignore]
 async fn test_list_all() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     store
         .put("a/one", Bytes::from_static(b"1"), ContentType::Json, serde_json::Value::Null)
@@ -40,7 +40,7 @@ async fn test_list_all() {
 #[ignore]
 async fn test_list_prefix() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     store
         .put("sensors/temp", Bytes::from_static(b"t"), ContentType::Json, serde_json::Value::Null)
@@ -75,7 +75,7 @@ async fn test_list_prefix() {
 #[ignore]
 async fn test_list_includes_all_versions() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     store
         .put("data/sensor", Bytes::from_static(b"v1"), ContentType::Json, serde_json::Value::Null)
@@ -106,7 +106,7 @@ async fn test_list_includes_all_versions() {
 #[ignore]
 async fn test_list_versions() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     store
         .put("readings/x", Bytes::from_static(b"a"), ContentType::Json, serde_json::Value::Null)
@@ -134,7 +134,7 @@ async fn test_list_versions() {
 #[ignore]
 async fn test_list_versions_not_found() {
     let root = test_root();
-    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
 
     let results = store
         .list_versions("nonexistent")

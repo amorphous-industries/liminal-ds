@@ -1,11 +1,11 @@
 use pyo3::prelude::*;
 
-use criticalds_core::Store;
+use criticalds_core::CriticalDS;
 
-/// Python wrapper around `criticalds::Store`.
-#[pyclass(name = "Store")]
+/// Python wrapper around `criticalds::CriticalDS`.
+#[pyclass(name = "CriticalDS")]
 pub struct PyStore {
-    inner: Store,
+    inner: CriticalDS,
 }
 
 /// Convert a CDS timestamp string to a Python `datetime.datetime`.
