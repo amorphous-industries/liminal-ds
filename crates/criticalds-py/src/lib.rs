@@ -119,6 +119,11 @@ fn py_any_to_cds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<Cds
     }
 
     // Assume it's a datetime object.
+    py_datetime_to_cds_timestamp(py, v)
+}
+
+/// Convert a timezone-aware Python `datetime` object to a `CdsTimestamp`.
+fn py_datetime_to_cds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<CdsTimestamp> {
     let tzinfo = v.getattr("tzinfo")?;
     if tzinfo.is_none() {
         return Err(PyValueError::new_err(
@@ -169,7 +174,7 @@ impl PyCriticalDS {
     }
 
     /// Store `data` under `name`. Returns a metadata dict.
-    #[pyo3(signature = (name, data, content_type, user_metadata=None))]
+    #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None))]
     fn put<'py>(
         &self,
         py: Python<'py>,
@@ -177,12 +182,13 @@ impl PyCriticalDS {
         data: Vec<u8>,
         content_type: String,
         user_metadata: Option<&Bound<'py, PyAny>>,
+        mime_type: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
         let ct = match content_type.as_str() {
             "binary" => ContentType::Binary {
-                mime_type: "application/octet-stream".to_string(),
+                mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
             },
             "json" => ContentType::Json,
             "arrow" => {
@@ -333,31 +339,7 @@ fn cds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
 /// Convert a timezone-aware `datetime.datetime` to a CDS timestamp string.
 #[pyfunction]
 fn datetime_to_cds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
-    let tzinfo = dt.getattr("tzinfo")?;
-    if tzinfo.is_none() {
-        return Err(PyValueError::new_err(
-            "datetime must be timezone-aware (tzinfo must not be None)",
-        ));
-    }
-
-    let datetime_mod = py.import("datetime")?;
-    let utc = datetime_mod.getattr("timezone")?.getattr("utc")?;
-    let dt_utc = dt.call_method1("astimezone", (&utc,))?;
-
-    let year: i32 = dt_utc.getattr("year")?.extract()?;
-    let month: u32 = dt_utc.getattr("month")?.extract()?;
-    let day: u32 = dt_utc.getattr("day")?.extract()?;
-    let hour: u32 = dt_utc.getattr("hour")?.extract()?;
-    let minute: u32 = dt_utc.getattr("minute")?.extract()?;
-    let second: u32 = dt_utc.getattr("second")?.extract()?;
-    let microsecond: u32 = dt_utc.getattr("microsecond")?.extract()?;
-
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_micro_opt(hour, minute, second, microsecond))
-        .ok_or_else(|| PyValueError::new_err("Invalid datetime components"))?;
-
-    let cds_ts = CdsTimestamp::from_datetime(naive.and_utc());
-    Ok(cds_ts.to_string())
+    Ok(py_datetime_to_cds_timestamp(py, dt)?.to_string())
 }
 
 // ---------------------------------------------------------------------------
