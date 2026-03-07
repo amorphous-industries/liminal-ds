@@ -113,3 +113,120 @@ pub struct SystemMetadata {
     /// Arbitrary user-supplied JSON metadata.
     pub user_metadata: serde_json::Value,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_binary_round_trip() {
+        let ct = ContentType::Binary {
+            mime_type: "application/octet-stream".to_string(),
+        };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_json_round_trip() {
+        let ct = ContentType::Json;
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_arrow_round_trip() {
+        let ct = ContentType::Arrow {
+            schema_ref: "deadbeef".to_string(),
+            arrow_version: "5.0".to_string(),
+        };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_arrow_flat_json_structure() {
+        let ct = ContentType::Arrow {
+            schema_ref: "deadbeef".to_string(),
+            arrow_version: "5.0".to_string(),
+        };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        // Should be a flat object — all three keys at the top level, not nested.
+        assert_eq!(v.get("content_type").and_then(|v| v.as_str()), Some("arrow"));
+        assert_eq!(v.get("schema_ref").and_then(|v| v.as_str()), Some("deadbeef"));
+        assert_eq!(v.get("arrow_version").and_then(|v| v.as_str()), Some("5.0"));
+        // Ensure it's a flat map (no extra nesting).
+        assert!(v.is_object());
+        assert_eq!(v.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn system_metadata_round_trip() {
+        use uuid::Uuid;
+        let ts = {
+            let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
+                .unwrap()
+                .and_hms_micro_opt(19, 10, 28, 123_456)
+                .unwrap()
+                .and_utc();
+            CdsTimestamp::from_datetime(dt)
+        };
+        let meta = SystemMetadata {
+            metadata_version: 1,
+            id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            name: "my/item".to_string(),
+            version: ts,
+            size: 42,
+            content_type: ContentType::Json,
+            written_at: chrono::Utc::now(),
+            user_metadata: serde_json::json!({ "author": "test" }),
+        };
+        let json = serde_json::to_string(&meta).expect("serialize");
+        let parsed: SystemMetadata = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.metadata_version, meta.metadata_version);
+        assert_eq!(parsed.id, meta.id);
+        assert_eq!(parsed.name, meta.name);
+        assert_eq!(parsed.version, meta.version);
+        assert_eq!(parsed.size, meta.size);
+        assert_eq!(parsed.content_type, meta.content_type);
+        assert_eq!(parsed.user_metadata, meta.user_metadata);
+    }
+
+    #[test]
+    fn system_metadata_user_metadata_accepts_arbitrary_json_object() {
+        use uuid::Uuid;
+        let ts = {
+            let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
+                .unwrap()
+                .and_hms_micro_opt(19, 10, 28, 0)
+                .unwrap()
+                .and_utc();
+            CdsTimestamp::from_datetime(dt)
+        };
+        let user_meta = serde_json::json!({
+            "department": "engineering",
+            "priority": 1,
+            "tags": ["a", "b"],
+            "nested": { "key": "value" }
+        });
+        let meta = SystemMetadata {
+            metadata_version: 1,
+            id: Uuid::new_v4(),
+            name: "item".to_string(),
+            version: ts,
+            size: 0,
+            content_type: ContentType::Binary {
+                mime_type: "application/octet-stream".to_string(),
+            },
+            written_at: chrono::Utc::now(),
+            user_metadata: user_meta.clone(),
+        };
+        let json = serde_json::to_string(&meta).expect("serialize");
+        let parsed: SystemMetadata = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.user_metadata, user_meta);
+    }
+}
