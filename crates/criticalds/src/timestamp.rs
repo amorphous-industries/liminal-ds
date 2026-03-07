@@ -83,11 +83,12 @@ impl FromStr for CdsTimestamp {
 
         let dt = naive
             .and_utc();
-        // Set the subsecond component in nanoseconds (micros * 1000).
+        // chrono's with_nanosecond takes the full subsecond value in nanoseconds.
+        // We store only microsecond precision, so multiply by 1_000.
         use chrono::Timelike;
         let dt = dt
             .with_nanosecond(micros * 1_000)
-            .ok_or_else(|| err("could not set nanoseconds"))?;
+            .ok_or_else(|| err("could not set subsecond component"))?;
 
         Ok(CdsTimestamp(dt))
     }
