@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/criticalds",
+    "crates/criticalds-py",
+]
+resolver = "2"

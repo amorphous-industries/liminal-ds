@@ -1,0 +1,55 @@
+/// A single S3-backed storage root that forms one layer of a `Store`.
+///
+/// A store may have multiple layers; writes go to the last layer while
+/// listings merge all layers together.
+#[derive(Debug, Clone)]
+pub struct Layer {
+    /// The S3 root URL, e.g. `s3://mybucket/myapp/foo`.
+    /// No trailing slash.
+    pub root: String,
+}
+
+impl Layer {
+    /// Creates a new `Layer` with the given root.
+    ///
+    /// Any trailing slash on `root` is stripped for consistency.
+    pub fn new(root: impl Into<String>) -> Self {
+        let root = root.into();
+        Layer {
+            root: root.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Returns the (bucket, key_prefix) pair parsed from the root URL.
+    ///
+    /// e.g. `s3://mybucket/myapp/foo` -> `("mybucket", "myapp/foo")`
+    pub fn bucket_and_prefix(&self) -> Option<(&str, &str)> {
+        let rest = self.root.strip_prefix("s3://")?;
+        if let Some(slash) = rest.find('/') {
+            let bucket = &rest[..slash];
+            let prefix = &rest[slash + 1..];
+            Some((bucket, prefix))
+        } else {
+            // Root is just the bucket with no prefix path.
+            Some((rest, ""))
+        }
+    }
+
+    /// Builds a full S3 URL by joining the root with a relative key.
+    ///
+    /// e.g. `layer.s3_url("objects/foo.CDS...")` -> `s3://mybucket/myapp/foo/objects/foo.CDS...`
+    pub fn s3_url(&self, relative_key: &str) -> String {
+        format!("{}/{}", self.root, relative_key)
+    }
+
+    /// Returns the full S3 object key (without the `s3://bucket/` prefix)
+    /// by joining the layer's key prefix with a relative key.
+    pub fn full_key(&self, relative_key: &str) -> String {
+        match self.bucket_and_prefix() {
+            Some((_, prefix)) if !prefix.is_empty() => {
+                format!("{prefix}/{relative_key}")
+            }
+            _ => relative_key.to_string(),
+        }
+    }
+}

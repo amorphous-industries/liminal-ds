@@ -1,0 +1,13 @@
+[package]
+name = "criticalds-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "criticalds"
+crate-type = ["cdylib"]
+
+[dependencies]
+criticalds_core = { path = "../criticalds", package = "criticalds" }
+pyo3 = { version = "0.20", features = ["extension-module"] }
+pyo3-asyncio = { version = "0.20", features = ["tokio-runtime"] }
