@@ -1,0 +1,144 @@
+use bytes::Bytes;
+use criticalds::{ContentType, Store};
+use uuid::Uuid;
+
+const TEST_BUCKET: &str = "test-critical-ds";
+
+fn test_root() -> String {
+    format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_all() {
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    store
+        .put("a/one", Bytes::from_static(b"1"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put a/one");
+    store
+        .put("b/two", Bytes::from_static(b"2"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put b/two");
+    store
+        .put("c/three", Bytes::from_static(b"3"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put c/three");
+
+    let results = store.list(None).await.expect("list should succeed");
+    assert_eq!(results.len(), 3, "expected 3 results, got: {}", results.len());
+
+    // Lexicographic order by name.
+    assert_eq!(results[0].name, "a/one");
+    assert_eq!(results[1].name, "b/two");
+    assert_eq!(results[2].name, "c/three");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_prefix() {
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    store
+        .put("sensors/temp", Bytes::from_static(b"t"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put sensors/temp");
+    store
+        .put(
+            "sensors/humidity",
+            Bytes::from_static(b"h"),
+            ContentType::Json,
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put sensors/humidity");
+    store
+        .put("logs/error", Bytes::from_static(b"e"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put logs/error");
+
+    let results = store.list(Some("sensors")).await.expect("list with prefix should succeed");
+    assert_eq!(results.len(), 2, "expected 2 results under 'sensors', got: {}", results.len());
+    for r in &results {
+        assert!(
+            r.name.starts_with("sensors/"),
+            "expected name starting with 'sensors/', got: {}",
+            r.name
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_includes_all_versions() {
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    store
+        .put("data/sensor", Bytes::from_static(b"v1"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("first put");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store
+        .put("data/sensor", Bytes::from_static(b"v2"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("second put");
+
+    let results = store.list(None).await.expect("list should succeed");
+    let sensor_entries: Vec<_> = results.iter().filter(|m| m.name == "data/sensor").collect();
+    assert_eq!(
+        sensor_entries.len(),
+        2,
+        "expected 2 versions of data/sensor, got: {}",
+        sensor_entries.len()
+    );
+    // Ascending by version.
+    assert!(
+        sensor_entries[0].version < sensor_entries[1].version,
+        "versions should be in ascending order"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_versions() {
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    store
+        .put("readings/x", Bytes::from_static(b"a"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("first put");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store
+        .put("readings/x", Bytes::from_static(b"b"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("second put");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store
+        .put("readings/x", Bytes::from_static(b"c"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("third put");
+
+    let results = store.list_versions("readings/x").await.expect("list_versions should succeed");
+    assert_eq!(results.len(), 3, "expected 3 versions, got: {}", results.len());
+    // Ascending order.
+    assert!(results[0].version < results[1].version);
+    assert!(results[1].version < results[2].version);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_versions_not_found() {
+    let root = test_root();
+    let store = Store::new(vec![root]).await.expect("Store::new should succeed");
+
+    let results = store
+        .list_versions("nonexistent")
+        .await
+        .expect("list_versions on empty store should return Ok, not an error");
+    assert!(results.is_empty(), "expected empty vec for nonexistent item");
+}

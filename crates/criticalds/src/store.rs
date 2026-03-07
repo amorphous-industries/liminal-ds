@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
@@ -274,25 +276,150 @@ impl Store {
         }
     }
 
+    /// Lists all `ParsedObjectKey`s under a given relative key prefix in a single layer.
+    /// Handles S3 pagination internally.
+    async fn list_objects_prefix(
+        &self,
+        layer: &Layer,
+        prefix: &str,
+    ) -> Result<Vec<ParsedObjectKey>, CriticalDsError> {
+        let (bucket, key_prefix) = match layer.bucket_and_prefix() {
+            Some(bp) => bp,
+            None => return Ok(vec![]),
+        };
+        let bucket = bucket.to_string();
+        let key_prefix = key_prefix.to_string();
+        let full_prefix = layer.full_key(prefix);
+
+        let mut results = Vec::new();
+        let mut continuation_token: Option<String> = None;
+        loop {
+            let mut req = self
+                .client
+                .list_objects_v2()
+                .bucket(&bucket)
+                .prefix(&full_prefix);
+            if let Some(ref token) = continuation_token {
+                req = req.continuation_token(token);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+
+            for obj in resp.contents() {
+                if let Some(key) = obj.key() {
+                    let rel = if key_prefix.is_empty() {
+                        key.to_string()
+                    } else {
+                        key.strip_prefix(&format!("{key_prefix}/"))
+                            .unwrap_or(key)
+                            .to_string()
+                    };
+                    if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                        results.push(parsed);
+                    }
+                }
+            }
+
+            if resp.is_truncated().unwrap_or(false) {
+                continuation_token = resp.next_continuation_token().map(|s| s.to_string());
+            } else {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    /// For a Version key, fetches and deserialises the object-index blob.
+    /// For a Deletion key, constructs a synthetic `SystemMetadata` with
+    /// `content_type: ContentType::Deleted` and sentinel zero values.
+    async fn fetch_metadata_for_key(
+        &self,
+        layer: &Layer,
+        parsed: &ParsedObjectKey,
+    ) -> Result<SystemMetadata, CriticalDsError> {
+        match parsed {
+            ParsedObjectKey::Version { name, version } => {
+                let (bucket, _) = layer
+                    .bucket_and_prefix()
+                    .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+                let bucket = bucket.to_string();
+                let full_key = layer.full_key(&object_key(name, version));
+                let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
+                let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+                Ok(metadata)
+            }
+            ParsedObjectKey::Deletion { name, version } => Ok(SystemMetadata {
+                metadata_version: 1,
+                id: Uuid::nil(),
+                name: name.clone(),
+                version: *version,
+                size: 0,
+                content_type: ContentType::Deleted,
+                // Use the actual deletion time encoded in the version timestamp,
+                // not the current wall clock time.
+                written_at: *version.as_datetime(),
+                user_metadata: serde_json::Value::Null,
+            }),
+        }
+    }
+
     /// Lists item metadata across all layers, optionally filtered by name prefix.
     ///
-    /// If `latest_only` is true, only the most recent non-deleted version of
-    /// each item is returned.
+    /// **Performance:** makes one `GetObject` call per version entry (O(n) S3
+    /// round-trips). Concurrent fetching is a future improvement (see batch
+    /// API future work).
+    ///
+    /// Deletion markers are included; callers can detect them via
+    /// `content_type == ContentType::Deleted`.  Results are sorted
+    /// lexicographically by `(name, version)`.
     pub async fn list(
         &self,
         prefix: Option<&str>,
-        latest_only: bool,
     ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
-        todo!()
+        // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            _ => "objects/".to_string(),
+        };
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
+        for layer in &self.layers {
+            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
+            for parsed in parsed_keys {
+                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
+                map.insert((metadata.name.clone(), metadata.version), metadata);
+            }
+        }
+
+        let mut results: Vec<SystemMetadata> = map.into_values().collect();
+        results.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        Ok(results)
     }
 
     /// Lists all versions of a specific item across all layers, ordered by
-    /// CDS timestamp (oldest first).
+    /// CDS timestamp (oldest first).  Deletion markers are included.
     pub async fn list_versions(
         &self,
         name: &str,
     ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
-        todo!()
+        let prefix = objects_prefix(name);
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
+        for layer in &self.layers {
+            let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+            for parsed in parsed_keys {
+                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
+                map.insert((metadata.name.clone(), metadata.version), metadata);
+            }
+        }
+
+        let mut results: Vec<SystemMetadata> = map.into_values().collect();
+        results.sort_by_key(|m| m.version);
+        Ok(results)
     }
 
     /// Writes a deletion marker for the latest version of `name`.
