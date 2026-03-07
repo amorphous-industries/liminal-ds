@@ -29,12 +29,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install maturin and test deps
+      - name: Install test deps
         run: pip install maturin pytest pytest-asyncio
 
       - name: Build and install Python bindings
         working-directory: crates/criticalds-py
-        run: maturin develop
+        run: |
+          maturin build --release
+          pip install --find-links target/wheels criticalds
 
       - name: Python unit tests
         working-directory: crates/criticalds-py
@@ -79,12 +81,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install maturin and test deps
+      - name: Install test deps
         run: pip install maturin pytest pytest-asyncio
 
       - name: Build and install Python bindings
         working-directory: crates/criticalds-py
-        run: maturin develop
+        run: |
+          maturin build --release
+          pip install --find-links target/wheels criticalds
 
       - name: Python integration tests
         working-directory: crates/criticalds-py
