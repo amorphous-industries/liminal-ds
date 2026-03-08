@@ -258,7 +258,9 @@ class TestPandas:
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
         await store.put_pandas("pandas/indexed", df, preserve_index=True)
         result, _ = await store.get_pandas("pandas/indexed")
-        assert "id" in result.columns
+        # pyarrow preserves the index via Arrow metadata and restores it
+        assert result.index.name == "id"
+        assert list(result.index) == [10, 20]
 
     async def test_put_pandas_no_preserve_index(self, store):
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
