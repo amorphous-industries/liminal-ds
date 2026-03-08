@@ -57,7 +57,7 @@ cd crates/liminalds-py && maturin develop
 
 - `liminalds_design.md` — full design spec with rationale
 - `README.md` — S3 object schema, metadata format, API examples
-- `agent_plans/` — implementation plans (gitignored)
+- `../plans/liminal_ds-*.md` — implementation plans (in shared plans directory)
 
 ## API (7 operations)
 
@@ -92,6 +92,19 @@ All new work should follow this process:
    gh pr edit --add-reviewer @copilot
    ```
    Wait for the review, read the comments (`gh api repos/{owner}/{repo}/pulls/{number}/comments`), and push fixes as needed.
+
+   **When addressing review comments:** After fixing each comment, reply to the comment on GitHub describing the action taken, then resolve the comment thread:
+   ```bash
+   # Reply to the review comment explaining what was done
+   gh api repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies \
+     -f body="Fixed — <description of what was changed>"
+   # Resolve the review thread
+   gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<thread_node_id>"}) { thread { isResolved } } }'
+   ```
+   To get thread node IDs, use the GraphQL API:
+   ```bash
+   gh api graphql -f query='query { repository(owner: "{owner}", name: "{repo}") { pullRequest(number: {number}) { reviewThreads(first: 50) { nodes { id isResolved comments(first: 1) { nodes { body databaseId } } } } } } }'
+   ```
 
 5. **Merge when CI passes:**
    ```bash
