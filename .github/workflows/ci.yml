@@ -138,27 +138,19 @@ jobs:
           PR_NUMBER=${{ github.event.pull_request.number }}
           RUN=${{ github.run_attempt }}
 
-          # Cargo semver prerelease: 0.2.0-dev.42.1
-          CARGO_VERSION="${BASE_VERSION}-dev.${PR_NUMBER}.${RUN}"
           # PEP 440 dev version: 0.2.0.dev42001
           PY_VERSION="${BASE_VERSION}.dev${PR_NUMBER}$(printf '%03d' "${RUN}")"
 
-          echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
           echo "PY_VERSION=${PY_VERSION}" >> "$GITHUB_ENV"
-          echo "Prerelease: Cargo=${CARGO_VERSION} Python=${PY_VERSION}"
+          echo "Prerelease version: ${PY_VERSION}"
 
-          # Stamp Cargo.toml files
-          sed -i "s/^version = \"0.0.0\".*$/version = \"${CARGO_VERSION}\"/" \
-            crates/liminalds/Cargo.toml \
-            crates/liminalds-py/Cargo.toml
-
-          # Stamp pyproject.toml
+          # Only stamp pyproject.toml — maturin uses it for the wheel version.
+          # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
+          # valid semver, and we don't publish the Rust crates).
           sed -i "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
             crates/liminalds-py/pyproject.toml
 
-          echo "--- Stamped versions ---"
-          grep '^version' crates/liminalds/Cargo.toml
-          grep '^version' crates/liminalds-py/Cargo.toml
+          echo "--- Stamped version ---"
           grep '^version' crates/liminalds-py/pyproject.toml
 
       - name: Build Python wheel
