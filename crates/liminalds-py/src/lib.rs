@@ -148,6 +148,25 @@ fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResul
     Ok(LdsTimestamp::from_datetime(naive.and_utc()))
 }
 
+/// Try to import a Python module, raising a clear error if missing.
+///
+/// Only rewrites `ModuleNotFoundError`; other import failures are propagated as-is.
+fn lazy_import<'py>(
+    py: Python<'py>,
+    module: &str,
+    feature: &str,
+) -> PyResult<Bound<'py, PyModule>> {
+    py.import(module).map_err(|e| {
+        if e.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py) {
+            PyRuntimeError::new_err(format!(
+                "{module} is required for {feature}. Install it with: pip install {module}"
+            ))
+        } else {
+            e
+        }
+    })
+}
+
 /// Parse a Python string into an `ArrowCompression` value.
 fn parse_compression(s: &str) -> PyResult<ArrowCompression> {
     s.parse::<ArrowCompression>()
@@ -175,7 +194,7 @@ fn py_arrow_to_feather_bytes(
     data: &Bound<'_, PyAny>,
     compression: ArrowCompression,
 ) -> PyResult<Vec<u8>> {
-    let pa = py.import("pyarrow")?;
+    let pa = lazy_import(py, "pyarrow", "Arrow support")?;
     let ipc = pa.getattr("ipc")?;
     let io = py.import("io")?;
 
@@ -417,6 +436,106 @@ impl PyLiminalDS {
                 let py_batch = recordbatch_to_py(py, batch)?;
                 let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// Store a pandas DataFrame under `name`. Returns a metadata dict.
+    ///
+    /// ```python
+    /// meta = await store.put_pandas("my/data", df, compression="lz4")
+    /// ```
+    #[pyo3(signature = (name, df, compression="lz4", preserve_index=false, user_metadata=None))]
+    fn put_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        df: &Bound<'py, PyAny>,
+        compression: &str,
+        preserve_index: bool,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let comp = parse_compression(compression)?;
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+
+        lazy_import(py, "pandas", "put_pandas")?;
+        let pa = lazy_import(py, "pyarrow", "put_pandas")?;
+
+        // Convert DataFrame → pyarrow.Table
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("preserve_index", preserve_index)?;
+        let table = pa
+            .getattr("Table")?
+            .call_method("from_pandas", (df,), Some(&kwargs))?;
+
+        // Serialize Table → Feather bytes (reuses existing helper)
+        let feather_bytes = py_arrow_to_feather_bytes(py, &table, comp)?;
+        let data = Bytes::from(feather_bytes);
+        let ct = ContentType::Arrow { compression: comp };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ct, user_meta)
+                .await
+                .map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Retrieve `name` as a pandas DataFrame.
+    /// Returns `(DataFrame, metadata_dict)`.
+    ///
+    /// ```python
+    /// df, meta = await store.get_pandas("my/data")
+    /// ```
+    #[pyo3(signature = (name, version=None))]
+    fn get_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            // Verify content type is Arrow
+            match &meta.content_type {
+                ContentType::Arrow { .. } => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected arrow content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
+            let batch = liminalds_core::arrow::decode(&data)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                lazy_import(py, "pandas", "get_pandas")?;
+                lazy_import(py, "pyarrow", "get_pandas")?;
+
+                // Export Arrow → pyarrow via FFI (cheap pointer handoff)
+                let py_batch = recordbatch_to_py(py, batch)?;
+
+                // Convert to DataFrame (zero-copy for numerics)
+                let df = py_batch.call_method0("to_pandas")?;
+
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [df, py_meta])?.into_any().unbind())
             })
         })
     }

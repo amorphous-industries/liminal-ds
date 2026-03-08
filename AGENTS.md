@@ -59,7 +59,7 @@ cd crates/liminalds-py && maturin develop
 - `README.md` — S3 object schema, metadata format, API examples
 - `../plans/liminal_ds-*.md` — implementation plans (in shared plans directory)
 
-## API (7 operations)
+## API (9 operations)
 
 - `put(name, data, content_type, user_metadata)` → metadata
 - `get(name, version?)` → (data, metadata) — omit version for latest
@@ -68,6 +68,8 @@ cd crates/liminalds-py && maturin develop
 - `delete(name)` → writes a deletion marker
 - `put_arrow(name, &RecordBatch, compression, user_metadata)` → metadata — encodes as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression
 - `get_arrow(name, version?)` → (RecordBatch, metadata) — decodes a Feather v2 payload back to an Arrow RecordBatch
+- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only; converts DataFrame → Arrow → Feather v2
+- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only; decodes Feather v2 in Rust, converts to pandas DataFrame
 
 ## Development Workflow
 
