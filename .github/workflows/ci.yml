@@ -137,4 +137,4 @@ jobs:
             --domain amorphous-industries \
             --domain-owner 907366600011 \
             --repository pypi-internal
-          twine upload --repository codeartifact target/wheels/*
+          twine upload --skip-existing --repository codeartifact target/wheels/*
