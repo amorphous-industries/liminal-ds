@@ -149,15 +149,21 @@ fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResul
 }
 
 /// Try to import a Python module, raising a clear error if missing.
+///
+/// Only rewrites `ModuleNotFoundError`; other import failures are propagated as-is.
 fn lazy_import<'py>(
     py: Python<'py>,
     module: &str,
     feature: &str,
 ) -> PyResult<Bound<'py, PyModule>> {
-    py.import(module).map_err(|_| {
-        PyRuntimeError::new_err(format!(
-            "{module} is required for {feature}. Install it with: pip install {module}"
-        ))
+    py.import(module).map_err(|e| {
+        if e.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py) {
+            PyRuntimeError::new_err(format!(
+                "{module} is required for {feature}. Install it with: pip install {module}"
+            ))
+        } else {
+            e
+        }
     })
 }
 
@@ -520,6 +526,7 @@ impl PyLiminalDS {
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 lazy_import(py, "pandas", "get_pandas")?;
+                lazy_import(py, "pyarrow", "get_pandas")?;
 
                 // Export Arrow → pyarrow via FFI (cheap pointer handoff)
                 let py_batch = recordbatch_to_py(py, batch)?;

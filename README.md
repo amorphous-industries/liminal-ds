@@ -291,6 +291,8 @@ async def main():
     batch, meta = await store.get_arrow("models/embeddings/v1")
 
     # Write a pandas DataFrame (requires pandas and pyarrow).
+    import pandas as pd
+    df = pd.DataFrame({"temp": [23.5, 24.1], "humidity": [0.65, 0.70]})
     meta = await store.put_pandas("data/readings", df, compression="lz4")
 
     # Read back as a pandas DataFrame.
