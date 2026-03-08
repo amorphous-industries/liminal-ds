@@ -15,6 +15,7 @@ use crate::object_key::{
     ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
+use crate::typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};
 
 /// An S3-backed append-only distributed data store.
 ///
@@ -495,5 +496,22 @@ impl LiminalDS {
             .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         Ok(())
+    }
+
+    // -- Typed accessors ------------------------------------------------------
+
+    /// Returns a name-bound Arrow accessor with the given compression.
+    pub fn arrow(&self, name: &str, compression: ArrowCompression) -> ArrowAccessor<'_> {
+        ArrowAccessor::new(self, name.to_string(), compression)
+    }
+
+    /// Returns a name-bound JSON accessor.
+    pub fn json(&self, name: &str) -> JsonAccessor<'_> {
+        JsonAccessor::new(self, name.to_string())
+    }
+
+    /// Returns a name-bound binary accessor with the given MIME type.
+    pub fn binary(&self, name: &str, mime_type: &str) -> BinaryAccessor<'_> {
+        BinaryAccessor::new(self, name.to_string(), mime_type.to_string())
     }
 }
