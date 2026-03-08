@@ -16,7 +16,7 @@ This is a data store built over S3. It is a distributed append-only data store.
 >
 > - **API surface**: The four-operation API (`put`, `get`, `list`, `delete`) is intentionally minimal. `get` accepts an optional `version` parameter (an `LDS` timestamp) to retrieve a specific historical version; omitting it returns the latest version per the last-writer-wins rule.
 >
-> - **Arrow / structured data**: First-class Arrow support is a strong differentiator. Arrow schemas are stored as separate content-addressed objects at `schemas/{sha256}`, keeping metadata documents small regardless of schema complexity and deduplicating schemas shared across versions.
+> - **Arrow / structured data**: First-class Arrow support is a strong differentiator. Arrow data is stored as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression. The schema is embedded in the Feather v2 file footer, so no separate schema object is needed — the `schemas/` S3 prefix was superseded by this approach.
 >
 > - **Python client**: The Python client wraps the Rust library via PyO3/Maturin, keeping behaviour identical across both languages and avoiding a two-implementation maintenance burden. Both sides use async I/O — Rust via `tokio`, Python via `asyncio` bridged with `pyo3-asyncio`. All version parameters accept either an `LDS` timestamp string or a timezone-aware Python `datetime`; utility functions `lds_to_datetime` and `datetime_to_lds` are exposed for explicit conversion.
 
@@ -41,17 +41,16 @@ The store should support "layering":
 ## implementation notes
 - The store should use relative paths to the root location, so that it can be easily moved to a different location if needed.
 - The store should take advantage of lexicographical ordering when creating deletion markers, so that it can efficiently list all items in the store and determine which items are deleted. Deletion markers are written to the `objects/` prefix as `{name}.{version}.DELETED` — since `.DELETED` sorts after any `LDS` timestamp suffix, a lexicographic scan naturally surfaces the latest state of each item.
-- metadata will be json documents. All metadata documents include a `metadata_version` field for future schema evolution, and a `user_metadata` sub-object for arbitrary user-supplied key-value pairs (kept separate from system fields to support independent indexing). For structured (Arrow) data, the metadata document will include a reference to the Arrow schema stored as a separate content-addressed object at `schemas/{sha256}` under the store root (e.g. `s3://mybucket/myapp/foo/schemas/a3f9c2...`). The schema object contains the base64-encoded Arrow IPC flatbuffer. The metadata also records the Arrow version used to write the schema:
+- metadata will be json documents. All metadata documents include a `metadata_version` field for future schema evolution, and a `user_metadata` sub-object for arbitrary user-supplied key-value pairs (kept separate from system fields to support independent indexing). For structured (Arrow) data, the data payload is stored as Feather v2 (Arrow IPC file format) with the schema embedded in the file footer. The `content_type` field records the compression codec used:
   ```json
   {
     "metadata_version": 1,
     "content_type": "arrow",
-    "arrow_schema_ref": "schemas/a3f9c2...",
-    "arrow_version": "18.0.0",
+    "compression": "lz4",
     "user_metadata": {}
   }
   ```
-  Schemas are deduplicated by content hash — many versions sharing the same schema incur only a single S3 object.
+  `compression` is one of `"lz4"`, `"zstd"`, or `"none"`. The original design stored schemas as separate content-addressed objects at `schemas/{sha256}` and recorded `arrow_schema_ref`/`arrow_version` in metadata; this was superseded by Feather v2's embedded schema, which eliminates the extra S3 round-trip and the `schemas/` prefix entirely.
 - data can be structured as in a dataframe, unstructured json documents, or binary blobs. The content type will be specified in the metadata, and the store will not enforce any particular structure on the data.
 
 ## Language Design

@@ -1,3 +1,4 @@
+pub mod arrow;
 pub mod error;
 pub mod layer;
 pub mod metadata;
@@ -7,6 +8,6 @@ pub mod timestamp;
 
 pub use error::LiminalDsError;
 pub use layer::Layer;
-pub use metadata::{ContentType, SystemMetadata};
+pub use metadata::{ArrowCompression, ContentType, SystemMetadata};
 pub use store::LiminalDS;
 pub use timestamp::LdsTimestamp;

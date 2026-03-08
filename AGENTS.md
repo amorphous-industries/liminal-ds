@@ -10,12 +10,13 @@ crates/
   liminalds/                # Core Rust library
     src/
       lib.rs                # Public API re-exports
-      store.rs              # LiminalDS store (put/get/list/delete)
+      store.rs              # LiminalDS store (put/get/list/delete/put_arrow/get_arrow)
       layer.rs              # Multi-layer merge logic
       metadata.rs           # Metadata document types & serialization
       object_key.rs         # Object key parsing (name.version split)
       timestamp.rs          # LDS timestamp format (LDS{YYYYMMDD}.{HHmmss}.{µs}Z)
       error.rs              # Error types
+      arrow.rs              # Arrow/Feather v2 encode+decode helpers
     tests/
       integration_*.rs      # Integration tests (require S3 bucket)
   liminalds-py/             # Python bindings via PyO3/Maturin
@@ -24,7 +25,7 @@ crates/
 
 ## Key Concepts
 
-- **S3 layout**: `objects/` (index/commit point), `data/{uuid}` (payload), `metadata/{uuid}` (JSON doc), `schemas/{sha256}` (Arrow IPC)
+- **S3 layout**: `objects/` (index/commit point), `data/{uuid}` (payload), `metadata/{uuid}` (JSON doc). Arrow schemas are embedded in the Feather v2 file footer — no `schemas/` prefix.
 - **LDS timestamps**: `LDS20260307.191028.123456Z` — fixed-width, lexicographically sortable, microsecond-precision UTC
 - **Item names** may contain `/` but must NOT contain `.` (dot separates name from version)
 - **Deletion markers**: `objects/{name}.{version}.DELETED` — sorts after live versions lexicographically
@@ -58,13 +59,15 @@ cd crates/liminalds-py && maturin develop
 - `README.md` — S3 object schema, metadata format, API examples
 - `agent_plans/` — implementation plans (gitignored)
 
-## API (5 operations)
+## API (7 operations)
 
 - `put(name, data, content_type, user_metadata)` → metadata
 - `get(name, version?)` → (data, metadata) — omit version for latest
 - `list(prefix?)` → all versions including deletion markers
 - `list_versions(name)` → all versions of a single item
 - `delete(name)` → writes a deletion marker
+- `put_arrow(name, record_batch_reader, compression, user_metadata)` → metadata — encodes as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression
+- `get_arrow(name, version?)` → (RecordBatch[], metadata) — decodes a Feather v2 payload back to Arrow batches
 
 ## Development Workflow
 

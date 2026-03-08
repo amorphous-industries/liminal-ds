@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use arrow::array::{Int32Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ContentType, LiminalDsError, LiminalDS};
+use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -92,6 +96,37 @@ async fn test_delete_invalid_name_rejected() {
     assert!(
         matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_arrow_item() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+
+    store
+        .put_arrow("arrow/to/delete", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow should succeed");
+
+    store
+        .delete("arrow/to/delete")
+        .await
+        .expect("delete should succeed");
+
+    let result = store.get_arrow("arrow/to/delete", None).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound after delete, got: {:?}",
         result
     );
 }

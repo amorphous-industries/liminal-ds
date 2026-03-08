@@ -17,15 +17,21 @@ pub enum LiminalDsError {
     #[error("Item not found: '{name}'")]
     ItemNotFound { name: String },
 
-    #[error("Schema not found: '{sha256_hex}'")]
-    SchemaNotFound { sha256_hex: String },
-
     #[error("Unsupported content type: '{content_type}'")]
     UnsupportedContentType { content_type: String },
+
+    #[error("Arrow error: {0}")]
+    Arrow(String),
 }
 
 impl From<serde_json::Error> for LiminalDsError {
     fn from(e: serde_json::Error) -> Self {
         LiminalDsError::Serialization(e.to_string())
+    }
+}
+
+impl From<arrow::error::ArrowError> for LiminalDsError {
+    fn from(e: arrow::error::ArrowError) -> Self {
+        LiminalDsError::Arrow(e.to_string())
     }
 }
