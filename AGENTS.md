@@ -66,8 +66,8 @@ cd crates/liminalds-py && maturin develop
 - `list(prefix?)` → all versions including deletion markers
 - `list_versions(name)` → all versions of a single item
 - `delete(name)` → writes a deletion marker
-- `put_arrow(name, record_batch_reader, compression, user_metadata)` → metadata — encodes as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression
-- `get_arrow(name, version?)` → (RecordBatch[], metadata) — decodes a Feather v2 payload back to Arrow batches
+- `put_arrow(name, &RecordBatch, compression, user_metadata)` → metadata — encodes as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression
+- `get_arrow(name, version?)` → (RecordBatch, metadata) — decodes a Feather v2 payload back to an Arrow RecordBatch
 
 ## Development Workflow
 

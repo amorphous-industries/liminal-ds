@@ -96,7 +96,8 @@ mod tests {
     #[test]
     fn encode_decode_round_trip() {
         let batch = sample_batch();
-        let bytes = encode(&batch, ArrowCompression::None).expect("encode");
+        // Use default compression (Lz4) for the general round-trip test.
+        let bytes = encode(&batch, ArrowCompression::default()).expect("encode");
         let decoded = decode(&bytes).expect("decode");
         assert_eq!(batch, decoded);
     }

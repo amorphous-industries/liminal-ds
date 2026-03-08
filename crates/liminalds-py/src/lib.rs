@@ -185,9 +185,10 @@ fn py_arrow_to_feather_bytes(
         ArrowCompression::None => py.None(),
     };
 
-    // If it's a Table, convert to a single RecordBatch first
+    // If it's a Table, combine chunks into a single RecordBatch
     let batch = if data.is_instance(&pa.getattr("Table")?)? {
-        data.call_method0("to_batches")?
+        data.call_method0("combine_chunks")?
+            .call_method0("to_batches")?
             .call_method1("__getitem__", (0i64,))?
     } else {
         data.clone()
@@ -217,6 +218,9 @@ fn py_arrow_to_feather_bytes(
 }
 
 /// Deserialize Feather v2 bytes to a pyarrow RecordBatch.
+///
+/// If the file contains multiple batches, `read_all()` returns a Table
+/// which is then combined into a single RecordBatch.
 fn feather_bytes_to_py_batch<'py>(
     py: Python<'py>,
     data: &[u8],
@@ -227,7 +231,10 @@ fn feather_bytes_to_py_batch<'py>(
     let py_bytes = PyBytes::new(py, data);
     let buf_reader = pa.call_method1("BufferReader", (&py_bytes,))?;
     let reader = ipc.call_method1("open_file", (&buf_reader,))?;
-    reader.call_method0("read_all")?.call_method0("to_batches")?
+    // read_all() returns a Table that merges all batches, then combine into one batch
+    let table = reader.call_method0("read_all")?;
+    table.call_method0("combine_chunks")?
+        .call_method0("to_batches")?
         .call_method1("__getitem__", (0i64,))
 }
 

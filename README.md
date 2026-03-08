@@ -230,16 +230,16 @@ let versions = store.list_versions("sensors/temperature/station42").await?;
 // Delete an item (writes a deletion marker).
 store.delete("sensors/temperature/station42").await?;
 
-// Write an Arrow table as Feather v2 (lz4-compressed).
+// Write an Arrow RecordBatch as Feather v2 (lz4-compressed).
 let meta = store.put_arrow(
     "models/embeddings/v1",
-    record_batch_reader,          // impl RecordBatchReader
+    &record_batch,                // &RecordBatch
     ArrowCompression::Lz4,
     serde_json::json!({"source": "training-run-42"}),
 ).await?;
 
-// Read an Arrow table back as a Vec<RecordBatch>.
-let (batches, meta) = store.get_arrow("models/embeddings/v1", None).await?;
+// Read an Arrow RecordBatch back.
+let (batch, meta) = store.get_arrow("models/embeddings/v1", None).await?;
 ```
 
 ### Python
@@ -287,8 +287,8 @@ async def main():
         user_metadata={"source": "training-run-42"},
     )
 
-    # Read an Arrow table back as a pyarrow.Table.
-    table, meta = await store.get_arrow("models/embeddings/v1")
+    # Read an Arrow batch back as a pyarrow.RecordBatch.
+    batch, meta = await store.get_arrow("models/embeddings/v1")
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")
