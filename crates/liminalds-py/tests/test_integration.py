@@ -15,6 +15,12 @@ import pytest_asyncio
 
 import liminalds
 
+try:
+    import pyarrow as pa
+    HAS_PYARROW = True
+except ImportError:
+    HAS_PYARROW = False
+
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
@@ -186,10 +192,9 @@ class TestDelete:
 # put_arrow / get_arrow
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestArrow:
     async def test_put_get_arrow_round_trip(self, store):
-        import pyarrow as pa
-
         batch = pa.record_batch(
             {"x": [1, 2, 3], "name": ["alice", "bob", "carol"]},
         )
@@ -202,8 +207,6 @@ class TestArrow:
         assert got_meta["version"] == meta["version"]
 
     async def test_put_get_arrow_zstd(self, store):
-        import pyarrow as pa
-
         batch = pa.record_batch({"v": [10, 20]})
         meta = await store.put_arrow("arrow/zstd", batch, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
@@ -212,8 +215,6 @@ class TestArrow:
         assert result.equals(batch)
 
     async def test_put_get_arrow_no_compression(self, store):
-        import pyarrow as pa
-
         batch = pa.record_batch({"v": [10, 20]})
         meta = await store.put_arrow("arrow/none", batch, compression="none")
         assert meta["content_type"]["compression"] == "none"
