@@ -1,4 +1,3 @@
-use std::ffi::CString;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -8,7 +7,7 @@ use bytes::Bytes;
 use chrono::{Datelike, Timelike};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
+use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
 use liminalds_core::{
     ArrowCompression, ContentType, LdsTimestamp, LiminalDS, LiminalDsError, SystemMetadata,
@@ -223,8 +222,8 @@ fn py_arrow_to_feather_bytes(
 
 /// Export a Rust RecordBatch to a pyarrow RecordBatch via the Arrow C Data Interface.
 ///
-/// Creates an FFI_ArrowArrayStream, wraps it in a PyCapsule, and lets pyarrow
-/// consume it — zero-copy for the array buffers.
+/// Creates an FFI_ArrowArrayStream on the heap, passes its pointer to
+/// `pyarrow.RecordBatchReader._import_from_c()` which takes ownership.
 fn recordbatch_to_py<'py>(
     py: Python<'py>,
     batch: RecordBatch,
@@ -232,15 +231,15 @@ fn recordbatch_to_py<'py>(
     let schema = batch.schema();
     let reader: Box<dyn arrow::record_batch::RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
-    let ffi_stream = FFI_ArrowArrayStream::new(reader);
 
-    let capsule_name = CString::new("arrow_array_stream").unwrap();
-    let capsule = PyCapsule::new(py, ffi_stream, Some(capsule_name))?;
+    // Heap-allocate the stream so pyarrow can take ownership via pointer.
+    let ffi_stream = Box::new(FFI_ArrowArrayStream::new(reader));
+    let stream_ptr = Box::into_raw(ffi_stream) as usize;
 
     let pa = py.import("pyarrow")?;
     let rb_reader = pa
         .getattr("RecordBatchReader")?
-        .call_method1("from_stream", (&capsule,))?;
+        .call_method1("_import_from_c", (stream_ptr,))?;
     rb_reader
         .call_method0("read_all")?
         .call_method0("combine_chunks")?
