@@ -13,6 +13,12 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
 
+[project.optional-dependencies]
+test = ["pytest", "pytest-asyncio"]
+
 [tool.maturin]
 features = ["pyo3/extension-module"]
 module-name = "criticalds"
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"

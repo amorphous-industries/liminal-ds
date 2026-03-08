@@ -1,4 +1,11 @@
-# pyo3 0.20 supports Python up to 3.12; set this to allow building with Python 3.13+
-# via the stable ABI (abi3). Remove once pyo3-asyncio supports a newer pyo3 release.
+# pyo3: allow building with Python 3.13+ via the stable ABI (abi3).
 [env]
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1"
+
+# On macOS, Python extension modules (.dylib) must leave Python C API symbols
+# unresolved at link time; they are resolved at runtime when loaded by Python.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
