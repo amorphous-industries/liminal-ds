@@ -58,7 +58,7 @@ cd crates/liminalds-py && maturin develop
 - `README.md` — S3 object schema, metadata format, API examples
 - `agent_plans/` — implementation plans (gitignored)
 
-## API (4 operations)
+## API (5 operations)
 
 - `put(name, data, content_type, user_metadata)` → metadata
 - `get(name, version?)` → (data, metadata) — omit version for latest
