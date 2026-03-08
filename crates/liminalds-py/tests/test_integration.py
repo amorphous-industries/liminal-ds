@@ -1,6 +1,6 @@
 """Integration tests for the liminalds Python bindings.
 
-These tests exercise the full CriticalDS API against a real S3 bucket.
+These tests exercise the full LiminalDS API against a real S3 bucket.
 They require AWS credentials in the environment and are skipped otherwise.
 
 Run with:
@@ -25,7 +25,7 @@ def make_test_root() -> str:
 
 @pytest_asyncio.fixture
 async def store():
-    ds = await liminalds.CriticalDS.create([make_test_root()])
+    ds = await liminalds.LiminalDS.create([make_test_root()])
     return ds
 
 

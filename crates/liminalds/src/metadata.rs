@@ -111,7 +111,7 @@ pub struct SystemMetadata {
     pub id: Uuid,
     /// Item name (no dots allowed; slashes are fine for hierarchy).
     pub name: String,
-    /// CDS version timestamp for this item version.
+    /// LDS version timestamp for this item version.
     pub version: LdsTimestamp,
     /// Size of the data payload in bytes.
     pub size: u64,

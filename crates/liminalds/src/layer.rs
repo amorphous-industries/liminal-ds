@@ -37,7 +37,7 @@ impl Layer {
 
     /// Builds a full S3 URL by joining the root with a relative key.
     ///
-    /// e.g. `layer.s3_url("objects/foo.CDS...")` -> `s3://mybucket/myapp/foo/objects/foo.CDS...`
+    /// e.g. `layer.s3_url("objects/foo.LDS...")` -> `s3://mybucket/myapp/foo/objects/foo.LDS...`
     pub fn s3_url(&self, relative_key: &str) -> String {
         format!("{}/{}", self.root, relative_key)
     }

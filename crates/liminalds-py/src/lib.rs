@@ -154,7 +154,7 @@ fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResul
 // Python class
 // ---------------------------------------------------------------------------
 
-/// Python wrapper around `criticalds::LiminalDS`.
+/// Python wrapper around `liminalds::LiminalDS`.
 #[pyclass(name = "LiminalDS")]
 pub struct PyLiminalDS {
     inner: Arc<LiminalDS>,

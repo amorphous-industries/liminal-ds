@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::LiminalDsError;
 
-/// A CDS-format timestamp, e.g. `LDS20260307.191028.123456Z`.
+/// An LDS-format timestamp, e.g. `LDS20260307.191028.123456Z`.
 ///
 /// Fixed-width, lexicographically sortable, microsecond precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,7 +61,7 @@ impl FromStr for LdsTimestamp {
         // Split into three parts: YYYYMMDD, HHmmss, microseconds
         let parts: Vec<&str> = s.splitn(3, '.').collect();
         if parts.len() != 3 {
-            return Err(err("expected format CDS{YYYYMMDD}.{HHmmss}.{microseconds}Z"));
+            return Err(err("expected format LDS{YYYYMMDD}.{HHmmss}.{microseconds}Z"));
         }
 
         let date_str = parts[0];
@@ -144,7 +144,7 @@ mod tests {
         let s = ts.to_string();
         assert!(s.starts_with("LDS"), "expected 'LDS' prefix, got: {s}");
         assert!(s.ends_with('Z'), "expected 'Z' suffix, got: {s}");
-        // Strip CDS prefix and Z suffix, split into 3 dot-separated segments.
+        // Strip LDS prefix and Z suffix, split into 3 dot-separated segments.
         let inner = s.strip_prefix("LDS").unwrap().strip_suffix('Z').unwrap();
         let parts: Vec<&str> = inner.split('.').collect();
         assert_eq!(parts.len(), 3, "expected 3 segments, got: {parts:?}");
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn from_str_rejects_missing_cds_prefix() {
         let result = "20260307.191028.123456Z".parse::<LdsTimestamp>();
-        assert!(result.is_err(), "should reject string without 'CDS' prefix");
+        assert!(result.is_err(), "should reject string without 'LDS' prefix");
     }
 
     #[test]

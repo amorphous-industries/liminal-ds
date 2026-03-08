@@ -72,7 +72,7 @@ impl ParsedObjectKey {
         let rest = key.strip_prefix("objects/")?;
 
         // A LDS timestamp looks like `LDS20260307.191028.123456Z` — 3 dot-separated segments
-        // after the `CDS` prefix. The full key suffix is `{name}.{ts}` or `{name}.{ts}.DELETED`.
+        // after the `LDS` prefix. The full key suffix is `{name}.{ts}` or `{name}.{ts}.DELETED`.
         //
         // Strategy: find the `LDS` marker that starts the timestamp.
         let cds_pos = rest.find(".LDS")?;
