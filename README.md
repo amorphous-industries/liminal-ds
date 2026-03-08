@@ -290,6 +290,12 @@ async def main():
     # Read an Arrow batch back as a pyarrow.RecordBatch.
     batch, meta = await store.get_arrow("models/embeddings/v1")
 
+    # Write a pandas DataFrame (requires pandas and pyarrow).
+    meta = await store.put_pandas("data/readings", df, compression="lz4")
+
+    # Read back as a pandas DataFrame.
+    df, meta = await store.get_pandas("data/readings")
+
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")
     lds = datetime_to_lds(dt)

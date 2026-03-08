@@ -21,6 +21,12 @@ try:
 except ImportError:
     HAS_PYARROW = False
 
+try:
+    import pandas as pd
+    HAS_PANDAS = True
+except ImportError:
+    HAS_PANDAS = False
+
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
@@ -230,3 +236,52 @@ class TestArrow:
     async def test_get_arrow_not_found_raises(self, store):
         with pytest.raises(KeyError):
             await store.get_arrow("nonexistent/arrow")
+
+
+# ---------------------------------------------------------------------------
+# put_pandas / get_pandas
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
+class TestPandas:
+    async def test_put_get_pandas_round_trip(self, store):
+        df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
+        meta = await store.put_pandas("pandas/data", df)
+        assert meta["content_type"]["type"] == "arrow"
+        assert meta["content_type"]["compression"] == "lz4"
+
+        result, got_meta = await store.get_pandas("pandas/data")
+        pd.testing.assert_frame_equal(result, df)
+        assert got_meta["version"] == meta["version"]
+
+    async def test_put_pandas_preserve_index(self, store):
+        df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
+        await store.put_pandas("pandas/indexed", df, preserve_index=True)
+        result, _ = await store.get_pandas("pandas/indexed")
+        assert "id" in result.columns
+
+    async def test_put_pandas_no_preserve_index(self, store):
+        df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
+        await store.put_pandas("pandas/no_idx", df, preserve_index=False)
+        result, _ = await store.get_pandas("pandas/no_idx")
+        assert "id" not in result.columns
+
+    async def test_get_pandas_reads_arrow_data(self, store):
+        """Data written via put_arrow should be readable via get_pandas."""
+        batch = pa.record_batch({"a": [1, 2], "b": [3.0, 4.0]})
+        await store.put_arrow("pandas/from_arrow", batch)
+        df, _ = await store.get_pandas("pandas/from_arrow")
+        assert list(df.columns) == ["a", "b"]
+        assert len(df) == 2
+
+    async def test_get_pandas_on_non_arrow_raises(self, store):
+        await store.put("pandas/json", b"{}", "json")
+        with pytest.raises(ValueError, match="expected arrow"):
+            await store.get_pandas("pandas/json")
+
+    async def test_put_pandas_compression_zstd(self, store):
+        df = pd.DataFrame({"x": range(100)})
+        meta = await store.put_pandas("pandas/zstd", df, compression="zstd")
+        assert meta["content_type"]["compression"] == "zstd"
+        result, _ = await store.get_pandas("pandas/zstd")
+        pd.testing.assert_frame_equal(result, df)

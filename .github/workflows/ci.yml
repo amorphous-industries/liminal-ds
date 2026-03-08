@@ -83,7 +83,7 @@ jobs:
           python-version: "3.14"
 
       - name: Install test deps
-        run: pip install maturin pytest pytest-asyncio pyarrow
+        run: pip install maturin pytest pytest-asyncio pyarrow pandas
 
       - name: Build Python wheel
         working-directory: crates/liminalds-py
