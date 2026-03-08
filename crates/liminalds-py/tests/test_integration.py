@@ -15,6 +15,12 @@ import pytest_asyncio
 
 import liminalds
 
+try:
+    import pyarrow as pa
+    HAS_PYARROW = True
+except ImportError:
+    HAS_PYARROW = False
+
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
@@ -180,3 +186,47 @@ class TestDelete:
     async def test_delete_nonexistent_is_ok(self, store):
         # Unconditional delete — no error even if item never existed
         await store.delete("ghost/item")
+
+
+# ---------------------------------------------------------------------------
+# put_arrow / get_arrow
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+class TestArrow:
+    async def test_put_get_arrow_round_trip(self, store):
+        batch = pa.record_batch(
+            {"x": [1, 2, 3], "name": ["alice", "bob", "carol"]},
+        )
+        meta = await store.put_arrow("arrow/data", batch, compression="lz4")
+        assert meta["content_type"]["type"] == "arrow"
+        assert meta["content_type"]["compression"] == "lz4"
+
+        result, got_meta = await store.get_arrow("arrow/data")
+        assert result.equals(batch)
+        assert got_meta["version"] == meta["version"]
+
+    async def test_put_get_arrow_zstd(self, store):
+        batch = pa.record_batch({"v": [10, 20]})
+        meta = await store.put_arrow("arrow/zstd", batch, compression="zstd")
+        assert meta["content_type"]["compression"] == "zstd"
+
+        result, _ = await store.get_arrow("arrow/zstd")
+        assert result.equals(batch)
+
+    async def test_put_get_arrow_no_compression(self, store):
+        batch = pa.record_batch({"v": [10, 20]})
+        meta = await store.put_arrow("arrow/none", batch, compression="none")
+        assert meta["content_type"]["compression"] == "none"
+
+        result, _ = await store.get_arrow("arrow/none")
+        assert result.equals(batch)
+
+    async def test_get_arrow_on_non_arrow_raises(self, store):
+        await store.put("json/item", b"{}", "json")
+        with pytest.raises(ValueError, match="expected arrow"):
+            await store.get_arrow("json/item")
+
+    async def test_get_arrow_not_found_raises(self, store):
+        with pytest.raises(KeyError):
+            await store.get_arrow("nonexistent/arrow")
