@@ -1,6 +1,6 @@
-/// A single S3-backed storage root that forms one layer of a `CriticalDS`.
+/// A single S3-backed storage root that forms one layer of a `LiminalDS`.
 ///
-/// A `CriticalDS` may have multiple layers; writes go to the last layer while
+/// A `LiminalDS` may have multiple layers; writes go to the last layer while
 /// listings merge all layers together.
 #[derive(Debug, Clone)]
 pub struct Layer {

@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum CriticalDsError {
+pub enum LiminalDsError {
     #[error("S3 error: {0}")]
     S3(String),
 
@@ -11,8 +11,8 @@ pub enum CriticalDsError {
     #[error("Invalid item name '{name}': item names must not contain '.'")]
     InvalidItemName { name: String },
 
-    #[error("Invalid CDS timestamp '{value}': {reason}")]
-    InvalidCdsTimestamp { value: String, reason: String },
+    #[error("Invalid LDS timestamp '{value}': {reason}")]
+    InvalidLdsTimestamp { value: String, reason: String },
 
     #[error("Item not found: '{name}'")]
     ItemNotFound { name: String },
@@ -24,8 +24,8 @@ pub enum CriticalDsError {
     UnsupportedContentType { content_type: String },
 }
 
-impl From<serde_json::Error> for CriticalDsError {
+impl From<serde_json::Error> for LiminalDsError {
     fn from(e: serde_json::Error) -> Self {
-        CriticalDsError::Serialization(e.to_string())
+        LiminalDsError::Serialization(e.to_string())
     }
 }

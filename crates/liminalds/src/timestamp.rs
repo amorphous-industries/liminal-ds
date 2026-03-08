@@ -4,26 +4,26 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::error::CriticalDsError;
+use crate::error::LiminalDsError;
 
-/// A CDS-format timestamp, e.g. `CDS20260307.191028.123456Z`.
+/// A CDS-format timestamp, e.g. `LDS20260307.191028.123456Z`.
 ///
 /// Fixed-width, lexicographically sortable, microsecond precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CdsTimestamp(DateTime<Utc>);
+pub struct LdsTimestamp(DateTime<Utc>);
 
-impl CdsTimestamp {
+impl LdsTimestamp {
     pub fn now() -> Self {
         Self::from_datetime(Utc::now())
     }
 
     pub fn from_datetime(dt: DateTime<Utc>) -> Self {
         use chrono::Timelike;
-        // CDS format stores microsecond precision only; truncate sub-microsecond
+        // LDS format stores microsecond precision only; truncate sub-microsecond
         // digits so that round-trip through format/parse is lossless.
         let micros = dt.timestamp_subsec_micros();
         let dt = dt.with_nanosecond(micros * 1_000).unwrap_or(dt);
-        CdsTimestamp(dt)
+        LdsTimestamp(dt)
     }
 
     pub fn as_datetime(&self) -> &DateTime<Utc> {
@@ -31,13 +31,13 @@ impl CdsTimestamp {
     }
 }
 
-impl fmt::Display for CdsTimestamp {
+impl fmt::Display for LdsTimestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dt = &self.0;
         let micros = dt.timestamp_subsec_micros();
         write!(
             f,
-            "CDS{}.{}.{:06}Z",
+            "LDS{}.{}.{:06}Z",
             dt.format("%Y%m%d"),
             dt.format("%H%M%S"),
             micros
@@ -45,17 +45,17 @@ impl fmt::Display for CdsTimestamp {
     }
 }
 
-impl FromStr for CdsTimestamp {
-    type Err = CriticalDsError;
+impl FromStr for LdsTimestamp {
+    type Err = LiminalDsError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason: &str| CriticalDsError::InvalidCdsTimestamp {
+        let err = |reason: &str| LiminalDsError::InvalidLdsTimestamp {
             value: s.to_string(),
             reason: reason.to_string(),
         };
 
-        // Expected format: CDS20260307.191028.123456Z
-        let s = s.strip_prefix("CDS").ok_or_else(|| err("missing 'CDS' prefix"))?;
+        // Expected format: LDS20260307.191028.123456Z
+        let s = s.strip_prefix("LDS").ok_or_else(|| err("missing 'LDS' prefix"))?;
         let s = s.strip_suffix('Z').ok_or_else(|| err("missing 'Z' suffix"))?;
 
         // Split into three parts: YYYYMMDD, HHmmss, microseconds
@@ -95,29 +95,29 @@ impl FromStr for CdsTimestamp {
             .with_nanosecond(micros * 1_000)
             .ok_or_else(|| err("could not set subsecond component"))?;
 
-        Ok(CdsTimestamp(dt))
+        Ok(LdsTimestamp(dt))
     }
 }
 
-impl PartialOrd for CdsTimestamp {
+impl PartialOrd for LdsTimestamp {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for CdsTimestamp {
+impl Ord for LdsTimestamp {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
     }
 }
 
-impl Serialize for CdsTimestamp {
+impl Serialize for LdsTimestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
     }
 }
 
-impl<'de> Deserialize<'de> for CdsTimestamp {
+impl<'de> Deserialize<'de> for LdsTimestamp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
@@ -128,24 +128,24 @@ impl<'de> Deserialize<'de> for CdsTimestamp {
 mod tests {
     use super::*;
 
-    fn fixed_ts() -> CdsTimestamp {
+    fn fixed_ts() -> LdsTimestamp {
         // 2026-03-07 19:10:28.123456 UTC
         let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
             .unwrap()
             .and_hms_micro_opt(19, 10, 28, 123_456)
             .unwrap()
             .and_utc();
-        CdsTimestamp::from_datetime(dt)
+        LdsTimestamp::from_datetime(dt)
     }
 
     #[test]
     fn now_formats_correctly() {
-        let ts = CdsTimestamp::now();
+        let ts = LdsTimestamp::now();
         let s = ts.to_string();
-        assert!(s.starts_with("CDS"), "expected 'CDS' prefix, got: {s}");
+        assert!(s.starts_with("LDS"), "expected 'LDS' prefix, got: {s}");
         assert!(s.ends_with('Z'), "expected 'Z' suffix, got: {s}");
         // Strip CDS prefix and Z suffix, split into 3 dot-separated segments.
-        let inner = s.strip_prefix("CDS").unwrap().strip_suffix('Z').unwrap();
+        let inner = s.strip_prefix("LDS").unwrap().strip_suffix('Z').unwrap();
         let parts: Vec<&str> = inner.split('.').collect();
         assert_eq!(parts.len(), 3, "expected 3 segments, got: {parts:?}");
         assert_eq!(parts[0].len(), 8, "date segment must be 8 chars");
@@ -157,28 +157,28 @@ mod tests {
     fn round_trip_to_string_and_parse() {
         let ts = fixed_ts();
         let s = ts.to_string();
-        let parsed: CdsTimestamp = s.parse().expect("parse should succeed");
+        let parsed: LdsTimestamp = s.parse().expect("parse should succeed");
         assert_eq!(ts, parsed);
     }
 
     #[test]
     fn round_trip_now() {
-        let ts = CdsTimestamp::now();
+        let ts = LdsTimestamp::now();
         let s = ts.to_string();
-        let parsed: CdsTimestamp = s.parse().expect("parse should succeed");
+        let parsed: LdsTimestamp = s.parse().expect("parse should succeed");
         assert_eq!(ts, parsed);
     }
 
     #[test]
     fn ordering_earlier_less_than_later() {
-        let ts1 = CdsTimestamp::from_datetime(
+        let ts1 = LdsTimestamp::from_datetime(
             chrono::NaiveDate::from_ymd_opt(2025, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap()
                 .and_utc(),
         );
-        let ts2 = CdsTimestamp::from_datetime(
+        let ts2 = LdsTimestamp::from_datetime(
             chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
@@ -192,28 +192,28 @@ mod tests {
 
     #[test]
     fn from_str_rejects_missing_cds_prefix() {
-        let result = "20260307.191028.123456Z".parse::<CdsTimestamp>();
+        let result = "20260307.191028.123456Z".parse::<LdsTimestamp>();
         assert!(result.is_err(), "should reject string without 'CDS' prefix");
     }
 
     #[test]
     fn from_str_rejects_wrong_date_length() {
         // date part is 7 chars instead of 8
-        let result = "CDS2026030.191028.123456Z".parse::<CdsTimestamp>();
+        let result = "LDS2026030.191028.123456Z".parse::<LdsTimestamp>();
         assert!(result.is_err(), "should reject date with wrong length");
     }
 
     #[test]
     fn from_str_rejects_wrong_time_length() {
         // time part is 5 chars instead of 6
-        let result = "CDS20260307.19102.123456Z".parse::<CdsTimestamp>();
+        let result = "LDS20260307.19102.123456Z".parse::<LdsTimestamp>();
         assert!(result.is_err(), "should reject time with wrong length");
     }
 
     #[test]
     fn from_str_rejects_wrong_micros_length() {
         // micros part is 5 chars instead of 6
-        let result = "CDS20260307.191028.12345Z".parse::<CdsTimestamp>();
+        let result = "LDS20260307.191028.12345Z".parse::<LdsTimestamp>();
         assert!(result.is_err(), "should reject micros with wrong length");
     }
 
@@ -221,9 +221,9 @@ mod tests {
     fn serde_json_round_trip() {
         let ts = fixed_ts();
         let json = serde_json::to_string(&ts).expect("serialize");
-        // Should be a JSON string like `"CDS20260307.191028.123456Z"`
+        // Should be a JSON string like `"LDS20260307.191028.123456Z"`
         assert!(json.starts_with('"'), "expected JSON string, got: {json}");
-        let parsed: CdsTimestamp = serde_json::from_str(&json).expect("deserialize");
+        let parsed: LdsTimestamp = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(ts, parsed);
     }
 }

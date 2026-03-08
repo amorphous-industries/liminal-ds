@@ -6,19 +6,19 @@ use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValu
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
-use criticalds_core::{CdsTimestamp, ContentType, CriticalDS, CriticalDsError, SystemMetadata};
+use liminalds_core::{LdsTimestamp, ContentType, LiminalDS, LiminalDsError, SystemMetadata};
 
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
 
-fn map_err(e: CriticalDsError) -> PyErr {
+fn map_err(e: LiminalDsError) -> PyErr {
     match e {
-        CriticalDsError::ItemNotFound { name } => {
+        LiminalDsError::ItemNotFound { name } => {
             PyKeyError::new_err(format!("Item not found: '{name}'"))
         }
-        CriticalDsError::InvalidCdsTimestamp { value, reason } => {
-            PyValueError::new_err(format!("Invalid CDS timestamp '{value}': {reason}"))
+        LiminalDsError::InvalidLdsTimestamp { value, reason } => {
+            PyValueError::new_err(format!("Invalid LDS timestamp '{value}': {reason}"))
         }
         other => PyRuntimeError::new_err(other.to_string()),
     }
@@ -109,21 +109,21 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata) -> PyResult<Py<PyAny>>
     Ok(dict.into_any().unbind())
 }
 
-/// Accept either a CDS string or a timezone-aware `datetime` and return a `CdsTimestamp`.
-fn py_any_to_cds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<CdsTimestamp> {
+/// Accept either a LDS string or a timezone-aware `datetime` and return a `LdsTimestamp`.
+fn py_any_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<LdsTimestamp> {
     // Try string first.
     if let Ok(s) = v.extract::<String>() {
         return s
-            .parse::<CdsTimestamp>()
+            .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()));
     }
 
     // Assume it's a datetime object.
-    py_datetime_to_cds_timestamp(py, v)
+    py_datetime_to_lds_timestamp(py, v)
 }
 
-/// Convert a timezone-aware Python `datetime` object to a `CdsTimestamp`.
-fn py_datetime_to_cds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<CdsTimestamp> {
+/// Convert a timezone-aware Python `datetime` object to a `LdsTimestamp`.
+fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<LdsTimestamp> {
     let tzinfo = v.getattr("tzinfo")?;
     if tzinfo.is_none() {
         return Err(PyValueError::new_err(
@@ -147,27 +147,27 @@ fn py_datetime_to_cds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResul
         .and_then(|d| d.and_hms_micro_opt(hour, minute, second, microsecond))
         .ok_or_else(|| PyValueError::new_err("Invalid datetime components"))?;
 
-    Ok(CdsTimestamp::from_datetime(naive.and_utc()))
+    Ok(LdsTimestamp::from_datetime(naive.and_utc()))
 }
 
 // ---------------------------------------------------------------------------
 // Python class
 // ---------------------------------------------------------------------------
 
-/// Python wrapper around `criticalds::CriticalDS`.
-#[pyclass(name = "CriticalDS")]
-pub struct PyCriticalDS {
-    inner: Arc<CriticalDS>,
+/// Python wrapper around `criticalds::LiminalDS`.
+#[pyclass(name = "LiminalDS")]
+pub struct PyLiminalDS {
+    inner: Arc<LiminalDS>,
 }
 
 #[pymethods]
-impl PyCriticalDS {
-    /// Async factory: `await CriticalDS.create(layers)`.
+impl PyLiminalDS {
+    /// Async factory: `await LiminalDS.create(layers)`.
     #[staticmethod]
     fn create(py: Python<'_>, layers: Vec<String>) -> PyResult<Bound<'_, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let ds = CriticalDS::new(layers).await.map_err(map_err)?;
-            Ok(PyCriticalDS {
+            let ds = LiminalDS::new(layers).await.map_err(map_err)?;
+            Ok(PyLiminalDS {
                 inner: Arc::new(ds),
             })
         })
@@ -222,7 +222,7 @@ impl PyCriticalDS {
         })
     }
 
-    /// Retrieve `name`, optionally at a specific `version` (CDS string or datetime).
+    /// Retrieve `name`, optionally at a specific `version` (LDS string or datetime).
     /// Returns `(bytes, metadata_dict)`.
     #[pyo3(signature = (name, version=None))]
     fn get<'py>(
@@ -234,9 +234,9 @@ impl PyCriticalDS {
         let inner = self.inner.clone();
 
         // Resolve the optional version before entering the async block.
-        let version_ts: Option<CdsTimestamp> = match version {
+        let version_ts: Option<LdsTimestamp> = match version {
             None => None,
-            Some(v) => Some(py_any_to_cds_timestamp(py, v)?),
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -311,11 +311,11 @@ impl PyCriticalDS {
 // Module-level functions
 // ---------------------------------------------------------------------------
 
-/// Convert a CDS timestamp string to a timezone-aware UTC `datetime.datetime`.
+/// Convert a LDS timestamp string to a timezone-aware UTC `datetime.datetime`.
 #[pyfunction]
-fn cds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
+fn lds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
     let ts = cds
-        .parse::<CdsTimestamp>()
+        .parse::<LdsTimestamp>()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let dt = ts.as_datetime();
@@ -336,21 +336,21 @@ fn cds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
     Ok(py_dt.into_any().unbind())
 }
 
-/// Convert a timezone-aware `datetime.datetime` to a CDS timestamp string.
+/// Convert a timezone-aware `datetime.datetime` to a LDS timestamp string.
 #[pyfunction]
-fn datetime_to_cds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
-    Ok(py_datetime_to_cds_timestamp(py, dt)?.to_string())
+fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(py_datetime_to_lds_timestamp(py, dt)?.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
-/// The `criticalds` Python extension module.
+/// The `liminalds` Python extension module.
 #[pymodule]
-fn criticalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyCriticalDS>()?;
-    m.add_function(wrap_pyfunction!(cds_to_datetime, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime_to_cds, m)?)?;
+fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyLiminalDS>()?;
+    m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     Ok(())
 }

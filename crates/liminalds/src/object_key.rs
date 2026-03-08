@@ -1,12 +1,12 @@
 use uuid::Uuid;
 
-use crate::error::CriticalDsError;
-use crate::timestamp::CdsTimestamp;
+use crate::error::LiminalDsError;
+use crate::timestamp::LdsTimestamp;
 
 /// Validates that an item name does not contain `.`.
-pub fn validate_item_name(name: &str) -> Result<(), CriticalDsError> {
+pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
     if name.contains('.') {
-        return Err(CriticalDsError::InvalidItemName {
+        return Err(LiminalDsError::InvalidItemName {
             name: name.to_string(),
         });
     }
@@ -20,14 +20,14 @@ pub fn objects_prefix(name: &str) -> String {
 }
 
 /// Returns the S3 object key for a versioned item.
-/// e.g. `objects/my/item.CDS20260307.191028.123456Z`
-pub fn object_key(name: &str, version: &CdsTimestamp) -> String {
+/// e.g. `objects/my/item.LDS20260307.191028.123456Z`
+pub fn object_key(name: &str, version: &LdsTimestamp) -> String {
     format!("objects/{name}.{version}")
 }
 
 /// Returns the S3 key for a deletion marker.
-/// e.g. `objects/my/item.CDS20260307.191028.123456Z.DELETED`
-pub fn deletion_key(name: &str, version: &CdsTimestamp) -> String {
+/// e.g. `objects/my/item.LDS20260307.191028.123456Z.DELETED`
+pub fn deletion_key(name: &str, version: &LdsTimestamp) -> String {
     format!("objects/{name}.{version}.DELETED")
 }
 
@@ -54,11 +54,11 @@ pub fn schema_key(sha256_hex: &str) -> String {
 pub enum ParsedObjectKey {
     Version {
         name: String,
-        version: CdsTimestamp,
+        version: LdsTimestamp,
     },
     Deletion {
         name: String,
-        version: CdsTimestamp,
+        version: LdsTimestamp,
     },
 }
 
@@ -71,22 +71,22 @@ impl ParsedObjectKey {
     pub fn parse(key: &str) -> Option<ParsedObjectKey> {
         let rest = key.strip_prefix("objects/")?;
 
-        // A CDS timestamp looks like `CDS20260307.191028.123456Z` — 3 dot-separated segments
+        // A LDS timestamp looks like `LDS20260307.191028.123456Z` — 3 dot-separated segments
         // after the `CDS` prefix. The full key suffix is `{name}.{ts}` or `{name}.{ts}.DELETED`.
         //
-        // Strategy: find the `CDS` marker that starts the timestamp.
-        let cds_pos = rest.find(".CDS")?;
+        // Strategy: find the `LDS` marker that starts the timestamp.
+        let cds_pos = rest.find(".LDS")?;
         let name = &rest[..cds_pos];
         let after_name = &rest[cds_pos + 1..]; // strip the leading dot
 
         if let Some(ts_str) = after_name.strip_suffix(".DELETED") {
-            let version: CdsTimestamp = ts_str.parse().ok()?;
+            let version: LdsTimestamp = ts_str.parse().ok()?;
             Some(ParsedObjectKey::Deletion {
                 name: name.to_string(),
                 version,
             })
         } else {
-            let version: CdsTimestamp = after_name.parse().ok()?;
+            let version: LdsTimestamp = after_name.parse().ok()?;
             Some(ParsedObjectKey::Version {
                 name: name.to_string(),
                 version,
@@ -99,13 +99,13 @@ impl ParsedObjectKey {
 mod tests {
     use super::*;
 
-    fn fixed_ts() -> CdsTimestamp {
+    fn fixed_ts() -> LdsTimestamp {
         let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
             .unwrap()
             .and_hms_micro_opt(19, 10, 28, 123_456)
             .unwrap()
             .and_utc();
-        CdsTimestamp::from_datetime(dt)
+        LdsTimestamp::from_datetime(dt)
     }
 
     #[test]
@@ -118,7 +118,7 @@ mod tests {
         let result = validate_item_name("bad.name");
         assert!(result.is_err());
         match result.unwrap_err() {
-            crate::error::CriticalDsError::InvalidItemName { name } => {
+            crate::error::LiminalDsError::InvalidItemName { name } => {
                 assert_eq!(name, "bad.name");
             }
             other => panic!("expected InvalidItemName, got: {other:?}"),
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn parse_returns_none_for_no_cds_component() {
-        // No CDS timestamp in the key
+        // No LDS timestamp in the key
         let key = "objects/my/item.notacdskey";
         assert!(ParsedObjectKey::parse(key).is_none());
     }

@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "crates/criticalds",
-    "crates/criticalds-py",
+    "crates/liminalds",
+    "crates/liminalds-py",
 ]
 resolver = "2"

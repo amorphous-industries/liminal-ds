@@ -1,4 +1,4 @@
-# CriticalDS
+# LiminalDS
 
 This is a data store built over S3. It is a distributed append-only data store.
 
@@ -6,7 +6,7 @@ This is a data store built over S3. It is a distributed append-only data store.
 >
 > The overall architecture is reminiscent of Delta Lake / Iceberg-style lakehouse designs, which is a well-validated pattern for S3-backed stores. The separation of `objects/`, `metadata/`, and `data/` namespaces is clean. A few observations:
 >
-> - **Object path design**: `item_version` is a compact timestamp with microsecond precision, prefixed with `CDS` — e.g. `CDS20260307.191028.123456Z`. Dot separators between the date, time, and microsecond components improve human readability while keeping the format purely alphanumeric (dots are S3-safe), and fixed-width components preserve correct lexicographic sort order. Aligns natively with Python `datetime` and Arrow's default timestamp resolution.
+> - **Object path design**: `item_version` is a compact timestamp with microsecond precision, prefixed with `CDS` — e.g. `LDS20260307.191028.123456Z`. Dot separators between the date, time, and microsecond components improve human readability while keeping the format purely alphanumeric (dots are S3-safe), and fixed-width components preserve correct lexicographic sort order. Aligns natively with Python `datetime` and Arrow's default timestamp resolution.
 >
 > - **Indirection via UUID**: Storing data and metadata at a UUID path rather than at the item path is a good choice — it makes atomic replacement safe and avoids overwriting in-flight reads. The `objects/` key acts as the index, which is familiar from object stores like Delta Log.
 >
@@ -18,14 +18,14 @@ This is a data store built over S3. It is a distributed append-only data store.
 >
 > - **Arrow / structured data**: First-class Arrow support is a strong differentiator. Arrow schemas are stored as separate content-addressed objects at `schemas/{sha256}`, keeping metadata documents small regardless of schema complexity and deduplicating schemas shared across versions.
 >
-> - **Python client**: The Python client wraps the Rust library via PyO3/Maturin, keeping behaviour identical across both languages and avoiding a two-implementation maintenance burden. Both sides use async I/O — Rust via `tokio`, Python via `asyncio` bridged with `pyo3-asyncio`. All version parameters accept either a `CDS` timestamp string or a timezone-aware Python `datetime`; utility functions `cds_to_datetime` and `datetime_to_cds` are exposed for explicit conversion.
+> - **Python client**: The Python client wraps the Rust library via PyO3/Maturin, keeping behaviour identical across both languages and avoiding a two-implementation maintenance burden. Both sides use async I/O — Rust via `tokio`, Python via `asyncio` bridged with `pyo3-asyncio`. All version parameters accept either a `CDS` timestamp string or a timezone-aware Python `datetime`; utility functions `lds_to_datetime` and `datetime_to_lds` are exposed for explicit conversion.
 
 A store will be rooted in an s3 location such as `s3://mybucket/myapp/foo`.
 
 When an item is written to the store, the following objects are created in order:
 1. `s3://mybucket/myapp/foo/data/{id}`: contains the actual data. `id` will be a UUID that is generated when the item is written to the store.
 2. `s3://mybucket/myapp/foo/metadata/{id}`: contains the full metadata document.
-3. `s3://mybucket/myapp/foo/objects/{item_name}.{item_version}`: contains some system metadata about the item, such as its size, content type, date written, and and id. `item_version` is a compact timestamp of the form `CDS20260307.191028.123456Z`. `item_name` may contain `/` to allow a pseudo-folder hierarchy (e.g. `sensors/temperature/station42`), but must not contain `.` as it is used as the separator between name and version.
+3. `s3://mybucket/myapp/foo/objects/{item_name}.{item_version}`: contains some system metadata about the item, such as its size, content type, date written, and and id. `item_version` is a compact timestamp of the form `LDS20260307.191028.123456Z`. `item_name` may contain `/` to allow a pseudo-folder hierarchy (e.g. `sensors/temperature/station42`), but must not contain `.` as it is used as the separator between name and version.
 
 The `objects/` key is written last and acts as the commit point — if a failure occurs before it is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects may be left behind in this case and can be cleaned up by a garbage collection process.
 
@@ -58,23 +58,23 @@ The store should support "layering":
 - The main language will be rust, but we will also provide a python client for ease of use. The python client will wrap the rust library via PyO3/Maturin.
 - Both the Rust library and Python client will use async I/O. The Rust implementation will use `tokio`. The Python client will expose an async API compatible with `asyncio`, using `pyo3-asyncio` to bridge the two runtimes.
 - In the Python API, all version parameters that accept a `CDS` timestamp will also accept a Python `datetime` object. Utility methods will be provided to convert between `CDS` timestamps and Python `datetime` objects:
-  - `cds_to_datetime(cds: str) -> datetime`
-  - `datetime_to_cds(dt: datetime) -> str`
+  - `lds_to_datetime(cds: str) -> datetime`
+  - `datetime_to_lds(dt: datetime) -> str`
   - Python `datetime` objects passed as version parameters must be timezone-aware; naive datetimes should be rejected with a clear error.
 - arrow will be used for structured data, and the store will support writing and reading arrow tables as a first-class data type.
 
 ## Future Work
 - **Metadata index**: A future metadata index will enable rich querying over the store. Key design considerations:
   - The index must be **unstructured** — metadata is schemaless, so the index must handle arbitrary JSON documents without a predefined schema. Suitable backends include DuckDB (JSON support + file-backed), SQLite with JSON1, or a purpose-built inverted index.
-  - The **`objects/` prefix is the changelog** — the index is fully reconstructible by scanning all `objects/` keys. Initial builds do a full scan; incremental updates can be driven by periodic scans filtered to CDS timestamps after a watermark, or by S3 event notifications (`s3:ObjectCreated` on the `objects/` prefix via SNS/SQS).
+  - The **`objects/` prefix is the changelog** — the index is fully reconstructible by scanning all `objects/` keys. Initial builds do a full scan; incremental updates can be driven by periodic scans filtered to LDS timestamps after a watermark, or by S3 event notifications (`s3:ObjectCreated` on the `objects/` prefix via SNS/SQS).
   - The index must apply the same **last-writer-wins and deletion-marker logic** as the store, including layer-aware merging.
   - The index should only need to read **metadata documents** — never `data/` objects. All queryable fields must be present in metadata.
   - The index is a **derived view**, never the source of truth. It can always be dropped and rebuilt from the store.
-- **`compile(versions?: [CDS timestamp], from_date?: CDS timestamp, to_date?: CDS timestamp, schema_merge?: SchemaMergePolicy)`** -> Arrow table — appends versions of a structured data item into a single Arrow table. If `versions` is provided, those versions are used in the given order; otherwise all versions in the store are included, optionally filtered by `from_date`/`to_date`. `schema_merge` controls how schema differences across versions are handled (e.g. strict — fail on mismatch; union — merge fields; or none — no merging, all versions must share an identical schema).
+- **`compile(versions?: [LDS timestamp], from_date?: LDS timestamp, to_date?: LDS timestamp, schema_merge?: SchemaMergePolicy)`** -> Arrow table — appends versions of a structured data item into a single Arrow table. If `versions` is provided, those versions are used in the given order; otherwise all versions in the store are included, optionally filtered by `from_date`/`to_date`. `schema_merge` controls how schema differences across versions are handled (e.g. strict — fail on mismatch; union — merge fields; or none — no merging, all versions must share an identical schema).
 
 ## API Design
 - `put` -> metadata
-- `get(version?: CDS timestamp)` -> data, metadata
+- `get(version?: LDS timestamp)` -> data, metadata
 - `list(prefix?: string)` -> metadata — lists all versions of all items under an optional name prefix, sorted lexicographically by name then version. Deletion markers are included. Callers that want only the latest version per item must do the reduction client-side.
 - `list_versions(name: string)` -> [metadata] — returns all versions of a single named item in ascending version order, including deletion markers.
 - `delete` -> ()
