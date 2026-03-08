@@ -96,10 +96,15 @@ jobs:
         working-directory: crates/liminalds-py
         run: python -m pytest tests/test_integration.py -v
 
-  publish:
+  # ---------------------------------------------------------------------------
+  # Prerelease: publish a dev wheel on every PR (same-repo only)
+  # ---------------------------------------------------------------------------
+  prerelease:
     runs-on: ubuntu-latest
     needs: [unit-tests, integration-tests]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
 
     permissions:
       id-token: write
@@ -127,6 +132,100 @@ jobs:
       - name: Install build tools
         run: pip install maturin twine
 
+      - name: Stamp prerelease version
+        run: |
+          BASE_VERSION=$(cat VERSION | tr -d '[:space:]')
+          PR_NUMBER=${{ github.event.pull_request.number }}
+          # run_number increments per workflow run (not per attempt), so each
+          # push to a PR gets a unique version.
+          RUN=${{ github.run_number }}
+
+          # PEP 440 dev version: 0.2.0.dev42001
+          PY_VERSION="${BASE_VERSION}.dev${PR_NUMBER}$(printf '%03d' "${RUN}")"
+
+          echo "PY_VERSION=${PY_VERSION}" >> "$GITHUB_ENV"
+          echo "Prerelease version: ${PY_VERSION}"
+
+          # Only stamp pyproject.toml — maturin uses it for the wheel version.
+          # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
+          # valid semver, and we don't publish the Rust crates).
+          sed -i "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
+            crates/liminalds-py/pyproject.toml
+
+          echo "--- Stamped version ---"
+          grep '^version' crates/liminalds-py/pyproject.toml
+
+      - name: Build Python wheel
+        working-directory: crates/liminalds-py
+        run: maturin build --release
+
+      - name: Publish prerelease to CodeArtifact
+        run: |
+          aws codeartifact login --tool twine \
+            --domain amorphous-industries \
+            --domain-owner 907366600011 \
+            --repository pypi-internal
+          upload_output=$(twine upload --repository codeartifact target/wheels/* 2>&1)
+          upload_exit=$?
+          echo "$upload_output"
+          if [ $upload_exit -ne 0 ] && ! echo "$upload_output" | grep -q "already exists"; then
+            exit $upload_exit
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Release: publish a release wheel and tag on push to main
+  # ---------------------------------------------------------------------------
+  release:
+    runs-on: ubuntu-latest
+    needs: [unit-tests, integration-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      id-token: write
+      contents: write
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::907366600011:role/github-actions-publish-pypi
+          aws-region: us-west-2
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+
+      - name: Install build tools
+        run: pip install maturin twine
+
+      - name: Stamp release version
+        run: |
+          VERSION=$(cat VERSION | tr -d '[:space:]')
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Release version: ${VERSION}"
+
+          # Stamp Cargo.toml files
+          sed -i "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+            crates/liminalds/Cargo.toml \
+            crates/liminalds-py/Cargo.toml
+
+          # Stamp pyproject.toml
+          sed -i "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+            crates/liminalds-py/pyproject.toml
+
+          echo "--- Stamped versions ---"
+          grep '^version' crates/liminalds/Cargo.toml
+          grep '^version' crates/liminalds-py/Cargo.toml
+          grep '^version' crates/liminalds-py/pyproject.toml
+
       - name: Build Python wheel
         working-directory: crates/liminalds-py
         run: maturin build --release
@@ -142,4 +241,16 @@ jobs:
           echo "$upload_output"
           if [ $upload_exit -ne 0 ] && ! echo "$upload_output" | grep -q "already exists"; then
             exit $upload_exit
+          fi
+
+      - name: Tag release
+        run: |
+          TAG="v${VERSION}"
+          # Check remote for the tag (shallow checkouts don't fetch tags)
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "Tag ${TAG} already exists on remote, skipping."
+          else
+            git tag "${TAG}"
+            git push origin "${TAG}"
+            echo "Created and pushed tag ${TAG}"
           fi
