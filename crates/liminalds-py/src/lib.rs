@@ -655,6 +655,7 @@ impl PyBinaryAccessor {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         let name = self.name.clone();
+        let expected_mime = self.mime_type.clone();
 
         let version_ts: Option<LdsTimestamp> = match version {
             None => None,
@@ -668,11 +669,11 @@ impl PyBinaryAccessor {
                 .map_err(map_err)?;
 
             match &meta.content_type {
-                ContentType::Binary { .. } => {}
+                ContentType::Binary { mime_type } if mime_type == &expected_mime => {}
                 other => {
                     return Err(PyValueError::new_err(format!(
-                        "expected binary content type, got {:?}",
-                        other
+                        "expected binary with mime_type {:?}, got {:?}",
+                        expected_mime, other
                     )));
                 }
             }

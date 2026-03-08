@@ -67,8 +67,8 @@ cd crates/liminalds-py && maturin develop
 Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get`, `list_versions`, `delete`.
 
 - `store.json(name)` → `JsonAccessor` — auto-serializes/deserializes JSON
-- `store.arrow(name, compression?)` → `ArrowAccessor` — put/get Arrow RecordBatches; also has `put_pandas`/`get_pandas` (Python)
-- `store.binary(name, mime_type?)` → `BinaryAccessor` — pass-through bytes with a fixed MIME type
+- `store.arrow(name, compression)` → `ArrowAccessor` — put/get Arrow RecordBatches; also has `put_pandas`/`get_pandas` (Python). `compression` defaults to `"lz4"` in Python, required in Rust.
+- `store.binary(name, mime_type)` → `BinaryAccessor` — pass-through bytes with a fixed MIME type. `mime_type` defaults to `"application/octet-stream"` in Python, required in Rust.
 
 ### Untyped API (escape hatch)
 

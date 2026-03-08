@@ -157,10 +157,13 @@ impl<'a> BinaryAccessor<'a> {
     ) -> Result<(Bytes, SystemMetadata), LiminalDsError> {
         let (data, meta) = self.store.get(&self.name, version).await?;
         match &meta.content_type {
-            ContentType::Binary { .. } => {}
+            ContentType::Binary { mime_type } if mime_type == &self.mime_type => {}
             other => {
                 return Err(LiminalDsError::UnsupportedContentType {
-                    content_type: format!("expected binary, got {:?}", other),
+                    content_type: format!(
+                        "expected binary with mime_type {:?}, got {:?}",
+                        self.mime_type, other
+                    ),
                 })
             }
         }

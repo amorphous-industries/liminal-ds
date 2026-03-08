@@ -237,7 +237,7 @@ let meta = store.put(
 ).await?;
 
 let (data, meta) = store.get("sensors/temperature/station42", None).await?;
-let items = store.list(Some("sensors/")).await?;
+let items = store.list(Some("sensors")).await?;
 store.delete("sensors/temperature/station42").await?;
 ```
 
@@ -291,7 +291,7 @@ async def main():
         user_metadata={"source": "iot"},
     )
     data, meta = await store.get("sensors/temperature/station42")
-    items = await store.list(prefix="sensors/")
+    items = await store.list(prefix="sensors")
     await store.delete("sensors/temperature/station42")
 
     # Utility: convert between LDS strings and Python datetime objects.
