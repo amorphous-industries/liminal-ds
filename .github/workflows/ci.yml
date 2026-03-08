@@ -136,7 +136,9 @@ jobs:
         run: |
           BASE_VERSION=$(cat VERSION | tr -d '[:space:]')
           PR_NUMBER=${{ github.event.pull_request.number }}
-          RUN=${{ github.run_attempt }}
+          # run_number increments per workflow run (not per attempt), so each
+          # push to a PR gets a unique version.
+          RUN=${{ github.run_number }}
 
           # PEP 440 dev version: 0.2.0.dev42001
           PY_VERSION="${BASE_VERSION}.dev${PR_NUMBER}$(printf '%03d' "${RUN}")"
@@ -244,8 +246,9 @@ jobs:
       - name: Tag release
         run: |
           TAG="v${VERSION}"
-          if git rev-parse "${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists, skipping."
+          # Check remote for the tag (shallow checkouts don't fetch tags)
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "Tag ${TAG} already exists on remote, skipping."
           else
             git tag "${TAG}"
             git push origin "${TAG}"
