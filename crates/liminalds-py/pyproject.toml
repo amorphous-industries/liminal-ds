@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "liminalds"
-version = "0.1.0"
+version = "0.0.0" # stamped by CI from VERSION file
 description = "Python bindings for the liminalds S3-backed append-only data store"
 requires-python = ">=3.8"
 classifiers = [
