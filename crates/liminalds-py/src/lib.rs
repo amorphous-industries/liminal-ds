@@ -1,10 +1,14 @@
+use std::ffi::CString;
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
+use arrow::ffi_stream::FFI_ArrowArrayStream;
+use arrow::record_batch::RecordBatchIterator;
 use bytes::Bytes;
 use chrono::{Datelike, Timelike};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
+use pyo3::types::{PyCapsule, PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
 use liminalds_core::{
     ArrowCompression, ContentType, LdsTimestamp, LiminalDS, LiminalDsError, SystemMetadata,
@@ -217,23 +221,29 @@ fn py_arrow_to_feather_bytes(
     Ok(bytes_val)
 }
 
-/// Deserialize Feather v2 bytes to a pyarrow RecordBatch.
+/// Export a Rust RecordBatch to a pyarrow RecordBatch via the Arrow C Data Interface.
 ///
-/// If the file contains multiple batches, `read_all()` returns a Table
-/// which is then combined into a single RecordBatch.
-fn feather_bytes_to_py_batch<'py>(
+/// Creates an FFI_ArrowArrayStream, wraps it in a PyCapsule, and lets pyarrow
+/// consume it — zero-copy for the array buffers.
+fn recordbatch_to_py<'py>(
     py: Python<'py>,
-    data: &[u8],
+    batch: RecordBatch,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pa = py.import("pyarrow")?;
-    let ipc = pa.getattr("ipc")?;
+    let schema = batch.schema();
+    let reader: Box<dyn arrow::record_batch::RecordBatchReader + Send> =
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+    let ffi_stream = FFI_ArrowArrayStream::new(reader);
 
-    let py_bytes = PyBytes::new(py, data);
-    let buf_reader = pa.call_method1("BufferReader", (&py_bytes,))?;
-    let reader = ipc.call_method1("open_file", (&buf_reader,))?;
-    // read_all() returns a Table that merges all batches, then combine into one batch
-    let table = reader.call_method0("read_all")?;
-    table.call_method0("combine_chunks")?
+    let capsule_name = CString::new("arrow_array_stream").unwrap();
+    let capsule = PyCapsule::new(py, ffi_stream, Some(capsule_name))?;
+
+    let pa = py.import("pyarrow")?;
+    let rb_reader = pa
+        .getattr("RecordBatchReader")?
+        .call_method1("from_stream", (&capsule,))?;
+    rb_reader
+        .call_method0("read_all")?
+        .call_method0("combine_chunks")?
         .call_method0("to_batches")?
         .call_method1("__getitem__", (0i64,))
 }
@@ -399,8 +409,13 @@ impl PyLiminalDS {
                 }
             }
 
+            // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
+            let batch = liminalds_core::arrow::decode(&data)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
             Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let py_batch = feather_bytes_to_py_batch(py, &data)?;
+                // Export to pyarrow via Arrow C Data Interface (cheap pointer handoff)
+                let py_batch = recordbatch_to_py(py, batch)?;
                 let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
             })
