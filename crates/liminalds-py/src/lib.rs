@@ -267,6 +267,454 @@ fn recordbatch_to_py<'py>(
 }
 
 // ---------------------------------------------------------------------------
+// Typed accessor classes
+// ---------------------------------------------------------------------------
+
+/// Name-bound accessor for JSON data. Auto-serializes/deserializes Python
+/// dicts to JSON bytes.
+///
+/// ```python
+/// js = store.json("config/settings")
+/// meta = await js.put({"key": "value"})
+/// data, meta = await js.get()
+/// ```
+#[pyclass(name = "JsonAccessor")]
+pub struct PyJsonAccessor {
+    inner: Arc<LiminalDS>,
+    name: String,
+}
+
+#[pymethods]
+impl PyJsonAccessor {
+    /// The item name this accessor is bound to.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Store a JSON-serializable Python object. Returns a metadata dict.
+    #[pyo3(signature = (data, user_metadata=None))]
+    fn put<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+
+        // Serialize the Python object to JSON bytes.
+        let json_mod = py.import("json")?;
+        let json_str: String = json_mod.call_method1("dumps", (data,))?.extract()?;
+        let data = Bytes::from(json_str.into_bytes());
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ContentType::Json, user_meta)
+                .await
+                .map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Retrieve and deserialize the item as a Python object.
+    /// Returns `(data, metadata_dict)`.
+    #[pyo3(signature = (version=None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            match &meta.content_type {
+                ContentType::Json => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected json content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let json_mod = py.import("json")?;
+                let json_str =
+                    std::str::from_utf8(&data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let py_data = json_mod.call_method1("loads", (json_str,))?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// List all versions of this item.
+    fn list_versions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let results = inner.list_versions(&name).await.map_err(map_err)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for meta in results {
+                    list.append(metadata_to_dict(py, meta)?)?;
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
+    /// Write a deletion marker.
+    fn delete<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete(&name).await.map_err(map_err)?;
+            Ok(())
+        })
+    }
+}
+
+/// Name-bound accessor for Arrow (Feather v2) data.
+///
+/// ```python
+/// ar = store.arrow("models/embeddings")
+/// meta = await ar.put(record_batch)
+/// batch, meta = await ar.get()
+/// df, meta = await ar.get_pandas()
+/// ```
+#[pyclass(name = "ArrowAccessor")]
+pub struct PyArrowAccessor {
+    inner: Arc<LiminalDS>,
+    name: String,
+    compression: ArrowCompression,
+}
+
+#[pymethods]
+impl PyArrowAccessor {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[getter]
+    fn compression(&self) -> String {
+        self.compression.to_string()
+    }
+
+    /// Store a pyarrow RecordBatch or Table. Returns a metadata dict.
+    #[pyo3(signature = (data, user_metadata=None))]
+    fn put<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+        let comp = self.compression;
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+
+        let feather_bytes = py_arrow_to_feather_bytes(py, data, comp)?;
+        let data = Bytes::from(feather_bytes);
+        let ct = ContentType::Arrow { compression: comp };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ct, user_meta)
+                .await
+                .map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Retrieve as a pyarrow RecordBatch. Returns `(RecordBatch, metadata_dict)`.
+    #[pyo3(signature = (version=None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            match &meta.content_type {
+                ContentType::Arrow { .. } => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected arrow content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            let batch = liminalds_core::arrow::decode(&data)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_batch = recordbatch_to_py(py, batch)?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// Store a pandas DataFrame. Returns a metadata dict.
+    #[pyo3(signature = (df, preserve_index=false, user_metadata=None))]
+    fn put_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        df: &Bound<'py, PyAny>,
+        preserve_index: bool,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+        let comp = self.compression;
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+
+        lazy_import(py, "pandas", "put_pandas")?;
+        let pa = lazy_import(py, "pyarrow", "put_pandas")?;
+
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("preserve_index", preserve_index)?;
+        let table = pa
+            .getattr("Table")?
+            .call_method("from_pandas", (df,), Some(&kwargs))?;
+
+        let feather_bytes = py_arrow_to_feather_bytes(py, &table, comp)?;
+        let data = Bytes::from(feather_bytes);
+        let ct = ContentType::Arrow { compression: comp };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ct, user_meta)
+                .await
+                .map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Retrieve as a pandas DataFrame. Returns `(DataFrame, metadata_dict)`.
+    #[pyo3(signature = (version=None))]
+    fn get_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            match &meta.content_type {
+                ContentType::Arrow { .. } => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected arrow content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            let batch = liminalds_core::arrow::decode(&data)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                lazy_import(py, "pandas", "get_pandas")?;
+                lazy_import(py, "pyarrow", "get_pandas")?;
+                let py_batch = recordbatch_to_py(py, batch)?;
+                let df = py_batch.call_method0("to_pandas")?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [df, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// List all versions of this item.
+    fn list_versions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let results = inner.list_versions(&name).await.map_err(map_err)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for meta in results {
+                    list.append(metadata_to_dict(py, meta)?)?;
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
+    /// Write a deletion marker.
+    fn delete<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete(&name).await.map_err(map_err)?;
+            Ok(())
+        })
+    }
+}
+
+/// Name-bound accessor for binary data.
+///
+/// ```python
+/// bin = store.binary("attachments/report", mime_type="application/pdf")
+/// meta = await bin.put(pdf_bytes)
+/// data, meta = await bin.get()
+/// ```
+#[pyclass(name = "BinaryAccessor")]
+pub struct PyBinaryAccessor {
+    inner: Arc<LiminalDS>,
+    name: String,
+    mime_type: String,
+}
+
+#[pymethods]
+impl PyBinaryAccessor {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[getter]
+    fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    /// Store binary data. Returns a metadata dict.
+    #[pyo3(signature = (data, user_metadata=None))]
+    fn put<'py>(
+        &self,
+        py: Python<'py>,
+        data: Vec<u8>,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+        let ct = ContentType::Binary {
+            mime_type: self.mime_type.clone(),
+        };
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+        let data = Bytes::from(data);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ct, user_meta)
+                .await
+                .map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Retrieve the binary payload. Returns `(bytes, metadata_dict)`.
+    #[pyo3(signature = (version=None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            match &meta.content_type {
+                ContentType::Binary { .. } => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected binary content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_bytes: Bound<'_, PyAny> = PyBytes::new(py, &data).into_any();
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_bytes, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// List all versions of this item.
+    fn list_versions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let results = inner.list_versions(&name).await.map_err(map_err)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for meta in results {
+                    list.append(metadata_to_dict(py, meta)?)?;
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
+    /// Write a deletion marker.
+    fn delete<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let name = self.name.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete(&name).await.map_err(map_err)?;
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Python class
 // ---------------------------------------------------------------------------
 
@@ -588,6 +1036,55 @@ impl PyLiminalDS {
             Ok(())
         })
     }
+
+    // -- Typed accessor factories ---------------------------------------------
+
+    /// Return a name-bound JSON accessor.
+    ///
+    /// ```python
+    /// js = store.json("config/settings")
+    /// meta = await js.put({"key": "value"})
+    /// data, meta = await js.get()
+    /// ```
+    fn json(&self, name: String) -> PyJsonAccessor {
+        PyJsonAccessor {
+            inner: self.inner.clone(),
+            name,
+        }
+    }
+
+    /// Return a name-bound Arrow accessor.
+    ///
+    /// ```python
+    /// ar = store.arrow("models/embeddings")
+    /// meta = await ar.put(record_batch)
+    /// batch, meta = await ar.get()
+    /// ```
+    #[pyo3(signature = (name, compression="lz4"))]
+    fn arrow(&self, name: String, compression: &str) -> PyResult<PyArrowAccessor> {
+        let comp = parse_compression(compression)?;
+        Ok(PyArrowAccessor {
+            inner: self.inner.clone(),
+            name,
+            compression: comp,
+        })
+    }
+
+    /// Return a name-bound binary accessor.
+    ///
+    /// ```python
+    /// bin = store.binary("attachments/report", mime_type="application/pdf")
+    /// meta = await bin.put(pdf_bytes)
+    /// data, meta = await bin.get()
+    /// ```
+    #[pyo3(signature = (name, mime_type="application/octet-stream"))]
+    fn binary(&self, name: String, mime_type: &str) -> PyBinaryAccessor {
+        PyBinaryAccessor {
+            inner: self.inner.clone(),
+            name,
+            mime_type: mime_type.to_string(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +1130,9 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 #[pymodule]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLiminalDS>()?;
+    m.add_class::<PyJsonAccessor>()?;
+    m.add_class::<PyArrowAccessor>()?;
+    m.add_class::<PyBinaryAccessor>()?;
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     Ok(())

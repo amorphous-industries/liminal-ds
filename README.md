@@ -199,13 +199,36 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, ContentType, ArrowCompression};
-use bytes::Bytes;
+use liminalds::{LiminalDS, ArrowCompression};
 
-// Create a store backed by a single S3 layer.
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
 
-// Write an item.
+// -- Typed accessors (recommended) ------------------------------------------
+
+// JSON accessor: auto-serializes serde_json::Value.
+let js = store.json("config/settings");
+let meta = js.put(&serde_json::json!({"key": "value"}), serde_json::json!({})).await?;
+let (data, meta) = js.get(None).await?;    // data is serde_json::Value
+
+// Arrow accessor: put/get Arrow RecordBatches.
+let ar = store.arrow("models/embeddings/v1", ArrowCompression::Lz4);
+let meta = ar.put(&record_batch, serde_json::json!({})).await?;
+let (batch, meta) = ar.get(None).await?;   // batch is RecordBatch
+
+// Binary accessor: pass-through bytes with a fixed MIME type.
+let bin = store.binary("attachments/report", "application/pdf");
+let meta = bin.put(pdf_bytes, serde_json::json!({})).await?;
+let (data, meta) = bin.get(None).await?;   // data is Bytes
+
+// All accessors have list_versions() and delete().
+let versions = js.list_versions().await?;
+js.delete().await?;
+
+// -- Untyped API (escape hatch) ----------------------------------------------
+
+use liminalds::ContentType;
+use bytes::Bytes;
+
 let meta = store.put(
     "sensors/temperature/station42",
     Bytes::from(b"{\"temp\": 23.5}".to_vec()),
@@ -213,33 +236,9 @@ let meta = store.put(
     serde_json::json!({"source": "iot"}),
 ).await?;
 
-println!("Wrote version: {}", meta.version);
-
-// Read the latest version.
 let (data, meta) = store.get("sensors/temperature/station42", None).await?;
-
-// Read a specific version.
-let (data, meta) = store.get("sensors/temperature/station42", Some(&meta.version)).await?;
-
-// List all items (optionally filtered by name prefix).
 let items = store.list(Some("sensors/")).await?;
-
-// List all versions of a single item.
-let versions = store.list_versions("sensors/temperature/station42").await?;
-
-// Delete an item (writes a deletion marker).
 store.delete("sensors/temperature/station42").await?;
-
-// Write an Arrow RecordBatch as Feather v2 (lz4-compressed).
-let meta = store.put_arrow(
-    "models/embeddings/v1",
-    &record_batch,                // &RecordBatch
-    ArrowCompression::Lz4,
-    serde_json::json!({"source": "training-run-42"}),
-).await?;
-
-// Read an Arrow RecordBatch back.
-let (batch, meta) = store.get_arrow("models/embeddings/v1", None).await?;
 ```
 
 ### Python
@@ -251,52 +250,49 @@ import asyncio
 from liminalds import LiminalDS, lds_to_datetime, datetime_to_lds
 
 async def main():
-    # Create a store backed by a single S3 layer.
     store = await LiminalDS.create(["s3://mybucket/myapp/store"])
 
-    # Write an item.
+    # -- Typed accessors (recommended) ----------------------------------------
+
+    # JSON accessor: auto-serializes/deserializes Python dicts.
+    js = store.json("config/settings")
+    meta = await js.put({"key": "value", "count": 42})
+    data, meta = await js.get()             # data is a dict
+    data, meta = await js.get(version=meta["version"])
+
+    # Arrow accessor: put/get pyarrow RecordBatches.
+    import pyarrow as pa
+    ar = store.arrow("models/embeddings/v1")
+    batch = pa.record_batch({"x": [1, 2, 3]})
+    meta = await ar.put(batch)
+    batch, meta = await ar.get()            # batch is pa.RecordBatch
+
+    # Arrow accessor also supports pandas DataFrames.
+    import pandas as pd
+    df = pd.DataFrame({"temp": [23.5, 24.1], "humidity": [0.65, 0.70]})
+    meta = await ar.put_pandas(df)
+    df, meta = await ar.get_pandas()
+
+    # Binary accessor: pass-through bytes with a fixed MIME type.
+    bin_ = store.binary("attachments/report", mime_type="application/pdf")
+    meta = await bin_.put(b"%PDF-1.4...")
+    data, meta = await bin_.get()           # data is bytes
+
+    # All accessors have list_versions() and delete().
+    versions = await js.list_versions()
+    await js.delete()
+
+    # -- Untyped API (escape hatch) -------------------------------------------
+
     meta = await store.put(
         "sensors/temperature/station42",
         b'{"temp": 23.5}',
         content_type="json",
         user_metadata={"source": "iot"},
     )
-    print("Wrote version:", meta["version"])
-
-    # Read the latest version.
     data, meta = await store.get("sensors/temperature/station42")
-
-    # Read a specific version (accepts an LDS string or a timezone-aware datetime).
-    data, meta = await store.get("sensors/temperature/station42", version=meta["version"])
-
-    # List all items, optionally filtered by name prefix.
     items = await store.list(prefix="sensors/")
-
-    # List all versions of a single item.
-    versions = await store.list_versions("sensors/temperature/station42")
-
-    # Delete an item (writes a deletion marker).
     await store.delete("sensors/temperature/station42")
-
-    # Write an Arrow table as Feather v2 (lz4-compressed).
-    # `table` is a pyarrow.Table or any object pyarrow can serialise.
-    meta = await store.put_arrow(
-        "models/embeddings/v1",
-        table,
-        compression="lz4",
-        user_metadata={"source": "training-run-42"},
-    )
-
-    # Read an Arrow batch back as a pyarrow.RecordBatch.
-    batch, meta = await store.get_arrow("models/embeddings/v1")
-
-    # Write a pandas DataFrame (requires pandas and pyarrow).
-    import pandas as pd
-    df = pd.DataFrame({"temp": [23.5, 24.1], "humidity": [0.65, 0.70]})
-    meta = await store.put_pandas("data/readings", df, compression="lz4")
-
-    # Read back as a pandas DataFrame.
-    df, meta = await store.get_pandas("data/readings")
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")

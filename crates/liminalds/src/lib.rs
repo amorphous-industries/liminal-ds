@@ -5,9 +5,11 @@ pub mod metadata;
 pub mod object_key;
 pub mod store;
 pub mod timestamp;
+pub mod typed;
 
 pub use error::LiminalDsError;
 pub use layer::Layer;
 pub use metadata::{ArrowCompression, ContentType, SystemMetadata};
 pub use store::LiminalDS;
 pub use timestamp::LdsTimestamp;
+pub use typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};

@@ -287,3 +287,196 @@ class TestPandas:
         assert meta["content_type"]["compression"] == "zstd"
         result, _ = await store.get_pandas("pandas/zstd")
         pd.testing.assert_frame_equal(result, df)
+
+
+# ---------------------------------------------------------------------------
+# Typed accessor: store.json()
+# ---------------------------------------------------------------------------
+
+class TestJsonAccessor:
+    async def test_put_get_round_trip(self, store):
+        js = store.json("config/settings")
+        assert js.name == "config/settings"
+
+        meta = await js.put({"key": "value", "count": 42})
+        assert meta["content_type"]["type"] == "json"
+        assert meta["name"] == "config/settings"
+
+        data, got_meta = await js.get()
+        assert data == {"key": "value", "count": 42}
+        assert got_meta["version"] == meta["version"]
+
+    async def test_get_specific_version(self, store):
+        js = store.json("config/versioned")
+        meta_v1 = await js.put({"v": 1})
+        await js.put({"v": 2})
+
+        data, _ = await js.get(version=meta_v1["version"])
+        assert data == {"v": 1}
+
+    async def test_get_not_found_raises(self, store):
+        js = store.json("nonexistent/item")
+        with pytest.raises(KeyError):
+            await js.get()
+
+    async def test_get_wrong_type_raises(self, store):
+        await store.put("typed/binary_item", b"hello", "binary")
+        js = store.json("typed/binary_item")
+        with pytest.raises(ValueError, match="expected json"):
+            await js.get()
+
+    async def test_list_versions(self, store):
+        js = store.json("config/multi")
+        await js.put({"v": 1})
+        await js.put({"v": 2})
+
+        versions = await js.list_versions()
+        assert len(versions) == 2
+        v_strs = [v["version"] for v in versions]
+        assert v_strs == sorted(v_strs)
+
+    async def test_delete(self, store):
+        js = store.json("config/deletable")
+        await js.put({"v": 1})
+        await js.delete()
+
+        with pytest.raises(KeyError):
+            await js.get()
+
+    async def test_user_metadata(self, store):
+        js = store.json("config/meta")
+        meta = await js.put({"data": True}, user_metadata={"author": "test"})
+        assert meta["user_metadata"] == {"author": "test"}
+
+
+# ---------------------------------------------------------------------------
+# Typed accessor: store.arrow()
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+class TestArrowAccessor:
+    async def test_put_get_round_trip(self, store):
+        ar = store.arrow("typed/arrow_data")
+        assert ar.name == "typed/arrow_data"
+        assert ar.compression == "lz4"
+
+        batch = pa.record_batch({"x": [1, 2, 3]})
+        meta = await ar.put(batch)
+        assert meta["content_type"]["type"] == "arrow"
+        assert meta["content_type"]["compression"] == "lz4"
+
+        result, got_meta = await ar.get()
+        assert result.equals(batch)
+        assert got_meta["version"] == meta["version"]
+
+    async def test_custom_compression(self, store):
+        ar = store.arrow("typed/arrow_zstd", compression="zstd")
+        assert ar.compression == "zstd"
+
+        batch = pa.record_batch({"v": [10, 20]})
+        meta = await ar.put(batch)
+        assert meta["content_type"]["compression"] == "zstd"
+
+        result, _ = await ar.get()
+        assert result.equals(batch)
+
+    async def test_get_wrong_type_raises(self, store):
+        await store.put("typed/json_for_arrow", b"{}", "json")
+        ar = store.arrow("typed/json_for_arrow")
+        with pytest.raises(ValueError, match="expected arrow"):
+            await ar.get()
+
+    async def test_list_versions_and_delete(self, store):
+        ar = store.arrow("typed/arrow_versions")
+        batch = pa.record_batch({"x": [1]})
+        await ar.put(batch)
+        await ar.put(batch)
+
+        versions = await ar.list_versions()
+        assert len(versions) == 2
+
+        await ar.delete()
+        with pytest.raises(KeyError):
+            await ar.get()
+
+
+@pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
+class TestArrowAccessorPandas:
+    async def test_put_get_pandas_round_trip(self, store):
+        ar = store.arrow("typed/pandas_data")
+        df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
+
+        meta = await ar.put_pandas(df)
+        assert meta["content_type"]["type"] == "arrow"
+
+        result, got_meta = await ar.get_pandas()
+        pd.testing.assert_frame_equal(result, df)
+        assert got_meta["version"] == meta["version"]
+
+    async def test_preserve_index(self, store):
+        ar = store.arrow("typed/pandas_idx")
+        df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
+
+        await ar.put_pandas(df, preserve_index=True)
+        result, _ = await ar.get_pandas()
+        assert result.index.name == "id"
+        assert list(result.index) == [10, 20]
+
+    async def test_interop_with_arrow(self, store):
+        """Data written via put() should be readable via get_pandas()."""
+        ar = store.arrow("typed/arrow_to_pandas")
+        batch = pa.record_batch({"a": [1, 2], "b": [3.0, 4.0]})
+        await ar.put(batch)
+
+        df, _ = await ar.get_pandas()
+        assert list(df.columns) == ["a", "b"]
+        assert len(df) == 2
+
+
+# ---------------------------------------------------------------------------
+# Typed accessor: store.binary()
+# ---------------------------------------------------------------------------
+
+class TestBinaryAccessor:
+    async def test_put_get_round_trip(self, store):
+        bin_ = store.binary("typed/bin_data")
+        assert bin_.name == "typed/bin_data"
+        assert bin_.mime_type == "application/octet-stream"
+
+        meta = await bin_.put(b"hello world")
+        assert meta["content_type"]["type"] == "binary"
+        assert meta["content_type"]["mime_type"] == "application/octet-stream"
+
+        data, got_meta = await bin_.get()
+        assert data == b"hello world"
+        assert got_meta["version"] == meta["version"]
+
+    async def test_custom_mime_type(self, store):
+        bin_ = store.binary("typed/pdf", mime_type="application/pdf")
+        assert bin_.mime_type == "application/pdf"
+
+        meta = await bin_.put(b"%PDF-1.4")
+        assert meta["content_type"]["mime_type"] == "application/pdf"
+
+    async def test_get_wrong_type_raises(self, store):
+        await store.put("typed/json_for_bin", b"{}", "json")
+        bin_ = store.binary("typed/json_for_bin")
+        with pytest.raises(ValueError, match="expected binary"):
+            await bin_.get()
+
+    async def test_list_versions_and_delete(self, store):
+        bin_ = store.binary("typed/bin_versions")
+        await bin_.put(b"v1")
+        await bin_.put(b"v2")
+
+        versions = await bin_.list_versions()
+        assert len(versions) == 2
+
+        await bin_.delete()
+        with pytest.raises(KeyError):
+            await bin_.get()
+
+    async def test_user_metadata(self, store):
+        bin_ = store.binary("typed/bin_meta")
+        meta = await bin_.put(b"data", user_metadata={"source": "test"})
+        assert meta["user_metadata"] == {"source": "test"}

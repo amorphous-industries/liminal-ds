@@ -11,6 +11,7 @@ crates/
     src/
       lib.rs                # Public API re-exports
       store.rs              # LiminalDS store (put/get/list/delete/put_arrow/get_arrow)
+      typed.rs              # Typed accessors (ArrowAccessor, JsonAccessor, BinaryAccessor)
       layer.rs              # Multi-layer merge logic
       metadata.rs           # Metadata document types & serialization
       object_key.rs         # Object key parsing (name.version split)
@@ -59,17 +60,27 @@ cd crates/liminalds-py && maturin develop
 - `README.md` — S3 object schema, metadata format, API examples
 - `../plans/liminal_ds-*.md` — implementation plans (in shared plans directory)
 
-## API (9 operations)
+## API
+
+### Typed accessors (recommended)
+
+Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get`, `list_versions`, `delete`.
+
+- `store.json(name)` → `JsonAccessor` — auto-serializes/deserializes JSON
+- `store.arrow(name, compression?)` → `ArrowAccessor` — put/get Arrow RecordBatches; also has `put_pandas`/`get_pandas` (Python)
+- `store.binary(name, mime_type?)` → `BinaryAccessor` — pass-through bytes with a fixed MIME type
+
+### Untyped API (escape hatch)
 
 - `put(name, data, content_type, user_metadata)` → metadata
 - `get(name, version?)` → (data, metadata) — omit version for latest
 - `list(prefix?)` → all versions including deletion markers
 - `list_versions(name)` → all versions of a single item
 - `delete(name)` → writes a deletion marker
-- `put_arrow(name, &RecordBatch, compression, user_metadata)` → metadata — encodes as Feather v2 (Arrow IPC file format) with optional lz4/zstd compression
-- `get_arrow(name, version?)` → (RecordBatch, metadata) — decodes a Feather v2 payload back to an Arrow RecordBatch
-- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only; converts DataFrame → Arrow → Feather v2
-- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only; decodes Feather v2 in Rust, converts to pandas DataFrame
+- `put_arrow(name, &RecordBatch, compression, user_metadata)` → metadata
+- `get_arrow(name, version?)` → (RecordBatch, metadata)
+- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
+- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only
 
 ## Development Workflow
 
