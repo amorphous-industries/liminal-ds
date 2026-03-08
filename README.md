@@ -1,0 +1,331 @@
+# CriticalDS
+
+CriticalDS is a distributed, append-only data store built on top of S3. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
+
+## Table of Contents
+
+- [Concepts](#concepts)
+- [S3 Object Schema](#s3-object-schema)
+  - [`objects/` prefix](#objects-prefix)
+  - [`data/` prefix](#data-prefix)
+  - [`metadata/` prefix](#metadata-prefix)
+  - [`schemas/` prefix](#schemas-prefix)
+- [CDS Timestamp Format](#cds-timestamp-format)
+- [Metadata Document Format](#metadata-document-format)
+- [Layering](#layering)
+- [API](#api)
+  - [Rust](#rust)
+  - [Python](#python)
+- [Development](#development)
+
+---
+
+## Concepts
+
+A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All keys written by the store are relative to this root.
+
+Items are identified by a **name** (a string, which may contain `/` for pseudo-folder hierarchy, e.g. `sensors/temperature/station42`) and a **version** (a CDS timestamp). Names must not contain `.`, as the dot is used as the separator between a name and its version in the `objects/` key scheme.
+
+Every write to the store creates three S3 objects in order:
+
+1. **Data blob** — the raw payload, at `data/{uuid}`.
+2. **Metadata blob** — a JSON document describing the item, at `metadata/{uuid}`.
+3. **Object index key** — the commit point, at `objects/{name}.{version}`.
+
+If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
+
+---
+
+## S3 Object Schema
+
+All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/`).
+
+### `objects/` prefix
+
+The `objects/` prefix is the **index** of the store. Every committed item version and every deletion marker is represented here. It is the sole source of truth for listing, reading, and deletion.
+
+| Key pattern | Description |
+|---|---|
+| `objects/{name}.{CDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version (identical to the corresponding `metadata/{uuid}` object). |
+| `objects/{name}.{CDS_TIMESTAMP}.DELETED` | A deletion marker. The object body is empty. Indicates that `{name}` was deleted at version `{CDS_TIMESTAMP}`. |
+
+**Key design details:**
+
+- `{name}` may contain `/` (e.g. `sensors/temperature/station42`) but must not contain `.`.
+- `{CDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [CDS Timestamp Format](#cds-timestamp-format)).
+- The `.` between `{name}` and `{CDS_TIMESTAMP}` is the sole separator. Because CDS timestamps always begin with `CDS`, a key can be unambiguously split at the last `.CDS` occurrence.
+- `.DELETED` sorts lexicographically after any CDS timestamp suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
+- The `objects/` key is written **last** in a put operation, making it the atomic commit point.
+- Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
+
+**Example keys:**
+
+```
+objects/sensors/temperature/station42.CDS20260307.191028.123456Z
+objects/sensors/temperature/station42.CDS20260308.120000.000000Z.DELETED
+objects/models/v1.CDS20260301.000000.000001Z
+```
+
+### `data/` prefix
+
+| Key pattern | Description |
+|---|---|
+| `data/{uuid}` | Raw data payload for one item version. `{uuid}` is a UUIDv4 generated at write time. |
+
+The UUID's uniform distribution across the key space ensures objects are evenly spread, enabling efficient parallelisation of bulk operations (e.g. garbage collection, export) by range-partitioning the UUID space.
+
+**Example key:**
+
+```
+data/550e8400-e29b-41d4-a716-446655440000
+```
+
+### `metadata/` prefix
+
+| Key pattern | Description |
+|---|---|
+| `metadata/{uuid}` | JSON metadata document for one item version. Same `{uuid}` as the corresponding `data/` object. |
+
+The content of this object is identical to the body of the corresponding `objects/` index key. It exists to support future use cases (e.g. a metadata index that can scan `metadata/` directly without touching `data/`).
+
+**Example key:**
+
+```
+metadata/550e8400-e29b-41d4-a716-446655440000
+```
+
+### `schemas/` prefix
+
+| Key pattern | Description |
+|---|---|
+| `schemas/{sha256_hex}` | Base64-encoded Arrow IPC flatbuffer for a schema, keyed by its SHA-256 content hash. |
+
+Arrow schemas are content-addressed and deduplicated — many item versions that share the same schema incur only a single S3 object.
+
+**Example key:**
+
+```
+schemas/a3f9c2d1e8b047f6a1234567890abcdef1234567890abcdef1234567890abcdef
+```
+
+---
+
+## CDS Timestamp Format
+
+CDS timestamps are fixed-width, lexicographically sortable, microsecond-precision UTC timestamps:
+
+```
+CDS{YYYYMMDD}.{HHmmss}.{microseconds}Z
+```
+
+**Example:** `CDS20260307.191028.123456Z` represents 2026-03-07 19:10:28.123456 UTC.
+
+- **`CDS`** — literal prefix, identifies the format.
+- **`YYYYMMDD`** — 8-digit date, zero-padded.
+- **`HHmmss`** — 6-digit time, zero-padded.
+- **`microseconds`** — 6-digit microsecond component, zero-padded.
+- **`Z`** — UTC suffix.
+
+Because all components are fixed-width and ordered from most to least significant, lexicographic string ordering is equivalent to chronological ordering. This property is exploited throughout the store (e.g. identifying the latest version of an item via a simple string comparison).
+
+---
+
+## Metadata Document Format
+
+Each item version stored in `objects/` and `metadata/` is a JSON document with the following fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `metadata_version` | integer | Schema version for this document. Always `1` currently. |
+| `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` and `metadata/` objects. |
+| `name` | string | Item name (no dots; slashes allowed). |
+| `version` | string (CDS) | CDS timestamp of this version. |
+| `size` | integer | Size of the data payload in bytes. |
+| `content_type` | object | Content type descriptor (see below). |
+| `written_at` | string (ISO 8601) | Wall-clock UTC time at which this version was written. |
+| `user_metadata` | object | Arbitrary user-supplied JSON key-value pairs. |
+
+### `content_type` object
+
+The `content_type` field is a flat JSON object whose shape depends on the `content_type` discriminant:
+
+**Binary:**
+```json
+{
+  "content_type": "binary",
+  "mime_type": "application/octet-stream"
+}
+```
+
+**JSON:**
+```json
+{
+  "content_type": "json"
+}
+```
+
+**Arrow:**
+```json
+{
+  "content_type": "arrow",
+  "schema_ref": "schemas/a3f9c2...",
+  "arrow_version": "18.0.0"
+}
+```
+
+`schema_ref` is the full relative key (`schemas/{sha256_hex}`) pointing at the Arrow IPC schema object.
+
+### Example metadata document
+
+```json
+{
+  "metadata_version": 1,
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "name": "sensors/temperature/station42",
+  "version": "CDS20260307.191028.123456Z",
+  "size": 1024,
+  "content_type": {
+    "content_type": "json"
+  },
+  "written_at": "2026-03-07T19:10:28.123456Z",
+  "user_metadata": {
+    "source": "iot-pipeline",
+    "region": "us-east-1"
+  }
+}
+```
+
+---
+
+## Layering
+
+A store can consist of multiple **layers**, each an independent S3 root (e.g. `s3://mybucket/myapp/layer1`, `s3://mybucket/myapp/layer2`).
+
+- **Writes** always go to the last layer.
+- **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest CDS timestamp across all layers takes precedence.
+- A deletion marker in any layer hides the item in merged views, even if live versions exist in earlier layers.
+- Layering enables copy-on-write clone patterns: a new store can point at the same S3 prefix as an existing store with an additional writable layer on top.
+
+> **Note on clock skew:** Last-writer-wins is determined by CDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
+
+---
+
+## API
+
+### Rust
+
+```rust
+use criticalds::{CriticalDS, ContentType};
+use bytes::Bytes;
+
+// Create a store backed by a single S3 layer.
+let store = CriticalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
+
+// Write an item.
+let meta = store.put(
+    "sensors/temperature/station42",
+    Bytes::from(b"{\"temp\": 23.5}".to_vec()),
+    ContentType::Json,
+    serde_json::json!({"source": "iot"}),
+).await?;
+
+println!("Wrote version: {}", meta.version);
+
+// Read the latest version.
+let (data, meta) = store.get("sensors/temperature/station42", None).await?;
+
+// Read a specific version.
+let (data, meta) = store.get("sensors/temperature/station42", Some(&meta.version)).await?;
+
+// List all items (optionally filtered by name prefix).
+let items = store.list(Some("sensors/")).await?;
+
+// List all versions of a single item.
+let versions = store.list_versions("sensors/temperature/station42").await?;
+
+// Delete an item (writes a deletion marker).
+store.delete("sensors/temperature/station42").await?;
+```
+
+### Python
+
+The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin](https://www.maturin.rs/) and exposes an `asyncio`-compatible async API.
+
+```python
+import asyncio
+from criticalds import CriticalDS, cds_to_datetime, datetime_to_cds
+
+async def main():
+    # Create a store backed by a single S3 layer.
+    store = await CriticalDS.create(["s3://mybucket/myapp/store"])
+
+    # Write an item.
+    meta = await store.put(
+        "sensors/temperature/station42",
+        b'{"temp": 23.5}',
+        content_type="json",
+        user_metadata={"source": "iot"},
+    )
+    print("Wrote version:", meta["version"])
+
+    # Read the latest version.
+    data, meta = await store.get("sensors/temperature/station42")
+
+    # Read a specific version (accepts a CDS string or a timezone-aware datetime).
+    data, meta = await store.get("sensors/temperature/station42", version=meta["version"])
+
+    # List all items, optionally filtered by name prefix.
+    items = await store.list(prefix="sensors/")
+
+    # List all versions of a single item.
+    versions = await store.list_versions("sensors/temperature/station42")
+
+    # Delete an item (writes a deletion marker).
+    await store.delete("sensors/temperature/station42")
+
+    # Utility: convert between CDS strings and Python datetime objects.
+    dt = cds_to_datetime("CDS20260307.191028.123456Z")
+    cds = datetime_to_cds(dt)
+
+asyncio.run(main())
+```
+
+All version parameters accept either a CDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+
+---
+
+## Development
+
+### Prerequisites
+
+- Rust (stable toolchain)
+- Python 3.9+ (for the Python bindings)
+- [Maturin](https://www.maturin.rs/) (`pip install maturin`)
+- AWS credentials configured in the environment (for integration tests)
+
+### Build
+
+```bash
+# Build the Rust library and run unit tests.
+cargo test
+
+# Build the Python extension (development mode).
+cd crates/criticalds-py
+maturin develop
+```
+
+### Integration Tests
+
+Integration tests require a real S3 bucket named `test-critical-ds` and are marked with `#[ignore]` (Rust) so they must be run explicitly:
+
+```bash
+# Rust integration tests
+cargo test --test integration_put -- --ignored
+cargo test --test integration_get -- --ignored
+cargo test --test integration_delete -- --ignored
+cargo test --test integration_list -- --ignored
+
+# Python integration tests
+cd crates/criticalds-py
+pytest tests/test_integration.py
+```
