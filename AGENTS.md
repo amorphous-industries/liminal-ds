@@ -86,13 +86,14 @@ Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get
 
 - **Source of truth:** `VERSION` file at the repo root (e.g. `0.2.0`).
 - **Cargo.toml / pyproject.toml** contain `0.0.0` placeholders — CI stamps the real version at build time.
-- **Releases:** On push to `main`, CI publishes the version from `VERSION` and creates a git tag `v{VERSION}`.
+- **Releases:** Create a GitHub Release via the UI, which creates a `v{VERSION}` tag. The tag push triggers CI to build and publish the wheel to CodeArtifact. CI verifies the tag matches the `VERSION` file.
 - **Prereleases:** On PRs, CI publishes a dev version like `0.2.0.dev42001` (PEP 440) to CodeArtifact.
 - **Bumping:** When a PR should trigger a release, bump `VERSION` as part of the PR:
   - **Patch** (bug fix): `0.2.0` → `0.2.1`
   - **Minor** (new feature): `0.2.0` → `0.3.0`
   - **Major** (breaking change): `0.2.0` → `1.0.0`
-- If `VERSION` is not bumped, the release job is a no-op (CodeArtifact rejects duplicates).
+- **Release workflow:** Merge the PR that bumps `VERSION`, then create a GitHub Release targeting `main` with tag `v{VERSION}`. Use GitHub's auto-generated release notes.
+- **PR labels for release notes:** Label PRs with `enhancement`, `bug`, or `breaking` so auto-generated release notes are categorized correctly (configured in `.github/release.yml`).
 
 ## Development Workflow
 
