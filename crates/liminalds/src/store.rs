@@ -5,39 +5,39 @@ use bytes::Bytes;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::error::CriticalDsError;
+use crate::error::LiminalDsError;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name,
     ParsedObjectKey,
 };
-use crate::timestamp::CdsTimestamp;
+use crate::timestamp::LdsTimestamp;
 
 /// An S3-backed append-only distributed data store.
 ///
-/// A `CriticalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
+/// A `LiminalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
 /// the last layer. Reads and listings merge all layers, with last-writer-wins
-/// semantics based on CDS timestamp.
-pub struct CriticalDS {
+/// semantics based on LDS timestamp.
+pub struct LiminalDS {
     pub(crate) client: aws_sdk_s3::Client,
     layers: Vec<Layer>,
 }
 
-impl CriticalDS {
-    /// Creates a new `CriticalDS` by loading AWS config from the environment.
+impl LiminalDS {
+    /// Creates a new `LiminalDS` by loading AWS config from the environment.
     ///
     /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
-    pub async fn new(layers: Vec<String>) -> Result<Self, CriticalDsError> {
+    pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
         let config = aws_config::from_env().load().await;
         let client = aws_sdk_s3::Client::new(&config);
         Ok(Self::with_client(client, layers))
     }
 
-    /// Creates a `CriticalDS` with a pre-built client (useful for testing).
+    /// Creates a `LiminalDS` with a pre-built client (useful for testing).
     pub fn with_client(client: aws_sdk_s3::Client, layers: Vec<String>) -> Self {
         let layers = layers.into_iter().map(Layer::new).collect();
-        CriticalDS { client, layers }
+        LiminalDS { client, layers }
     }
 
     /// Writes a new version of `name` with the given data payload.
@@ -50,7 +50,7 @@ impl CriticalDS {
         data: Bytes,
         content_type: ContentType,
         user_metadata: serde_json::Value,
-    ) -> Result<SystemMetadata, CriticalDsError> {
+    ) -> Result<SystemMetadata, LiminalDsError> {
         validate_item_name(name)?;
 
         let id = Uuid::new_v4();
@@ -58,15 +58,15 @@ impl CriticalDS {
         let layer = self
             .layers
             .last()
-            .ok_or_else(|| CriticalDsError::S3("no layers configured".to_string()))?;
+            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
 
         let (bucket, _) = layer
             .bucket_and_prefix()
-            .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
         // Own the bucket string so borrows on `layer` can be reused below.
         let bucket = bucket.to_string();
 
-        let version = CdsTimestamp::now();
+        let version = LdsTimestamp::now();
         let metadata = SystemMetadata {
             metadata_version: 1,
             id,
@@ -88,7 +88,7 @@ impl CriticalDS {
             .body(ByteStream::from(data))
             .send()
             .await
-            .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         // Step 2: write metadata blob.
         self.client
@@ -98,7 +98,7 @@ impl CriticalDS {
             .body(ByteStream::from(metadata_bytes.clone()))
             .send()
             .await
-            .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         // Step 3: write object index key (commit point).
         self.client
@@ -108,21 +108,21 @@ impl CriticalDS {
             .body(ByteStream::from(metadata_bytes))
             .send()
             .await
-            .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         Ok(metadata)
     }
 
     /// Fetches an S3 object and returns its body bytes.
     ///
-    /// Maps `NoSuchKey` → `CriticalDsError::ItemNotFound`; everything else
-    /// maps to `CriticalDsError::S3`.
+    /// Maps `NoSuchKey` → `LiminalDsError::ItemNotFound`; everything else
+    /// maps to `LiminalDsError::S3`.
     async fn get_object_bytes(
         &self,
         bucket: &str,
         key: &str,
         name: &str,
-    ) -> Result<Bytes, CriticalDsError> {
+    ) -> Result<Bytes, LiminalDsError> {
         use aws_sdk_s3::error::SdkError;
         use aws_sdk_s3::operation::get_object::GetObjectError;
 
@@ -137,18 +137,18 @@ impl CriticalDS {
                 SdkError::ServiceError(se)
                     if matches!(se.err(), GetObjectError::NoSuchKey(_)) =>
                 {
-                    CriticalDsError::ItemNotFound {
+                    LiminalDsError::ItemNotFound {
                         name: name.to_string(),
                     }
                 }
-                _ => CriticalDsError::S3(e.to_string()),
+                _ => LiminalDsError::S3(e.to_string()),
             })?;
 
         resp.body
             .collect()
             .await
             .map(|data| data.into_bytes())
-            .map_err(|e| CriticalDsError::S3(e.to_string()))
+            .map_err(|e| LiminalDsError::S3(e.to_string()))
     }
 
     /// Retrieves a specific version of `name`, or the latest version if
@@ -158,8 +158,8 @@ impl CriticalDS {
     pub async fn get(
         &self,
         name: &str,
-        version: Option<&CdsTimestamp>,
-    ) -> Result<(Bytes, SystemMetadata), CriticalDsError> {
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(Bytes, SystemMetadata), LiminalDsError> {
         if let Some(v) = version {
             // Specific version: scan all layers for objects/{name}.{version}.
             let rel_key = object_key(name, v);
@@ -180,17 +180,17 @@ impl CriticalDS {
                             self.get_object_bytes(&bucket, &data_full_key, name).await?;
                         return Ok((data, metadata));
                     }
-                    Err(CriticalDsError::ItemNotFound { .. }) => continue,
+                    Err(LiminalDsError::ItemNotFound { .. }) => continue,
                     Err(e) => return Err(e),
                 }
             }
-            Err(CriticalDsError::ItemNotFound {
+            Err(LiminalDsError::ItemNotFound {
                 name: name.to_string(),
             })
         } else {
             // Latest version: list all layers, collect all version/deletion keys, apply LWW.
             let prefix = objects_prefix(name);
-            let mut all_entries: Vec<(CdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
+            let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (bucket, key_prefix) = match layer.bucket_and_prefix() {
@@ -214,7 +214,7 @@ impl CriticalDS {
                     let resp = req
                         .send()
                         .await
-                        .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+                        .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
                     for obj in resp.contents() {
                         if let Some(key) = obj.key() {
@@ -246,24 +246,24 @@ impl CriticalDS {
             }
 
             if all_entries.is_empty() {
-                return Err(CriticalDsError::ItemNotFound {
+                return Err(LiminalDsError::ItemNotFound {
                     name: name.to_string(),
                 });
             }
 
-            // Last-writer-wins: entry with the highest CdsTimestamp wins.
+            // Last-writer-wins: entry with the highest LdsTimestamp wins.
             let (_, layer_idx, winning) =
                 all_entries.into_iter().max_by_key(|(ts, _, _)| *ts).unwrap();
 
             match winning {
-                ParsedObjectKey::Deletion { .. } => Err(CriticalDsError::ItemNotFound {
+                ParsedObjectKey::Deletion { .. } => Err(LiminalDsError::ItemNotFound {
                     name: name.to_string(),
                 }),
                 ParsedObjectKey::Version { version, .. } => {
                     let layer = &self.layers[layer_idx];
                     let (bucket, _) = layer
                         .bucket_and_prefix()
-                        .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+                        .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
                     let obj_full_key = layer.full_key(&object_key(name, &version));
                     let metadata_bytes =
@@ -283,7 +283,7 @@ impl CriticalDS {
         &self,
         layer: &Layer,
         prefix: &str,
-    ) -> Result<Vec<ParsedObjectKey>, CriticalDsError> {
+    ) -> Result<Vec<ParsedObjectKey>, LiminalDsError> {
         let (bucket, key_prefix) = match layer.bucket_and_prefix() {
             Some(bp) => bp,
             None => return Ok(vec![]),
@@ -306,7 +306,7 @@ impl CriticalDS {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+                .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
             for obj in resp.contents() {
                 if let Some(key) = obj.key() {
@@ -339,12 +339,12 @@ impl CriticalDS {
         &self,
         layer: &Layer,
         parsed: &ParsedObjectKey,
-    ) -> Result<SystemMetadata, CriticalDsError> {
+    ) -> Result<SystemMetadata, LiminalDsError> {
         match parsed {
             ParsedObjectKey::Version { name, version } => {
                 let (bucket, _) = layer
                     .bucket_and_prefix()
-                    .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+                    .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                 let bucket = bucket.to_string();
                 let full_key = layer.full_key(&object_key(name, version));
                 let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
@@ -378,7 +378,7 @@ impl CriticalDS {
     pub async fn list(
         &self,
         prefix: Option<&str>,
-    ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
+    ) -> Result<Vec<SystemMetadata>, LiminalDsError> {
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}/"),
@@ -386,7 +386,7 @@ impl CriticalDS {
         };
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
+        let mut map: HashMap<(String, LdsTimestamp), SystemMetadata> = HashMap::new();
         for layer in &self.layers {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
@@ -401,15 +401,15 @@ impl CriticalDS {
     }
 
     /// Lists all versions of a specific item across all layers, ordered by
-    /// CDS timestamp (oldest first).  Deletion markers are included.
+    /// LDS timestamp (oldest first).  Deletion markers are included.
     pub async fn list_versions(
         &self,
         name: &str,
-    ) -> Result<Vec<SystemMetadata>, CriticalDsError> {
+    ) -> Result<Vec<SystemMetadata>, LiminalDsError> {
         let prefix = objects_prefix(name);
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, CdsTimestamp), SystemMetadata> = HashMap::new();
+        let mut map: HashMap<(String, LdsTimestamp), SystemMetadata> = HashMap::new();
         for layer in &self.layers {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
@@ -426,22 +426,22 @@ impl CriticalDS {
     /// Writes a deletion marker for `name` to the last layer.
     ///
     /// The marker is written as `objects/{name}.{version}.DELETED` where `version`
-    /// is a freshly generated CDS timestamp. Subsequent reads and listings will
+    /// is a freshly generated LDS timestamp. Subsequent reads and listings will
     /// treat the item as deleted.
-    pub async fn delete(&self, name: &str) -> Result<(), CriticalDsError> {
+    pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
         validate_item_name(name)?;
 
         let layer = self
             .layers
             .last()
-            .ok_or_else(|| CriticalDsError::S3("no layers configured".to_string()))?;
+            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
 
         let (bucket, _) = layer
             .bucket_and_prefix()
-            .ok_or_else(|| CriticalDsError::S3("invalid layer root URL".to_string()))?;
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
         let bucket = bucket.to_string();
 
-        let version = CdsTimestamp::now();
+        let version = LdsTimestamp::now();
         let del_key = deletion_key(name, &version);
         let full_key = layer.full_key(&del_key);
 
@@ -452,7 +452,7 @@ impl CriticalDS {
             .body(ByteStream::from(Bytes::new()))
             .send()
             .await
-            .map_err(|e| CriticalDsError::S3(e.to_string()))?;
+            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         Ok(())
     }

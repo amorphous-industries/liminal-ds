@@ -1,14 +1,14 @@
 [package]
-name = "criticalds-py"
+name = "liminalds-py"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "criticalds"
+name = "liminalds"
 crate-type = ["cdylib"]
 
 [dependencies]
-criticalds_core = { path = "../criticalds", package = "criticalds" }
+liminalds_core = { path = "../liminalds", package = "liminalds" }
 pyo3 = { version = "0.28", features = ["extension-module"] }
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }
 tokio = { version = "1", features = ["full"] }

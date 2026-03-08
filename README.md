@@ -1,6 +1,6 @@
-# CriticalDS
+# LiminalDS
 
-CriticalDS is a distributed, append-only data store built on top of S3. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
+LiminalDS is a distributed, append-only data store built on top of S3. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
 
 ## Table of Contents
 
@@ -10,7 +10,7 @@ CriticalDS is a distributed, append-only data store built on top of S3. It provi
   - [`data/` prefix](#data-prefix)
   - [`metadata/` prefix](#metadata-prefix)
   - [`schemas/` prefix](#schemas-prefix)
-- [CDS Timestamp Format](#cds-timestamp-format)
+- [LDS Timestamp Format](#lds-timestamp-format)
 - [Metadata Document Format](#metadata-document-format)
 - [Layering](#layering)
 - [API](#api)
@@ -24,7 +24,7 @@ CriticalDS is a distributed, append-only data store built on top of S3. It provi
 
 A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All keys written by the store are relative to this root.
 
-Items are identified by a **name** (a string, which may contain `/` for pseudo-folder hierarchy, e.g. `sensors/temperature/station42`) and a **version** (a CDS timestamp). Names must not contain `.`, as the dot is used as the separator between a name and its version in the `objects/` key scheme.
+Items are identified by a **name** (a string, which may contain `/` for pseudo-folder hierarchy, e.g. `sensors/temperature/station42`) and a **version** (an LDS timestamp). Names must not contain `.`, as the dot is used as the separator between a name and its version in the `objects/` key scheme.
 
 Every write to the store creates three S3 objects in order:
 
@@ -46,24 +46,24 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 | Key pattern | Description |
 |---|---|
-| `objects/{name}.{CDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version (identical to the corresponding `metadata/{uuid}` object). |
-| `objects/{name}.{CDS_TIMESTAMP}.DELETED` | A deletion marker. The object body is empty. Indicates that `{name}` was deleted at version `{CDS_TIMESTAMP}`. |
+| `objects/{name}.{LDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version (identical to the corresponding `metadata/{uuid}` object). |
+| `objects/{name}.{LDS_TIMESTAMP}.DELETED` | A deletion marker. The object body is empty. Indicates that `{name}` was deleted at version `{LDS_TIMESTAMP}`. |
 
 **Key design details:**
 
 - `{name}` may contain `/` (e.g. `sensors/temperature/station42`) but must not contain `.`.
-- `{CDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [CDS Timestamp Format](#cds-timestamp-format)).
-- The `.` between `{name}` and `{CDS_TIMESTAMP}` is the sole separator. Because CDS timestamps always begin with `CDS`, a key can be unambiguously split at the last `.CDS` occurrence.
-- `.DELETED` sorts lexicographically after any CDS timestamp suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
+- `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
+- The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
+- `.DELETED` sorts lexicographically after any LDS timestamp suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
 
 **Example keys:**
 
 ```
-objects/sensors/temperature/station42.CDS20260307.191028.123456Z
-objects/sensors/temperature/station42.CDS20260308.120000.000000Z.DELETED
-objects/models/v1.CDS20260301.000000.000001Z
+objects/sensors/temperature/station42.LDS20260307.191028.123456Z
+objects/sensors/temperature/station42.LDS20260308.120000.000000Z.DELETED
+objects/models/v1.LDS20260301.000000.000001Z
 ```
 
 ### `data/` prefix
@@ -110,17 +110,17 @@ schemas/a3f9c2d1e8b047f6a1234567890abcdef1234567890abcdef1234567890abcdef
 
 ---
 
-## CDS Timestamp Format
+## LDS Timestamp Format
 
-CDS timestamps are fixed-width, lexicographically sortable, microsecond-precision UTC timestamps:
+LDS timestamps are fixed-width, lexicographically sortable, microsecond-precision UTC timestamps:
 
 ```
-CDS{YYYYMMDD}.{HHmmss}.{microseconds}Z
+LDS{YYYYMMDD}.{HHmmss}.{microseconds}Z
 ```
 
-**Example:** `CDS20260307.191028.123456Z` represents 2026-03-07 19:10:28.123456 UTC.
+**Example:** `LDS20260307.191028.123456Z` represents 2026-03-07 19:10:28.123456 UTC.
 
-- **`CDS`** — literal prefix, identifies the format.
+- **`LDS`** — literal prefix, identifies the format.
 - **`YYYYMMDD`** — 8-digit date, zero-padded.
 - **`HHmmss`** — 6-digit time, zero-padded.
 - **`microseconds`** — 6-digit microsecond component, zero-padded.
@@ -139,7 +139,7 @@ Each item version stored in `objects/` and `metadata/` is a JSON document with t
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
 | `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` and `metadata/` objects. |
 | `name` | string | Item name (no dots; slashes allowed). |
-| `version` | string (CDS) | CDS timestamp of this version. |
+| `version` | string (LDS) | LDS timestamp of this version. |
 | `size` | integer | Size of the data payload in bytes. |
 | `content_type` | object | Content type descriptor (see below). |
 | `written_at` | string (ISO 8601) | Wall-clock UTC time at which this version was written. |
@@ -182,7 +182,7 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
   "metadata_version": 1,
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "name": "sensors/temperature/station42",
-  "version": "CDS20260307.191028.123456Z",
+  "version": "LDS20260307.191028.123456Z",
   "size": 1024,
   "content_type": {
     "content_type": "json"
@@ -202,11 +202,11 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
 A store can consist of multiple **layers**, each an independent S3 root (e.g. `s3://mybucket/myapp/layer1`, `s3://mybucket/myapp/layer2`).
 
 - **Writes** always go to the last layer.
-- **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest CDS timestamp across all layers takes precedence.
+- **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest LDS timestamp across all layers takes precedence.
 - A deletion marker in any layer hides the item in merged views, even if live versions exist in earlier layers.
 - Layering enables copy-on-write clone patterns: a new store can point at the same S3 prefix as an existing store with an additional writable layer on top.
 
-> **Note on clock skew:** Last-writer-wins is determined by CDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
+> **Note on clock skew:** Last-writer-wins is determined by LDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
 
 ---
 
@@ -215,11 +215,11 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use criticalds::{CriticalDS, ContentType};
+use liminalds::{LiminalDS, ContentType};
 use bytes::Bytes;
 
 // Create a store backed by a single S3 layer.
-let store = CriticalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
+let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
 
 // Write an item.
 let meta = store.put(
@@ -253,11 +253,11 @@ The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin
 
 ```python
 import asyncio
-from criticalds import CriticalDS, cds_to_datetime, datetime_to_cds
+from liminalds import LiminalDS, lds_to_datetime, datetime_to_lds
 
 async def main():
     # Create a store backed by a single S3 layer.
-    store = await CriticalDS.create(["s3://mybucket/myapp/store"])
+    store = await LiminalDS.create(["s3://mybucket/myapp/store"])
 
     # Write an item.
     meta = await store.put(
@@ -271,7 +271,7 @@ async def main():
     # Read the latest version.
     data, meta = await store.get("sensors/temperature/station42")
 
-    # Read a specific version (accepts a CDS string or a timezone-aware datetime).
+    # Read a specific version (accepts an LDS string or a timezone-aware datetime).
     data, meta = await store.get("sensors/temperature/station42", version=meta["version"])
 
     # List all items, optionally filtered by name prefix.
@@ -283,14 +283,14 @@ async def main():
     # Delete an item (writes a deletion marker).
     await store.delete("sensors/temperature/station42")
 
-    # Utility: convert between CDS strings and Python datetime objects.
-    dt = cds_to_datetime("CDS20260307.191028.123456Z")
-    cds = datetime_to_cds(dt)
+    # Utility: convert between LDS strings and Python datetime objects.
+    dt = lds_to_datetime("LDS20260307.191028.123456Z")
+    lds = datetime_to_lds(dt)
 
 asyncio.run(main())
 ```
 
-All version parameters accept either a CDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
 
 ---
 
@@ -310,13 +310,13 @@ All version parameters accept either a CDS timestamp string or a timezone-aware 
 cargo test
 
 # Build the Python extension (development mode).
-cd crates/criticalds-py
+cd crates/liminalds-py
 maturin develop
 ```
 
 ### Integration Tests
 
-Integration tests require a real S3 bucket named `test-critical-ds` and are marked with `#[ignore]` (Rust) so they must be run explicitly:
+Integration tests require a real S3 bucket named `test-liminal-ds` and are marked with `#[ignore]` (Rust) so they must be run explicitly:
 
 ```bash
 # Rust integration tests
@@ -326,6 +326,6 @@ cargo test --test integration_delete -- --ignored
 cargo test --test integration_list -- --ignored
 
 # Python integration tests
-cd crates/criticalds-py
+cd crates/liminalds-py
 pytest tests/test_integration.py
 ```

@@ -5,8 +5,8 @@ pub mod object_key;
 pub mod store;
 pub mod timestamp;
 
-pub use error::CriticalDsError;
+pub use error::LiminalDsError;
 pub use layer::Layer;
 pub use metadata::{ContentType, SystemMetadata};
-pub use store::CriticalDS;
-pub use timestamp::CdsTimestamp;
+pub use store::LiminalDS;
+pub use timestamp::LdsTimestamp;

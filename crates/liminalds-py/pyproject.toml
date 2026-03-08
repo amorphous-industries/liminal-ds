@@ -3,9 +3,9 @@ requires = ["maturin>=1.5,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "criticalds"
+name = "liminalds"
 version = "0.1.0"
-description = "Python bindings for the criticalds S3-backed append-only data store"
+description = "Python bindings for the liminalds S3-backed append-only data store"
 requires-python = ">=3.8"
 classifiers = [
     "Programming Language :: Rust",
@@ -18,7 +18,7 @@ test = ["pytest", "pytest-asyncio"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "criticalds"
+module-name = "liminalds"
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"

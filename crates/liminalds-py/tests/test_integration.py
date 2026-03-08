@@ -1,6 +1,6 @@
-"""Integration tests for the criticalds Python bindings.
+"""Integration tests for the liminalds Python bindings.
 
-These tests exercise the full CriticalDS API against a real S3 bucket.
+These tests exercise the full LiminalDS API against a real S3 bucket.
 They require AWS credentials in the environment and are skipped otherwise.
 
 Run with:
@@ -13,19 +13,19 @@ import uuid
 import pytest
 import pytest_asyncio
 
-import criticalds
+import liminalds
 
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
 
 def make_test_root() -> str:
-    return f"s3://test-critical-ds/{uuid.uuid4()}"
+    return f"s3://test-liminal-ds/{uuid.uuid4()}"
 
 
 @pytest_asyncio.fixture
 async def store():
-    ds = await criticalds.CriticalDS.create([make_test_root()])
+    ds = await liminalds.LiminalDS.create([make_test_root()])
     return ds
 
 
@@ -80,7 +80,7 @@ class TestPutGet:
         meta_v1 = await store.put("v/item", b"v1", "binary")
         await store.put("v/item", b"v2", "binary")
 
-        dt = criticalds.cds_to_datetime(meta_v1["version"])
+        dt = liminalds.lds_to_datetime(meta_v1["version"])
         data, _ = await store.get("v/item", version=dt)
         assert data == b"v1"
 
@@ -146,7 +146,7 @@ class TestListVersions:
 
         versions = await store.list_versions("item")
         assert len(versions) == 3
-        # Versions should be in ascending CDS timestamp order
+        # Versions should be in ascending LDS timestamp order
         cds_versions = [v["version"] for v in versions]
         assert cds_versions == sorted(cds_versions)
 

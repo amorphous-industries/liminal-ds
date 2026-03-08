@@ -1,6 +1,6 @@
-/// A single S3-backed storage root that forms one layer of a `CriticalDS`.
+/// A single S3-backed storage root that forms one layer of a `LiminalDS`.
 ///
-/// A `CriticalDS` may have multiple layers; writes go to the last layer while
+/// A `LiminalDS` may have multiple layers; writes go to the last layer while
 /// listings merge all layers together.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -37,7 +37,7 @@ impl Layer {
 
     /// Builds a full S3 URL by joining the root with a relative key.
     ///
-    /// e.g. `layer.s3_url("objects/foo.CDS...")` -> `s3://mybucket/myapp/foo/objects/foo.CDS...`
+    /// e.g. `layer.s3_url("objects/foo.LDS...")` -> `s3://mybucket/myapp/foo/objects/foo.LDS...`
     pub fn s3_url(&self, relative_key: &str) -> String {
         format!("{}/{}", self.root, relative_key)
     }

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::timestamp::CdsTimestamp;
+use crate::timestamp::LdsTimestamp;
 
 /// Describes the content type and format-specific metadata of a stored item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +111,8 @@ pub struct SystemMetadata {
     pub id: Uuid,
     /// Item name (no dots allowed; slashes are fine for hierarchy).
     pub name: String,
-    /// CDS version timestamp for this item version.
-    pub version: CdsTimestamp,
+    /// LDS version timestamp for this item version.
+    pub version: LdsTimestamp,
     /// Size of the data payload in bytes.
     pub size: u64,
     /// Content type and format details.
@@ -191,7 +191,7 @@ mod tests {
                 .and_hms_micro_opt(19, 10, 28, 123_456)
                 .unwrap()
                 .and_utc();
-            CdsTimestamp::from_datetime(dt)
+            LdsTimestamp::from_datetime(dt)
         };
         let meta = SystemMetadata {
             metadata_version: 1,
@@ -223,7 +223,7 @@ mod tests {
                 .and_hms_micro_opt(19, 10, 28, 0)
                 .unwrap()
                 .and_utc();
-            CdsTimestamp::from_datetime(dt)
+            LdsTimestamp::from_datetime(dt)
         };
         let user_meta = serde_json::json!({
             "department": "engineering",

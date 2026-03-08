@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
 
       - name: Unit tests
-        run: cargo test -p criticalds --lib
+        run: cargo test -p liminalds --lib
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -33,14 +33,14 @@ jobs:
         run: pip install maturin pytest pytest-asyncio
 
       - name: Build Python wheel
-        working-directory: crates/criticalds-py
+        working-directory: crates/liminalds-py
         run: maturin build --release
 
       - name: Install Python wheel
-        run: pip install --find-links target/wheels criticalds
+        run: pip install --find-links target/wheels liminalds
 
       - name: Python unit tests
-        working-directory: crates/criticalds-py
+        working-directory: crates/liminalds-py
         run: python -m pytest tests/test_unit.py -v
 
   integration-tests:
@@ -72,10 +72,10 @@ jobs:
 
       - name: Integration tests
         run: |
-          cargo test -p criticalds --test integration_put -- --ignored
-          cargo test -p criticalds --test integration_get -- --ignored
-          cargo test -p criticalds --test integration_list -- --ignored
-          cargo test -p criticalds --test integration_delete -- --ignored
+          cargo test -p liminalds --test integration_put -- --ignored
+          cargo test -p liminalds --test integration_get -- --ignored
+          cargo test -p liminalds --test integration_list -- --ignored
+          cargo test -p liminalds --test integration_delete -- --ignored
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -86,14 +86,14 @@ jobs:
         run: pip install maturin pytest pytest-asyncio
 
       - name: Build Python wheel
-        working-directory: crates/criticalds-py
+        working-directory: crates/liminalds-py
         run: maturin build --release
 
       - name: Install Python wheel
-        run: pip install --find-links target/wheels criticalds
+        run: pip install --find-links target/wheels liminalds
 
       - name: Python integration tests
-        working-directory: crates/criticalds-py
+        working-directory: crates/liminalds-py
         run: python -m pytest tests/test_integration.py -v
 
   publish:
@@ -128,7 +128,7 @@ jobs:
         run: pip install maturin twine
 
       - name: Build Python wheel
-        working-directory: crates/criticalds-py
+        working-directory: crates/liminalds-py
         run: maturin build --release
 
       - name: Publish to CodeArtifact

@@ -1,8 +1,8 @@
 use bytes::Bytes;
-use criticalds::{ContentType, CriticalDsError, CriticalDS};
+use liminalds::{ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
-const TEST_BUCKET: &str = "test-critical-ds";
+const TEST_BUCKET: &str = "test-liminal-ds";
 
 fn test_root() -> String {
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
@@ -12,7 +12,7 @@ fn test_root() -> String {
 #[ignore]
 async fn test_delete_makes_item_not_found() {
     let root = test_root();
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
         .put(
@@ -31,7 +31,7 @@ async fn test_delete_makes_item_not_found() {
 
     let result = store.get("item/to/delete", None).await;
     assert!(
-        matches!(result, Err(CriticalDsError::ItemNotFound { .. })),
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound after delete, got: {:?}",
         result
     );
@@ -41,7 +41,7 @@ async fn test_delete_makes_item_not_found() {
 #[ignore]
 async fn test_delete_appears_in_list_versions() {
     let root = test_root();
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
         .put(
@@ -74,7 +74,7 @@ async fn test_delete_nonexistent_is_ok() {
     // delete is unconditional — writing a deletion marker for an item that
     // was never put is a valid (if unusual) operation.
     let root = test_root();
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
         .delete("ghost/item")
@@ -86,11 +86,11 @@ async fn test_delete_nonexistent_is_ok() {
 #[ignore]
 async fn test_delete_invalid_name_rejected() {
     let root = test_root();
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let result = store.delete("bad.name").await;
     assert!(
-        matches!(result, Err(CriticalDsError::InvalidItemName { .. })),
+        matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
         result
     );

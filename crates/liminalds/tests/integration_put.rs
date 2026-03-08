@@ -1,15 +1,15 @@
 use bytes::Bytes;
-use criticalds::{ContentType, CriticalDsError, CriticalDS, SystemMetadata};
+use liminalds::{ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
-const TEST_BUCKET: &str = "test-critical-ds";
+const TEST_BUCKET: &str = "test-liminal-ds";
 
 /// Build a per-test isolated store root to avoid cross-test interference.
 fn test_root() -> String {
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 
-/// Fetch raw bytes from S3 using a fresh client (bypasses CriticalDS internals).
+/// Fetch raw bytes from S3 using a fresh client (bypasses LiminalDS internals).
 async fn fetch_s3_bytes(bucket: &str, key: &str) -> Bytes {
     let config = aws_config::from_env().load().await;
     let client = aws_sdk_s3::Client::new(&config);
@@ -64,10 +64,10 @@ fn object_key(name: &str, version: &str) -> String {
 #[ignore]
 async fn test_put_binary() {
     let root = test_root();
-    // Extract the prefix from "s3://test-critical-ds/{uuid}" -> "{uuid}" (owned so root can move).
+    // Extract the prefix from "s3://test-liminal-ds/{uuid}" -> "{uuid}" (owned so root can move).
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let data = Bytes::from_static(b"hello world");
     let meta = store
@@ -115,7 +115,7 @@ async fn test_put_json() {
     let root = test_root();
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let data = Bytes::from_static(b"{\"foo\":\"bar\"}");
     let meta = store
@@ -144,7 +144,7 @@ async fn test_put_json() {
 #[ignore]
 async fn test_put_invalid_name() {
     let root = test_root();
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let result = store
         .put(
@@ -156,7 +156,7 @@ async fn test_put_invalid_name() {
         .await;
 
     assert!(
-        matches!(result, Err(CriticalDsError::InvalidItemName { .. })),
+        matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName error, got: {:?}",
         result
     );
@@ -168,7 +168,7 @@ async fn test_put_writes_in_order() {
     let root = test_root();
     let prefix = root.strip_prefix(&format!("s3://{}/", TEST_BUCKET)).unwrap().to_string();
 
-    let store = CriticalDS::new(vec![root]).await.expect("CriticalDS::new should succeed");
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let meta = store
         .put(
