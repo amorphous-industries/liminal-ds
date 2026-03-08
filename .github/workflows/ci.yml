@@ -32,11 +32,12 @@ jobs:
       - name: Install test deps
         run: pip install maturin pytest pytest-asyncio
 
-      - name: Build and install Python bindings
+      - name: Build Python wheel
         working-directory: crates/criticalds-py
-        run: |
-          maturin build --release
-          pip install --find-links target/wheels criticalds
+        run: maturin build --release
+
+      - name: Install Python wheel
+        run: pip install --find-links target/wheels criticalds
 
       - name: Python unit tests
         working-directory: crates/criticalds-py
@@ -84,11 +85,12 @@ jobs:
       - name: Install test deps
         run: pip install maturin pytest pytest-asyncio
 
-      - name: Build and install Python bindings
+      - name: Build Python wheel
         working-directory: crates/criticalds-py
-        run: |
-          maturin build --release
-          pip install --find-links target/wheels criticalds
+        run: maturin build --release
+
+      - name: Install Python wheel
+        run: pip install --find-links target/wheels criticalds
 
       - name: Python integration tests
         working-directory: crates/criticalds-py
