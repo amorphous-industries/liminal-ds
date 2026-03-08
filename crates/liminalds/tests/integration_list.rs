@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use arrow::array::{Int32Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ContentType, LiminalDS};
+use liminalds::{ArrowCompression, ContentType, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -141,4 +145,41 @@ async fn test_list_versions_not_found() {
         .await
         .expect("list_versions on empty store should return Ok, not an error");
     assert!(results.is_empty(), "expected empty vec for nonexistent item");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_mixed_arrow_and_json() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    // Write a JSON item
+    store
+        .put("data/json", Bytes::from_static(b"{}"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put json");
+
+    // Write an Arrow item
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(vec![42]))],
+    )
+    .unwrap();
+    store
+        .put_arrow("data/arrow", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow");
+
+    let results = store.list(Some("data")).await.expect("list should succeed");
+    assert_eq!(results.len(), 2, "expected 2 items");
+
+    let arrow_item = results.iter().find(|m| m.name == "data/arrow").expect("should find arrow item");
+    assert!(
+        matches!(arrow_item.content_type, ContentType::Arrow { .. }),
+        "expected Arrow content type"
+    );
+
+    let json_item = results.iter().find(|m| m.name == "data/json").expect("should find json item");
+    assert_eq!(json_item.content_type, ContentType::Json);
 }

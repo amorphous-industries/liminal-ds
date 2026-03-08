@@ -1,17 +1,49 @@
+use std::fmt;
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::timestamp::LdsTimestamp;
 
+/// Compression codec used for Arrow IPC (Feather v2) data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrowCompression {
+    #[default]
+    Lz4,
+    Zstd,
+    None,
+}
+
+impl fmt::Display for ArrowCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArrowCompression::Lz4 => write!(f, "lz4"),
+            ArrowCompression::Zstd => write!(f, "zstd"),
+            ArrowCompression::None => write!(f, "none"),
+        }
+    }
+}
+
+impl FromStr for ArrowCompression {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "lz4" => Ok(ArrowCompression::Lz4),
+            "zstd" => Ok(ArrowCompression::Zstd),
+            "none" => Ok(ArrowCompression::None),
+            other => Err(format!("unknown arrow compression: '{other}'")),
+        }
+    }
+}
+
 /// Describes the content type and format-specific metadata of a stored item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentType {
     Arrow {
-        /// Reference to a schema stored in `schemas/` (SHA-256 hex digest).
-        schema_ref: String,
-        /// The Arrow IPC format version string.
-        arrow_version: String,
+        compression: ArrowCompression,
     },
     Json,
     Binary {
@@ -29,14 +61,10 @@ impl Serialize for ContentType {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
-            ContentType::Arrow {
-                schema_ref,
-                arrow_version,
-            } => {
-                let mut map = serializer.serialize_map(Some(3))?;
+            ContentType::Arrow { compression } => {
+                let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("content_type", "arrow")?;
-                map.serialize_entry("schema_ref", schema_ref)?;
-                map.serialize_entry("arrow_version", arrow_version)?;
+                map.serialize_entry("compression", &compression.to_string())?;
                 map.end()
             }
             ContentType::Json => {
@@ -69,20 +97,13 @@ impl<'de> Deserialize<'de> for ContentType {
 
         match ct {
             "arrow" => {
-                let schema_ref = map
-                    .get("schema_ref")
+                let compression = map
+                    .get("compression")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| serde::de::Error::missing_field("schema_ref"))?
-                    .to_string();
-                let arrow_version = map
-                    .get("arrow_version")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| serde::de::Error::missing_field("arrow_version"))?
-                    .to_string();
-                Ok(ContentType::Arrow {
-                    schema_ref,
-                    arrow_version,
-                })
+                    .unwrap_or("lz4")
+                    .parse::<ArrowCompression>()
+                    .map_err(|e| serde::de::Error::custom(e))?;
+                Ok(ContentType::Arrow { compression })
             }
             "json" => Ok(ContentType::Json),
             "binary" => {
@@ -157,8 +178,27 @@ mod tests {
     #[test]
     fn content_type_arrow_round_trip() {
         let ct = ContentType::Arrow {
-            schema_ref: "deadbeef".to_string(),
-            arrow_version: "5.0".to_string(),
+            compression: ArrowCompression::Lz4,
+        };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_arrow_zstd_round_trip() {
+        let ct = ContentType::Arrow {
+            compression: ArrowCompression::Zstd,
+        };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_arrow_none_round_trip() {
+        let ct = ContentType::Arrow {
+            compression: ArrowCompression::None,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
@@ -168,18 +208,36 @@ mod tests {
     #[test]
     fn content_type_arrow_flat_json_structure() {
         let ct = ContentType::Arrow {
-            schema_ref: "deadbeef".to_string(),
-            arrow_version: "5.0".to_string(),
+            compression: ArrowCompression::Lz4,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let v: serde_json::Value = serde_json::from_str(&json).expect("parse json");
-        // Should be a flat object — all three keys at the top level, not nested.
         assert_eq!(v.get("content_type").and_then(|v| v.as_str()), Some("arrow"));
-        assert_eq!(v.get("schema_ref").and_then(|v| v.as_str()), Some("deadbeef"));
-        assert_eq!(v.get("arrow_version").and_then(|v| v.as_str()), Some("5.0"));
-        // Ensure it's a flat map (no extra nesting).
+        assert_eq!(v.get("compression").and_then(|v| v.as_str()), Some("lz4"));
         assert!(v.is_object());
-        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert_eq!(v.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn content_type_arrow_defaults_to_lz4() {
+        // Deserializing without a compression field should default to lz4.
+        let json = r#"{"content_type":"arrow"}"#;
+        let parsed: ContentType = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(
+            parsed,
+            ContentType::Arrow {
+                compression: ArrowCompression::Lz4
+            }
+        );
+    }
+
+    #[test]
+    fn arrow_compression_display_parse_round_trip() {
+        for c in [ArrowCompression::Lz4, ArrowCompression::Zstd, ArrowCompression::None] {
+            let s = c.to_string();
+            let parsed: ArrowCompression = s.parse().expect("parse");
+            assert_eq!(c, parsed);
+        }
     }
 
     #[test]

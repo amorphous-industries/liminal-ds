@@ -43,12 +43,6 @@ pub fn metadata_key(id: &Uuid) -> String {
     format!("metadata/{id}")
 }
 
-/// Returns the S3 key for a schema blob identified by its SHA-256 hex digest.
-/// e.g. `schemas/abc123...`
-pub fn schema_key(sha256_hex: &str) -> String {
-    format!("schemas/{sha256_hex}")
-}
-
 /// A parsed object key, representing either a live version or a deletion marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedObjectKey {
@@ -157,11 +151,6 @@ mod tests {
             metadata_key(&id),
             "metadata/550e8400-e29b-41d4-a716-446655440000"
         );
-    }
-
-    #[test]
-    fn schema_key_format() {
-        assert_eq!(schema_key("abc123"), "schemas/abc123");
     }
 
     #[test]

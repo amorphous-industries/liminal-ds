@@ -9,7 +9,6 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
   - [`objects/` prefix](#objects-prefix)
   - [`data/` prefix](#data-prefix)
   - [`metadata/` prefix](#metadata-prefix)
-  - [`schemas/` prefix](#schemas-prefix)
 - [LDS Timestamp Format](#lds-timestamp-format)
 - [Metadata Document Format](#metadata-document-format)
 - [Layering](#layering)
@@ -94,20 +93,6 @@ The content of this object is identical to the body of the corresponding `object
 metadata/550e8400-e29b-41d4-a716-446655440000
 ```
 
-### `schemas/` prefix
-
-| Key pattern | Description |
-|---|---|
-| `schemas/{sha256_hex}` | Base64-encoded Arrow IPC flatbuffer for a schema, keyed by its SHA-256 content hash. |
-
-Arrow schemas are content-addressed and deduplicated — many item versions that share the same schema incur only a single S3 object.
-
-**Example key:**
-
-```
-schemas/a3f9c2d1e8b047f6a1234567890abcdef1234567890abcdef1234567890abcdef
-```
-
 ---
 
 ## LDS Timestamp Format
@@ -168,12 +153,11 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
 ```json
 {
   "content_type": "arrow",
-  "schema_ref": "schemas/a3f9c2...",
-  "arrow_version": "18.0.0"
+  "compression": "lz4"
 }
 ```
 
-`schema_ref` is the full relative key (`schemas/{sha256_hex}`) pointing at the Arrow IPC schema object.
+`compression` is one of `"lz4"`, `"zstd"`, or `"none"`. The Arrow schema is embedded in the Feather v2 file footer — no separate schema object is stored.
 
 ### Example metadata document
 
@@ -215,7 +199,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, ContentType};
+use liminalds::{LiminalDS, ContentType, ArrowCompression};
 use bytes::Bytes;
 
 // Create a store backed by a single S3 layer.
@@ -245,6 +229,17 @@ let versions = store.list_versions("sensors/temperature/station42").await?;
 
 // Delete an item (writes a deletion marker).
 store.delete("sensors/temperature/station42").await?;
+
+// Write an Arrow RecordBatch as Feather v2 (lz4-compressed).
+let meta = store.put_arrow(
+    "models/embeddings/v1",
+    &record_batch,                // &RecordBatch
+    ArrowCompression::Lz4,
+    serde_json::json!({"source": "training-run-42"}),
+).await?;
+
+// Read an Arrow RecordBatch back.
+let (batch, meta) = store.get_arrow("models/embeddings/v1", None).await?;
 ```
 
 ### Python
@@ -282,6 +277,18 @@ async def main():
 
     # Delete an item (writes a deletion marker).
     await store.delete("sensors/temperature/station42")
+
+    # Write an Arrow table as Feather v2 (lz4-compressed).
+    # `table` is a pyarrow.Table or any object pyarrow can serialise.
+    meta = await store.put_arrow(
+        "models/embeddings/v1",
+        table,
+        compression="lz4",
+        user_metadata={"source": "training-run-42"},
+    )
+
+    # Read an Arrow batch back as a pyarrow.RecordBatch.
+    batch, meta = await store.get_arrow("models/embeddings/v1")
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")

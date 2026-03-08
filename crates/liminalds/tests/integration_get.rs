@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use arrow::array::{Int32Array, StringArray, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ContentType, LiminalDsError, LiminalDS};
+use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -125,4 +129,82 @@ async fn test_get_respects_deletion() {
         "expected ItemNotFound after deletion, got: {:?}",
         result
     );
+}
+
+fn sample_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![Some("alice"), Some("bob"), None])),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_get_arrow_round_trip() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+    store
+        .put_arrow("arrow/data", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow should succeed");
+
+    let (retrieved, meta) = store
+        .get_arrow("arrow/data", None)
+        .await
+        .expect("get_arrow should succeed");
+
+    assert_eq!(retrieved, batch, "round-tripped RecordBatch should be identical");
+    assert!(matches!(meta.content_type, ContentType::Arrow { .. }));
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_get_arrow_on_non_arrow_item() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "json/item",
+            Bytes::from_static(b"{}"),
+            ContentType::Json,
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    let result = store.get_arrow("json/item", None).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::UnsupportedContentType { .. })),
+        "expected UnsupportedContentType error, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_get_raw_feather_bytes() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+    store
+        .put_arrow("arrow/raw", &batch, ArrowCompression::None, serde_json::Value::Null)
+        .await
+        .expect("put_arrow should succeed");
+
+    // Fetch raw bytes via get() and decode manually
+    let (data, _meta) = store.get("arrow/raw", None).await.expect("get should succeed");
+    let decoded = liminalds::arrow::decode(&data).expect("manual decode should succeed");
+    assert_eq!(decoded, batch);
 }

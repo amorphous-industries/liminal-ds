@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use arrow::array::{Int32Array, StringArray, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ContentType, LiminalDsError, LiminalDS, SystemMetadata};
+use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -201,4 +205,40 @@ async fn test_put_writes_in_order() {
         s3_object_exists(TEST_BUCKET, &obj_s3_key).await,
         "objects/ key should exist"
     );
+}
+
+fn sample_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![Some("alice"), Some("bob"), None])),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_arrow() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+    let meta = store
+        .put_arrow("arrow/test", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow should succeed");
+
+    assert_eq!(meta.name, "arrow/test");
+    assert!(
+        matches!(meta.content_type, ContentType::Arrow { compression: ArrowCompression::Lz4 }),
+        "expected Arrow content type with Lz4 compression, got: {:?}",
+        meta.content_type
+    );
+    assert!(meta.size > 0, "data size should be > 0");
 }

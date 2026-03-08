@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::{Datelike, Timelike};
-use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
-use liminalds_core::{LdsTimestamp, ContentType, LiminalDS, LiminalDsError, SystemMetadata};
+use liminalds_core::{
+    ArrowCompression, ContentType, LdsTimestamp, LiminalDS, LiminalDsError, SystemMetadata,
+};
 
 // ---------------------------------------------------------------------------
 // Error mapping
@@ -39,17 +41,14 @@ fn get_utc_tzinfo<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyTzInfo>> {
 
 /// Serialize `serde_json::Value` to a Python object via `json.loads`.
 fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
-    let json_str = serde_json::to_string(value)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let json_str =
+        serde_json::to_string(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let json_mod = py.import("json")?;
     json_mod.call_method1("loads", (json_str,))
 }
 
 /// Convert `ContentType` to a Python `dict`.
-fn content_type_to_py<'py>(
-    py: Python<'py>,
-    ct: &ContentType,
-) -> PyResult<Bound<'py, PyDict>> {
+fn content_type_to_py<'py>(py: Python<'py>, ct: &ContentType) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     match ct {
         ContentType::Binary { mime_type } => {
@@ -59,13 +58,9 @@ fn content_type_to_py<'py>(
         ContentType::Json => {
             dict.set_item("type", "json")?;
         }
-        ContentType::Arrow {
-            schema_ref,
-            arrow_version,
-        } => {
+        ContentType::Arrow { compression } => {
             dict.set_item("type", "arrow")?;
-            dict.set_item("schema_ref", schema_ref)?;
-            dict.set_item("arrow_version", arrow_version)?;
+            dict.set_item("compression", compression.to_string())?;
         }
         ContentType::Deleted => {
             dict.set_item("type", "deleted")?;
@@ -150,6 +145,99 @@ fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResul
     Ok(LdsTimestamp::from_datetime(naive.and_utc()))
 }
 
+/// Parse a Python string into an `ArrowCompression` value.
+fn parse_compression(s: &str) -> PyResult<ArrowCompression> {
+    s.parse::<ArrowCompression>()
+        .map_err(|e| PyValueError::new_err(e))
+}
+
+/// Convert user_metadata Python object to serde_json::Value.
+fn py_user_metadata_to_json(
+    py: Python<'_>,
+    user_metadata: Option<&Bound<'_, PyAny>>,
+) -> PyResult<serde_json::Value> {
+    match user_metadata {
+        None => Ok(serde_json::Value::Null),
+        Some(obj) => {
+            let json_mod = py.import("json")?;
+            let json_str: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
+            serde_json::from_str(&json_str).map_err(|e| PyValueError::new_err(e.to_string()))
+        }
+    }
+}
+
+/// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes via pyarrow.ipc.
+fn py_arrow_to_feather_bytes(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    compression: ArrowCompression,
+) -> PyResult<Vec<u8>> {
+    let pa = py.import("pyarrow")?;
+    let ipc = pa.getattr("ipc")?;
+    let io = py.import("io")?;
+
+    let buf = io.call_method0("BytesIO")?;
+
+    // Map compression to pyarrow's expected string (None for uncompressed)
+    let py_compression: Py<PyAny> = match compression {
+        ArrowCompression::Lz4 => "lz4".into_pyobject(py)?.into_any().unbind(),
+        ArrowCompression::Zstd => "zstd".into_pyobject(py)?.into_any().unbind(),
+        ArrowCompression::None => py.None(),
+    };
+
+    // If it's a Table, combine chunks into a single RecordBatch
+    let batch = if data.is_instance(&pa.getattr("Table")?)? {
+        data.call_method0("combine_chunks")?
+            .call_method0("to_batches")?
+            .call_method1("__getitem__", (0i64,))?
+    } else {
+        data.clone()
+    };
+
+    // Use RecordBatchFileWriter (Feather v2 / Arrow IPC file format)
+    let writer_kwargs = PyDict::new(py);
+    writer_kwargs.set_item("sink", &buf)?;
+    writer_kwargs.set_item("schema", batch.getattr("schema")?)?;
+    let options = ipc.call_method(
+        "IpcWriteOptions",
+        (),
+        Some(&{
+            let d = PyDict::new(py);
+            d.set_item("compression", &py_compression)?;
+            d
+        }),
+    )?;
+    writer_kwargs.set_item("options", &options)?;
+
+    let writer = ipc.call_method("RecordBatchFileWriter", (), Some(&writer_kwargs))?;
+    writer.call_method1("write_batch", (&batch,))?;
+    writer.call_method0("close")?;
+
+    let bytes_val: Vec<u8> = buf.call_method0("getvalue")?.extract()?;
+    Ok(bytes_val)
+}
+
+/// Deserialize Feather v2 bytes to a pyarrow RecordBatch.
+///
+/// If the file contains multiple batches, `read_all()` returns a Table
+/// which is then combined into a single RecordBatch.
+fn feather_bytes_to_py_batch<'py>(
+    py: Python<'py>,
+    data: &[u8],
+) -> PyResult<Bound<'py, PyAny>> {
+    let pa = py.import("pyarrow")?;
+    let ipc = pa.getattr("ipc")?;
+
+    let py_bytes = PyBytes::new(py, data);
+    let buf_reader = pa.call_method1("BufferReader", (&py_bytes,))?;
+    let reader = ipc.call_method1("open_file", (&buf_reader,))?;
+    // read_all() returns a Table that merges all batches, then combine into one batch
+    let table = reader.call_method0("read_all")?;
+    table.call_method0("combine_chunks")?
+        .call_method0("to_batches")?
+        .call_method1("__getitem__", (0i64,))
+}
+
 // ---------------------------------------------------------------------------
 // Python class
 // ---------------------------------------------------------------------------
@@ -191,11 +279,9 @@ impl PyLiminalDS {
                 mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
             },
             "json" => ContentType::Json,
-            "arrow" => {
-                return Err(PyNotImplementedError::new_err(
-                    "Arrow content type requires a schema — not yet supported",
-                ))
-            }
+            "arrow" => ContentType::Arrow {
+                compression: ArrowCompression::default(),
+            },
             other => {
                 return Err(PyValueError::new_err(format!(
                     "Unknown content type: '{other}'"
@@ -203,21 +289,45 @@ impl PyLiminalDS {
             }
         };
 
-        // Convert user_metadata to serde_json::Value before entering the async block.
-        let user_meta: serde_json::Value = match user_metadata {
-            None => serde_json::Value::Null,
-            Some(obj) => {
-                let json_mod = py.import("json")?;
-                let json_str: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
-                serde_json::from_str(&json_str)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
-            }
-        };
-
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
         let data = Bytes::from(data);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+            Python::attach(|py| metadata_to_dict(py, meta))
+        })
+    }
+
+    /// Store a pyarrow RecordBatch or Table under `name`. Returns a metadata dict.
+    ///
+    /// ```python
+    /// meta = await store.put_arrow("my/table", record_batch, compression="lz4")
+    /// ```
+    #[pyo3(signature = (name, data, compression="lz4", user_metadata=None))]
+    fn put_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        data: &Bound<'py, PyAny>,
+        compression: &str,
+        user_metadata: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let comp = parse_compression(compression)?;
+        let user_meta = py_user_metadata_to_json(py, user_metadata)?;
+
+        // Serialize the pyarrow object to Feather bytes on the Python side
+        // (avoids FFI complexity; pyarrow handles the serialization natively).
+        let feather_bytes = py_arrow_to_feather_bytes(py, data, comp)?;
+        let data = Bytes::from(feather_bytes);
+
+        let ct = ContentType::Arrow { compression: comp };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let meta = inner
+                .put(&name, data, ct, user_meta)
+                .await
+                .map_err(map_err)?;
             Python::attach(|py| metadata_to_dict(py, meta))
         })
     }
@@ -233,7 +343,6 @@ impl PyLiminalDS {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
-        // Resolve the optional version before entering the async block.
         let version_ts: Option<LdsTimestamp> = match version {
             None => None,
             Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
@@ -253,13 +362,54 @@ impl PyLiminalDS {
         })
     }
 
-    /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
-    #[pyo3(signature = (prefix=None))]
-    fn list<'py>(
+    /// Retrieve `name` as a pyarrow RecordBatch.
+    /// Returns `(RecordBatch, metadata_dict)`.
+    ///
+    /// ```python
+    /// batch, meta = await store.get_arrow("my/table")
+    /// ```
+    #[pyo3(signature = (name, version=None))]
+    fn get_arrow<'py>(
         &self,
         py: Python<'py>,
-        prefix: Option<String>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta) = inner
+                .get(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+
+            // Verify content type is Arrow
+            match &meta.content_type {
+                ContentType::Arrow { .. } => {}
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "expected arrow content type, got {:?}",
+                        other
+                    )));
+                }
+            }
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_batch = feather_bytes_to_py_batch(py, &data)?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
+    #[pyo3(signature = (prefix=None))]
+    fn list<'py>(&self, py: Python<'py>, prefix: Option<String>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

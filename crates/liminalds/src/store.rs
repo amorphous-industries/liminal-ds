@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
+use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::arrow as arrow_codec;
 use crate::error::LiminalDsError;
 use crate::layer::Layer;
-use crate::metadata::{ContentType, SystemMetadata};
+use crate::metadata::{ArrowCompression, ContentType, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name,
     ParsedObjectKey,
@@ -421,6 +423,44 @@ impl LiminalDS {
         let mut results: Vec<SystemMetadata> = map.into_values().collect();
         results.sort_by_key(|m| m.version);
         Ok(results)
+    }
+
+    /// Write an Arrow RecordBatch as a new version of `name`.
+    ///
+    /// The batch is serialized to Feather v2 (Arrow IPC file format) with the
+    /// given compression, then stored via the normal put path.
+    pub async fn put_arrow(
+        &self,
+        name: &str,
+        batch: &RecordBatch,
+        compression: ArrowCompression,
+        user_metadata: serde_json::Value,
+    ) -> Result<SystemMetadata, LiminalDsError> {
+        let data = arrow_codec::encode(batch, compression)?;
+        let ct = ContentType::Arrow { compression };
+        self.put(name, data, ct, user_metadata).await
+    }
+
+    /// Retrieve `name` as an Arrow RecordBatch.
+    ///
+    /// If `version` is `None`, returns the latest version. Errors if the
+    /// stored content type is not Arrow.
+    pub async fn get_arrow(
+        &self,
+        name: &str,
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(RecordBatch, SystemMetadata), LiminalDsError> {
+        let (data, meta) = self.get(name, version).await?;
+        match &meta.content_type {
+            ContentType::Arrow { .. } => {}
+            other => {
+                return Err(LiminalDsError::UnsupportedContentType {
+                    content_type: format!("expected arrow, got {:?}", other),
+                })
+            }
+        }
+        let batch = arrow_codec::decode(&data)?;
+        Ok((batch, meta))
     }
 
     /// Writes a deletion marker for `name` to the last layer.
