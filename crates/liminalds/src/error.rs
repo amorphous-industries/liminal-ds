@@ -22,6 +22,9 @@ pub enum LiminalDsError {
 
     #[error("Arrow error: {0}")]
     Arrow(String),
+
+    #[error("Invalid LDS URI '{value}': {reason}")]
+    InvalidLdsUri { value: String, reason: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {
