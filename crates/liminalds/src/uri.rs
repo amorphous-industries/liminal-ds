@@ -68,52 +68,90 @@ impl LdsUri {
         }
     }
 
+    /// Create a relative URI referring to the latest version of an item (no version pinned).
+    pub fn relative_unversioned(name: &str) -> Self {
+        LdsUri {
+            bucket: None,
+            prefix: None,
+            name: name.to_string(),
+            version: None,
+        }
+    }
+
     /// Create an absolute URI from a layer, item name, and version.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `layer` does not have a valid `s3://` root URL.  All
+    /// [`Layer`] values constructed from well-formed S3 roots satisfy this.
     pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp) -> Self {
         let (bucket, prefix) = layer
             .bucket_and_prefix()
-            .map(|(b, p)| (b.to_string(), p.to_string()))
-            .unwrap_or_default();
+            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
         LdsUri {
-            bucket: Some(bucket),
-            prefix: Some(prefix),
+            bucket: Some(bucket.to_string()),
+            prefix: Some(prefix.to_string()),
             name: name.to_string(),
             version: Some(*version),
+        }
+    }
+
+    /// Create an absolute URI referring to the latest version of an item (no version pinned).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `layer` does not have a valid `s3://` root URL.
+    pub fn absolute_unversioned(layer: &Layer, name: &str) -> Self {
+        let (bucket, prefix) = layer
+            .bucket_and_prefix()
+            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        LdsUri {
+            bucket: Some(bucket.to_string()),
+            prefix: Some(prefix.to_string()),
+            name: name.to_string(),
+            version: None,
         }
     }
 
     /// Resolve a URI against a [`Layer`].
     ///
     /// - **Relative URI**: fills in `bucket` and `prefix` from the layer.
-    /// - **Absolute, unresolved** (`prefix == None`): strips the layer's
-    ///   prefix from `name` to produce the proper prefix / name split.
+    /// - **Absolute, unresolved** (`prefix == None`): if the URI's bucket
+    ///   matches the layer's bucket and the full path starts with the layer's
+    ///   prefix, strips the prefix and sets the `prefix` field correctly.
+    ///   If the bucket or prefix does not match the layer, the URI is returned
+    ///   unchanged so a mismatched layer cannot corrupt the name silently.
     /// - **Already resolved**: returned unchanged.
     pub fn resolve(self, layer: &Layer) -> Self {
-        let Some((bucket, prefix)) = layer.bucket_and_prefix() else {
+        let Some((layer_bucket, layer_prefix)) = layer.bucket_and_prefix() else {
             return self;
         };
-        let (bucket, prefix) = (bucket.to_string(), prefix.to_string());
 
         match (&self.bucket, &self.prefix) {
             // Relative → absolute.
             (None, _) => LdsUri {
-                bucket: Some(bucket),
-                prefix: Some(prefix),
+                bucket: Some(layer_bucket.to_string()),
+                prefix: Some(layer_prefix.to_string()),
                 ..self
             },
-            // Absolute but unresolved: strip the layer prefix from name.
-            (Some(_), None) => {
-                let name = if prefix.is_empty() {
+            // Absolute but unresolved: verify bucket and prefix match before splitting.
+            (Some(uri_bucket), None) => {
+                if uri_bucket != layer_bucket {
+                    // Different bucket — cannot apply this layer's prefix.
+                    return self;
+                }
+                let name = if layer_prefix.is_empty() {
                     self.name.clone()
                 } else {
-                    let strip = format!("{prefix}/");
-                    self.name
-                        .strip_prefix(strip.as_str())
-                        .unwrap_or(&self.name)
-                        .to_string()
+                    let strip = format!("{layer_prefix}/");
+                    match self.name.strip_prefix(strip.as_str()) {
+                        Some(bare) => bare.to_string(),
+                        // Path doesn't start with the layer prefix — leave unchanged.
+                        None => return self,
+                    }
                 };
                 LdsUri {
-                    prefix: Some(prefix),
+                    prefix: Some(layer_prefix.to_string()),
                     name,
                     ..self
                 }
@@ -205,20 +243,28 @@ impl FromStr for LdsUri {
     }
 }
 
-/// Split `"some/path?version=LDS..."` into `("some/path", Some(LdsTimestamp))`.
+/// Split `"some/path[?key=val&...]"` into `("some/path", Some(LdsTimestamp))`.
+///
+/// Parses `&`-separated `key=value` query parameters.  The `version` key is
+/// extracted as an `LdsTimestamp`; all other keys are silently ignored,
+/// allowing future parameters to be added without breaking existing URIs.
 fn split_path_and_version(
     s: &str,
     err: &impl Fn(&str) -> LiminalDsError,
 ) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
     match s.split_once('?') {
         Some((path, query)) => {
-            let version_str = query
-                .strip_prefix("version=")
-                .ok_or_else(|| err("query string must be '?version={LDS timestamp}'"))?;
-            let version = version_str
-                .parse::<LdsTimestamp>()
-                .map_err(|_| err(&format!("invalid version string '{version_str}'")))?;
-            Ok((path.to_string(), Some(version)))
+            let mut version: Option<LdsTimestamp> = None;
+            for pair in query.split('&') {
+                if let Some(v) = pair.strip_prefix("version=") {
+                    let ts = v
+                        .parse::<LdsTimestamp>()
+                        .map_err(|_| err(&format!("invalid version string '{v}'")))?;
+                    version = Some(ts);
+                }
+                // Unknown keys are ignored for forward-compatibility.
+            }
+            Ok((path.to_string(), version))
         }
         None => Ok((s.to_string(), None)),
     }
@@ -272,13 +318,19 @@ mod tests {
     #[test]
     fn absolute_unversioned_display() {
         let l = layer("s3://my-bucket/relatrix");
-        let mut uri =
-            LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
-        uri.version = None;
+        let uri = LdsUri::absolute_unversioned(&l, "features/extraction");
         assert_eq!(
             uri.to_string(),
             "lds://my-bucket/relatrix/features/extraction"
         );
+    }
+
+    #[test]
+    fn relative_unversioned_display() {
+        let uri = LdsUri::relative_unversioned("features/extraction");
+        assert_eq!(uri.to_string(), "features/extraction");
+        assert!(!uri.is_versioned());
+        assert!(!uri.is_absolute());
     }
 
     // -----------------------------------------------------------------------
@@ -393,6 +445,32 @@ mod tests {
         assert_eq!(uri.name, "features/extraction");
     }
 
+    #[test]
+    fn resolve_bucket_mismatch_is_noop() {
+        // Resolving against a layer with a different bucket must not corrupt the URI.
+        let different_layer = layer("s3://other-bucket/relatrix");
+        let uri: LdsUri =
+            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+                .parse()
+                .unwrap();
+        let original = uri.clone();
+        let resolved = uri.resolve(&different_layer);
+        assert_eq!(resolved, original);
+    }
+
+    #[test]
+    fn resolve_prefix_mismatch_is_noop() {
+        // Path doesn't start with the layer's prefix → leave unchanged.
+        let wrong_prefix_layer = layer("s3://my-bucket/other-prefix");
+        let uri: LdsUri =
+            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+                .parse()
+                .unwrap();
+        let original = uri.clone();
+        let resolved = uri.resolve(&wrong_prefix_layer);
+        assert_eq!(resolved, original);
+    }
+
     // -----------------------------------------------------------------------
     // Error cases
     // -----------------------------------------------------------------------
@@ -410,12 +488,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_error_bad_query_key() {
-        assert!(
-            "features/extraction?foo=LDS20260308.143022.518734Z"
-                .parse::<LdsUri>()
-                .is_err()
-        );
+    fn unknown_query_params_are_ignored() {
+        // Unknown keys are tolerated for forward-compatibility.
+        let uri: LdsUri = "features/extraction?foo=bar&version=LDS20260308.143022.518734Z"
+            .parse()
+            .unwrap();
+        assert_eq!(uri.name, "features/extraction");
+        assert!(uri.is_versioned());
+    }
+
+    #[test]
+    fn unknown_only_query_params_produce_unversioned_uri() {
+        let uri: LdsUri = "features/extraction?foo=bar".parse().unwrap();
+        assert_eq!(uri.name, "features/extraction");
+        assert!(!uri.is_versioned());
     }
 
     #[test]
