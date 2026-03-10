@@ -11,13 +11,6 @@ from liminalds import LdsUri
 __all__ = ["parents_from", "lineage_graph", "stale_items"]
 
 
-def _normalize_prefix(prefix: str | None) -> str | None:
-    """Strip a trailing slash from prefix to avoid double-slash in S3 keys."""
-    if prefix is not None:
-        return prefix.rstrip("/") or None
-    return None
-
-
 def _resolve_uri_name(parsed: LdsUri, layers: list[str]) -> str | None:
     """Resolve a parsed URI to get the bare item name.
 
@@ -42,6 +35,14 @@ def _write_layer(store) -> str:
     return layers[-1]
 
 
+def _all_layers(stores: list) -> list[str]:
+    """Collect all layer roots from all stores."""
+    layers: list[str] = []
+    for s in stores:
+        layers.extend(s.layers)
+    return layers
+
+
 def parents_from(store, *metadata_dicts: dict) -> list[str]:
     """Build a list of absolute parent URIs from metadata dicts.
 
@@ -61,86 +62,141 @@ def parents_from(store, *metadata_dicts: dict) -> list[str]:
     return uris
 
 
-async def lineage_graph(
-    store, prefix: str | None = None, depth: int | None = None
-) -> dict:
-    """Build a lineage DAG from ``user_metadata.parents``.
+async def _resolve_uri(uri_str: str, stores: list) -> tuple[str, dict] | None:
+    """Resolve a URI to (canonical_uri_str, metadata) using the given stores.
 
-    Reads the latest version of every item in the store (or under *prefix*),
-    extracts parent URIs, and returns a graph with forward and reverse edges.
+    For versioned URIs, fetches the exact version.  For unversioned URIs,
+    resolves to the latest non-deleted version.  Returns ``None`` if the
+    item cannot be found in any store.
+    """
+    parsed = LdsUri.parse(uri_str)
+    all_layers = _all_layers(stores)
+
+    for store in stores:
+        item_name = _resolve_uri_name(parsed, store.layers)
+        if item_name is None:
+            continue
+
+        try:
+            versions = await store.list_versions(item_name)
+        except KeyError:
+            continue
+
+        if parsed.is_versioned:
+            meta = next(
+                (m for m in versions if m.get("version") == parsed.version),
+                None,
+            )
+            if meta is not None:
+                s3_root = _write_layer(store)
+                canonical = str(LdsUri.absolute(s3_root, meta["name"], meta["version"]))
+                return canonical, meta
+        else:
+            # Unversioned: find latest non-deleted version.
+            live = [
+                v for v in versions
+                if v.get("content_type", {}).get("type") != "deleted"
+            ]
+            if live:
+                live.sort(key=lambda v: v["version"])
+                meta = live[-1]
+                s3_root = _write_layer(store)
+                canonical = str(LdsUri.absolute(s3_root, meta["name"], meta["version"]))
+                return canonical, meta
+
+    return None
+
+
+async def _find_latest_version(uri_str: str, stores: list) -> str | None:
+    """Find the latest non-deleted version of an item across stores.
+
+    *uri_str* can be versioned or unversioned; the version in the URI is
+    ignored — we always return the latest.  Returns ``None`` if not found.
+    """
+    parsed = LdsUri.parse(uri_str)
+
+    for store in stores:
+        item_name = _resolve_uri_name(parsed, store.layers)
+        if item_name is None:
+            continue
+
+        try:
+            versions = await store.list_versions(item_name)
+        except KeyError:
+            continue
+
+        live = [
+            v for v in versions
+            if v.get("content_type", {}).get("type") != "deleted"
+        ]
+        if live:
+            live.sort(key=lambda v: v["version"])
+            return live[-1]["version"]
+
+    return None
+
+
+async def lineage_graph(
+    uri: str, stores: list, *, depth: int | None = None
+) -> dict:
+    """Build a lineage DAG by walking the parent chain from *uri*.
+
+    *uri* is an ``lds://`` URI (versioned or unversioned).  If unversioned,
+    the latest non-deleted version is used as the starting point.
+
+    *stores* is a list of store instances to resolve URIs against.  Parent
+    URIs may reference items in any of the provided stores.
 
     *depth* limits how many hops of the parent chain to follow.
-    ``depth=None`` builds the complete graph.  ``depth=1`` includes only
-    each item and its immediate parents.
+    ``depth=None`` builds the complete ancestor graph.  ``depth=1`` includes
+    the starting item and its immediate parents.
 
     Returns a dict mapping URI strings to ``{"parents": [...], "children": [...]}``.
     """
-    prefix = _normalize_prefix(prefix)
-    items = await store.list(prefix)
-    layers = store.layers
-    # URI construction uses the write layer (last); resolution tries all layers.
-    s3_root = _write_layer(store)
-    latest = _latest_versions(items)
+    result = await _resolve_uri(uri, stores)
+    if result is None:
+        return {}
 
-    # Build URI -> node mapping and seed with direct items.
+    start_uri, start_meta = result
     graph: dict[str, dict] = {}
 
-    for meta in latest.values():
-        uri_str = str(LdsUri.absolute(s3_root, meta["name"], meta["version"]))
-        parents = _extract_parents(meta)
-        graph[uri_str] = {"parents": list(parents), "children": []}
+    parents = _extract_parents(start_meta)
+    graph[start_uri] = {"parents": list(parents), "children": []}
 
-    # Follow parent chains to fetch metadata for non-listed parents.
-    # When depth is specified, cap traversal hops to avoid fetching
-    # ancestors that will be pruned by the post-processing depth limit.
-    visited_uris = set(graph.keys())
-    frontier = set()
-    for node in graph.values():
-        frontier.update(node["parents"])
-    frontier -= visited_uris
+    # BFS up the parent chain.
+    frontier = set(parents) - {start_uri}
+    visited = {start_uri}
+    hops = 0
+    max_hops = float("inf") if depth is None else depth
 
-    traversal_hops = 0
-    max_traversal = float("inf") if depth is None else depth
-    while frontier and traversal_hops < max_traversal:
+    while frontier and hops < max_hops:
         next_frontier: set[str] = set()
         for parent_uri_str in frontier:
             if parent_uri_str in graph:
                 continue
-            parsed = LdsUri.parse(parent_uri_str)
-            if not parsed.is_versioned:
+            resolved = await _resolve_uri(parent_uri_str, stores)
+            if resolved is None:
+                # Unreachable parent — include as a leaf node.
                 graph[parent_uri_str] = {"parents": [], "children": []}
                 continue
-            item_name = _resolve_uri_name(parsed, layers)
-            if item_name is None:
-                # Cross-store parent — can't resolve in any layer.
-                graph[parent_uri_str] = {"parents": [], "children": []}
+            canonical, meta = resolved
+            # Use canonical URI as key (may differ from parent_uri_str).
+            if canonical != parent_uri_str and canonical in graph:
+                # Already visited under canonical name.
                 continue
-            try:
-                versions = await store.list_versions(item_name)
-            except KeyError:
-                graph[parent_uri_str] = {"parents": [], "children": []}
-                continue
-            parent_meta = next(
-                (m for m in versions if m.get("version") == parsed.version),
-                None,
-            )
-            if parent_meta is None:
-                graph[parent_uri_str] = {"parents": [], "children": []}
-                continue
-            parent_parents = _extract_parents(parent_meta)
-            graph[parent_uri_str] = {
-                "parents": list(parent_parents),
-                "children": [],
-            }
+            parent_parents = _extract_parents(meta)
+            graph[canonical] = {"parents": list(parent_parents), "children": []}
+            # If the URI in the graph differs from what was referenced,
+            # add an alias so edge wiring finds it.
+            if canonical != parent_uri_str:
+                graph[parent_uri_str] = graph[canonical]
             next_frontier.update(parent_parents)
 
-        visited_uris.update(frontier)
-        frontier = next_frontier - visited_uris
-        traversal_hops += 1
+        visited.update(frontier)
+        frontier = next_frontier - visited
+        hops += 1
 
-    # Strip parent references that point outside the graph (cross-store URIs
-    # that were not traversed).  The result is a self-contained graph where
-    # every URI in a node's "parents" list is itself a key in the graph.
+    # Strip parent references that point outside the graph.
     for node in graph.values():
         node["parents"] = [p for p in node["parents"] if p in graph]
 
@@ -150,117 +206,60 @@ async def lineage_graph(
             if parent_uri_str in graph:
                 graph[parent_uri_str]["children"].append(uri_str)
 
-    # Apply depth limit by BFS from leaf nodes (items with no children).
-    # depth=1 keeps leaves and their immediate parents; depth=2 adds
-    # grandparents; etc.  This correctly handles same-store items where
-    # all nodes come from the initial listing.
-    if depth is not None:
-        leaves = {uri for uri, node in graph.items() if not node["children"]}
-        keep = set(leaves)
-        bfs_frontier = set(leaves)
-        for _ in range(depth):
-            next_bfs: set[str] = set()
-            for uri in bfs_frontier:
-                next_bfs.update(graph[uri]["parents"])
-            next_bfs -= keep
-            keep.update(next_bfs)
-            bfs_frontier = next_bfs
-        graph = {uri: node for uri, node in graph.items() if uri in keep}
-        for node in graph.values():
-            node["parents"] = [p for p in node["parents"] if p in graph]
-            node["children"] = [c for c in node["children"] if c in graph]
-
     return graph
 
 
-async def stale_items(store, prefix: str | None = None) -> list[dict]:
-    """Find items whose parents have newer versions than what was used.
+async def stale_items(uri: str, stores: list) -> list[dict]:
+    """Check whether an item's parents have newer versions.
 
-    For each item with parents, checks whether any parent has a newer
-    version.  Returns a list of dicts describing the stale relationships.
+    *uri* is an ``lds://`` URI (versioned or unversioned).  If unversioned,
+    the latest non-deleted version is used.
+
+    *stores* is a list of store instances to resolve parent URIs against.
+
+    Returns a list of dicts describing stale parent relationships::
+
+        [{"parent": "lds://...", "used_version": "LDS...", "latest_version": "LDS..."}]
+
+    Returns an empty list if no parents are stale.
     """
-    prefix = _normalize_prefix(prefix)
-    items = await store.list(prefix)
-    layers = store.layers
-    s3_root = _write_layer(store)
-    latest = _latest_versions(items)
+    result = await _resolve_uri(uri, stores)
+    if result is None:
+        return []
 
-    # Cache of latest version per item name (fetched on demand).
-    latest_version_cache: dict[str, str | None] = {}
-    for meta in latest.values():
-        latest_version_cache[meta["name"]] = meta["version"]
+    _, meta = result
+    parents = _extract_parents(meta)
+    if not parents:
+        return []
 
-    results: list[dict] = []
-
-    for meta in latest.values():
-        parents = _extract_parents(meta)
-        if not parents:
+    stale_parents: list[dict] = []
+    for parent_uri_str in parents:
+        parsed = LdsUri.parse(parent_uri_str)
+        if not parsed.is_versioned:
             continue
 
-        stale_parents: list[dict] = []
-        for parent_uri_str in parents:
-            parsed = LdsUri.parse(parent_uri_str)
-            if not parsed.is_versioned:
-                continue
+        used_version = parsed.version
+        latest_version = await _find_latest_version(parent_uri_str, stores)
+        if latest_version is not None and latest_version > used_version:
+            # Build unversioned URI for the parent.
+            # Resolve to find which store owns it.
+            for store in stores:
+                item_name = _resolve_uri_name(parsed, store.layers)
+                if item_name is not None:
+                    parent_label = str(
+                        LdsUri.absolute_unversioned(_write_layer(store), item_name)
+                    )
+                    break
+            else:
+                parent_label = parent_uri_str
 
-            parent_name = _resolve_uri_name(parsed, layers)
-            if parent_name is None:
-                # Cross-store parent — can't check staleness.
-                continue
-            used_version = parsed.version
+            stale_parents.append({
+                "parent": parent_label,
+                "used_version": used_version,
+                "latest_version": latest_version,
+            })
 
-            # Look up the latest version of this parent.
-            if parent_name not in latest_version_cache:
-                try:
-                    versions = await store.list_versions(parent_name)
-                    live = [
-                        v
-                        for v in versions
-                        if v.get("content_type", {}).get("type") != "deleted"
-                    ]
-                    if live:
-                        live.sort(key=lambda v: v["version"])
-                        latest_version_cache[parent_name] = live[-1]["version"]
-                    else:
-                        latest_version_cache[parent_name] = None
-                except KeyError:
-                    latest_version_cache[parent_name] = None
-
-            current_latest = latest_version_cache.get(parent_name)
-            if current_latest is not None and current_latest > used_version:
-                stale_parents.append(
-                    {
-                        "parent": str(
-                            LdsUri.absolute_unversioned(s3_root, parent_name)
-                        ),
-                        "used_version": used_version,
-                        "latest_version": current_latest,
-                    }
-                )
-
-        if stale_parents:
-            item_uri = str(
-                LdsUri.absolute(s3_root, meta["name"], meta["version"])
-            )
-            results.append({"item": item_uri, "stale_parents": stale_parents})
-
-    return results
-
-
-def _latest_versions(items: list[dict]) -> dict[str, dict]:
-    """Return the latest non-deleted version per item name.
-
-    LDS timestamps are fixed-width and lexicographically sortable, so
-    string comparison gives chronological ordering.
-    """
-    latest: dict[str, dict] = {}
-    for meta in items:
-        if meta.get("content_type", {}).get("type") == "deleted":
-            continue
-        name = meta["name"]
-        if name not in latest or meta["version"] > latest[name]["version"]:
-            latest[name] = meta
-    return latest
+    return stale_parents
 
 
 def _extract_parents(meta: dict) -> list[str]:

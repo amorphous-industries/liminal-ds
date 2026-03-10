@@ -10,7 +10,7 @@ import pytest
 
 import liminalds
 from liminalds import LdsUri
-from liminalds.lineage import _extract_parents, _normalize_prefix, _resolve_uri_name, parents_from
+from liminalds.lineage import _extract_parents, _resolve_uri_name, parents_from
 
 
 # ---------------------------------------------------------------------------
@@ -211,30 +211,6 @@ class TestExtractParents:
 
     def test_empty_parents_list(self):
         assert _extract_parents({"user_metadata": {"parents": []}}) == []
-
-
-# ---------------------------------------------------------------------------
-# lineage: _normalize_prefix
-# ---------------------------------------------------------------------------
-
-class TestNormalizePrefix:
-    def test_none_passthrough(self):
-        assert _normalize_prefix(None) is None
-
-    def test_strips_trailing_slash(self):
-        assert _normalize_prefix("foo/") == "foo"
-
-    def test_strips_multiple_trailing_slashes(self):
-        assert _normalize_prefix("foo///") == "foo"
-
-    def test_no_trailing_slash(self):
-        assert _normalize_prefix("foo") == "foo"
-
-    def test_empty_string_becomes_none(self):
-        assert _normalize_prefix("") is None
-
-    def test_slash_only_becomes_none(self):
-        assert _normalize_prefix("/") is None
 
 
 # ---------------------------------------------------------------------------
