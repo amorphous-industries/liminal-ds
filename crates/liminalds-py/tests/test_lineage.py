@@ -157,6 +157,45 @@ class TestLineageGraph:
         gp_in_graph = any("grandparent" in uri for uri in graph)
         assert not gp_in_graph
 
+    async def test_depth_limit_same_store(self, store):
+        """depth=1 excludes a reachable grandparent in the same store.
+
+        All three items live in the same store, so the grandparent *could*
+        be fetched.  depth=1 must still stop after immediate parents.
+        """
+        gp_meta = await store.put("gp", b"gp", "binary")
+        gp_uri = parents_from(store, gp_meta)
+
+        parent_meta = await store.put(
+            "mid", b"mid", "binary",
+            user_metadata={"parents": gp_uri},
+        )
+        parent_uri = parents_from(store, parent_meta)
+
+        await store.put(
+            "leaf", b"leaf", "binary",
+            user_metadata={"parents": parent_uri},
+        )
+
+        # depth=1: leaf and its immediate parent (mid). Grandparent (gp)
+        # is reachable but should be excluded by the depth boundary.
+        graph = await lineage_graph(store, depth=1)
+        names = set()
+        for uri_str in graph:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            names.add(resolved.name)
+        assert "leaf" in names
+        assert "mid" in names
+        assert "gp" not in names
+
+        # depth=2 should include the grandparent.
+        graph_deep = await lineage_graph(store, depth=2)
+        names_deep = set()
+        for uri_str in graph_deep:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            names_deep.add(resolved.name)
+        assert "gp" in names_deep
+
     async def test_full_depth(self, store):
         """Full graph includes all nodes in the chain."""
         meta_a = await store.put("chain/0", b"a", "binary")
