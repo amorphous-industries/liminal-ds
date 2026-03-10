@@ -117,13 +117,12 @@ class TestLineageGraph:
         assert derived_uri in parent_node["children"]
         assert parent_node["parents"] == []
 
-    async def test_depth_limit_excludes_grandparents(self, store):
-        """depth=1 should include items and immediate parents, not grandparents.
+    async def test_depth_limit_cross_store(self, store):
+        """depth=1 excludes a cross-store grandparent.
 
-        Uses two separate stores: one for the grandparent and another for
-        the parent+child. This way the grandparent is NOT in the child
-        store's listing and must be fetched via traversal, exercising the
-        depth boundary.
+        Grandparent lives in a separate store. Parent references the
+        grandparent's URI.  depth=1 from child should include child and
+        parent but not the grandparent (2 hops away).
         """
         # Grandparent lives in a separate store.
         gp_root = make_test_root()
@@ -142,8 +141,8 @@ class TestLineageGraph:
             user_metadata={"parents": parent_uri},
         )
 
-        # depth=1: child + immediate parent (parent). Grandparent is NOT
-        # included because it's beyond the depth boundary.
+        # depth=1: child (leaf) + its immediate parent. Grandparent is
+        # 2 hops away and should be pruned by depth limiting.
         graph = await lineage_graph(store, depth=1)
         names = set()
         for uri_str in graph:
@@ -151,9 +150,6 @@ class TestLineageGraph:
             names.add(resolved.name)
         assert "child" in names
         assert "parent" in names
-        # Grandparent URI points to a different store — it won't resolve
-        # in this store, but more importantly depth=1 shouldn't traverse
-        # the parent's parents.
         gp_in_graph = any("grandparent" in uri for uri in graph)
         assert not gp_in_graph
 

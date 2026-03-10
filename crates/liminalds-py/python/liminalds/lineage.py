@@ -90,51 +90,45 @@ async def lineage_graph(
         parents = _extract_parents(meta)
         graph[uri_str] = {"parents": list(parents), "children": []}
 
-    # Follow parent chains up to `depth` hops.
-    # depth=1 means follow immediate parents; depth=2 adds grandparents; etc.
-    if depth is None or depth >= 1:
-        visited_uris = set(graph.keys())
-        frontier = set()
-        for node in graph.values():
-            frontier.update(node["parents"])
-        frontier -= visited_uris
+    # Follow parent chains to fetch metadata for non-listed parents.
+    visited_uris = set(graph.keys())
+    frontier = set()
+    for node in graph.values():
+        frontier.update(node["parents"])
+    frontier -= visited_uris
 
-        current_depth = 0
-        max_depth = float("inf") if depth is None else depth
-        while frontier and current_depth < max_depth:
-            next_frontier: set[str] = set()
-            for parent_uri_str in frontier:
-                if parent_uri_str in graph:
-                    continue
-                parsed = LdsUri.parse(parent_uri_str)
-                if not parsed.is_versioned:
-                    graph[parent_uri_str] = {"parents": [], "children": []}
-                    continue
-                item_name = _resolve_uri_name(parsed, layers)
-                if item_name is None:
-                    # Cross-store parent — can't resolve in any layer.
-                    graph[parent_uri_str] = {"parents": [], "children": []}
-                    continue
-                try:
-                    _, parent_meta = await store.get(item_name, parsed.version)
-                except KeyError:
-                    graph[parent_uri_str] = {"parents": [], "children": []}
-                    continue
-                parent_parents = _extract_parents(parent_meta)
-                graph[parent_uri_str] = {
-                    "parents": list(parent_parents),
-                    "children": [],
-                }
-                next_frontier.update(parent_parents)
+    while frontier:
+        next_frontier: set[str] = set()
+        for parent_uri_str in frontier:
+            if parent_uri_str in graph:
+                continue
+            parsed = LdsUri.parse(parent_uri_str)
+            if not parsed.is_versioned:
+                graph[parent_uri_str] = {"parents": [], "children": []}
+                continue
+            item_name = _resolve_uri_name(parsed, layers)
+            if item_name is None:
+                # Cross-store parent — can't resolve in any layer.
+                graph[parent_uri_str] = {"parents": [], "children": []}
+                continue
+            try:
+                _, parent_meta = await store.get(item_name, parsed.version)
+            except KeyError:
+                graph[parent_uri_str] = {"parents": [], "children": []}
+                continue
+            parent_parents = _extract_parents(parent_meta)
+            graph[parent_uri_str] = {
+                "parents": list(parent_parents),
+                "children": [],
+            }
+            next_frontier.update(parent_parents)
 
-            visited_uris.update(frontier)
-            frontier = next_frontier - visited_uris
-            current_depth += 1
+        visited_uris.update(frontier)
+        frontier = next_frontier - visited_uris
 
-    # Strip parent references that point outside the graph.  This removes
-    # parents excluded by the depth limit as well as cross-store URIs that
-    # were not traversed.  The result is a self-contained graph where every
-    # URI in a node's "parents" list is itself a key in the graph.
+    # Strip parent references that point outside the graph (cross-store URIs
+    # that were not traversed).  The result is a self-contained graph where
+    # every URI in a node's "parents" list is itself a key in the graph.
     for node in graph.values():
         node["parents"] = [p for p in node["parents"] if p in graph]
 
@@ -143,6 +137,26 @@ async def lineage_graph(
         for parent_uri_str in node["parents"]:
             if parent_uri_str in graph:
                 graph[parent_uri_str]["children"].append(uri_str)
+
+    # Apply depth limit by BFS from leaf nodes (items with no children).
+    # depth=1 keeps leaves and their immediate parents; depth=2 adds
+    # grandparents; etc.  This correctly handles same-store items where
+    # all nodes come from the initial listing.
+    if depth is not None:
+        leaves = {uri for uri, node in graph.items() if not node["children"]}
+        keep = set(leaves)
+        bfs_frontier = set(leaves)
+        for _ in range(depth):
+            next_bfs: set[str] = set()
+            for uri in bfs_frontier:
+                next_bfs.update(graph[uri]["parents"])
+            next_bfs -= keep
+            keep.update(next_bfs)
+            bfs_frontier = next_bfs
+        graph = {uri: node for uri, node in graph.items() if uri in keep}
+        for node in graph.values():
+            node["parents"] = [p for p in node["parents"] if p in graph]
+            node["children"] = [c for c in node["children"] if c in graph]
 
     return graph
 
