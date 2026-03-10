@@ -91,13 +91,17 @@ async def lineage_graph(
         graph[uri_str] = {"parents": list(parents), "children": []}
 
     # Follow parent chains to fetch metadata for non-listed parents.
+    # When depth is specified, cap traversal hops to avoid fetching
+    # ancestors that will be pruned by the post-processing depth limit.
     visited_uris = set(graph.keys())
     frontier = set()
     for node in graph.values():
         frontier.update(node["parents"])
     frontier -= visited_uris
 
-    while frontier:
+    traversal_hops = 0
+    max_traversal = float("inf") if depth is None else depth
+    while frontier and traversal_hops < max_traversal:
         next_frontier: set[str] = set()
         for parent_uri_str in frontier:
             if parent_uri_str in graph:
@@ -125,6 +129,7 @@ async def lineage_graph(
 
         visited_uris.update(frontier)
         frontier = next_frontier - visited_uris
+        traversal_hops += 1
 
     # Strip parent references that point outside the graph (cross-store URIs
     # that were not traversed).  The result is a self-contained graph where
