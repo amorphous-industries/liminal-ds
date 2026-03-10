@@ -16,19 +16,20 @@ def _normalize_prefix(prefix: str | None) -> str | None:
     return None
 
 
-def _resolve_uri_name(uri_str: str, s3_root: str) -> str | None:
+def _resolve_uri_name(uri_str: str, layers: list[str]) -> str | None:
     """Parse an absolute URI and resolve it to get the bare item name.
 
-    Returns ``None`` if the URI points to a different store (bucket or prefix
-    mismatch), so callers can skip cross-store references explicitly.
+    Tries each layer in *layers* until one matches.  Returns ``None`` if the
+    URI doesn't match any layer (cross-store reference).
     """
     parsed = LdsUri.parse(uri_str)
     if parsed.is_absolute:
-        resolved = parsed.resolve(s3_root)
-        # resolve() is a no-op when bucket/prefix don't match — prefix stays None.
-        if resolved.prefix is None:
-            return None
-        return resolved.name
+        for layer_root in layers:
+            resolved = parsed.resolve(layer_root)
+            # resolve() is a no-op when bucket/prefix don't match — prefix stays None.
+            if resolved.prefix is not None:
+                return resolved.name
+        return None
     return parsed.name
 
 
@@ -67,7 +68,9 @@ async def lineage_graph(
     """
     prefix = _normalize_prefix(prefix)
     items = await store.list(prefix)
-    s3_root = store.layers[-1]
+    layers = store.layers
+    # URI construction uses the write layer (last); resolution tries all layers.
+    s3_root = layers[-1]
 
     # Collect latest non-deleted version per name.
     latest: dict[str, dict] = {}
@@ -76,6 +79,7 @@ async def lineage_graph(
         if ct.get("type") == "deleted":
             continue
         name = meta["name"]
+        # LDS timestamps are fixed-width and lexicographically sortable.
         if name not in latest or meta["version"] > latest[name]["version"]:
             latest[name] = meta
 
@@ -107,9 +111,9 @@ async def lineage_graph(
                 if not parsed.is_versioned:
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
-                item_name = _resolve_uri_name(parent_uri_str, s3_root)
+                item_name = _resolve_uri_name(parent_uri_str, layers)
                 if item_name is None:
-                    # Cross-store parent — can't resolve in this store.
+                    # Cross-store parent — can't resolve in any layer.
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
                 try:
@@ -149,7 +153,8 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
     """
     prefix = _normalize_prefix(prefix)
     items = await store.list(prefix)
-    s3_root = store.layers[-1]
+    layers = store.layers
+    s3_root = layers[-1]
 
     # Collect latest non-deleted version per name.
     latest: dict[str, dict] = {}
@@ -158,6 +163,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
         if ct.get("type") == "deleted":
             continue
         name = meta["name"]
+        # LDS timestamps are fixed-width and lexicographically sortable.
         if name not in latest or meta["version"] > latest[name]["version"]:
             latest[name] = meta
 
@@ -179,7 +185,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
             if not parsed.is_versioned:
                 continue
 
-            parent_name = _resolve_uri_name(parent_uri_str, s3_root)
+            parent_name = _resolve_uri_name(parent_uri_str, layers)
             if parent_name is None:
                 # Cross-store parent — can't check staleness.
                 continue
