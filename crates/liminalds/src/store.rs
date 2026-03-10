@@ -44,7 +44,7 @@ impl LiminalDS {
     }
 
     /// Returns the S3 root URLs for each layer.
-    pub fn layers(&self) -> Vec<&str> {
+    pub fn layer_roots(&self) -> Vec<&str> {
         self.layers.iter().map(|l| l.root.as_str()).collect()
     }
 

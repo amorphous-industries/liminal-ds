@@ -992,7 +992,7 @@ impl PyLiminalDS {
     /// The S3 root URLs for each layer.
     #[getter]
     fn layers(&self) -> Vec<String> {
-        self.inner.layers().iter().map(|s| s.to_string()).collect()
+        self.inner.layer_roots().iter().map(|s| s.to_string()).collect()
     }
 
     /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
@@ -1228,6 +1228,17 @@ impl PyLdsUri {
         }
         Ok(PyLdsUri {
             inner: LdsUri::absolute_unversioned(&layer, name),
+        })
+    }
+
+    /// Resolve this URI against an S3 root, splitting the prefix from the name.
+    ///
+    /// For parsed absolute URIs, `name` contains the full path after the bucket.
+    /// Resolving against the correct S3 root extracts the bare item name.
+    fn resolve(&self, s3_root: &str) -> PyResult<Self> {
+        let layer = liminalds_core::Layer::new(s3_root);
+        Ok(PyLdsUri {
+            inner: self.inner.clone().resolve(&layer),
         })
     }
 

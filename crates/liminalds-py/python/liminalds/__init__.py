@@ -1,5 +1,6 @@
+from . import liminalds as _native
 from .liminalds import *
 
-__doc__ = liminalds.__doc__
-if hasattr(liminalds, "__all__"):
-    __all__ = liminalds.__all__
+__doc__ = _native.__doc__
+if hasattr(_native, "__all__"):
+    __all__ = _native.__all__

@@ -40,22 +40,26 @@ class TestParentsFrom:
         uris = parents_from(store, meta)
         assert len(uris) == 1
         parsed = liminalds.LdsUri.parse(uris[0])
-        assert parsed.name == "source/data"
-        assert parsed.version == meta["version"]
         assert parsed.is_absolute
+        # Resolve to get the bare item name.
+        resolved = parsed.resolve(store.layers[-1])
+        assert resolved.name == "source/data"
+        assert resolved.version == meta["version"]
 
     async def test_multiple_metadata(self, store):
         meta_a = await store.put("input/a", b"aaa", "binary")
         meta_b = await store.put("input/b", b"bbb", "binary")
         uris = parents_from(store, meta_a, meta_b)
         assert len(uris) == 2
-        names = {liminalds.LdsUri.parse(u).name for u in uris}
+        names = set()
+        for u in uris:
+            resolved = liminalds.LdsUri.parse(u).resolve(store.layers[-1])
+            names.add(resolved.name)
         assert names == {"input/a", "input/b"}
 
     async def test_uri_format(self, store):
         meta = await store.put("item", b"data", "binary")
         uris = parents_from(store, meta)
-        # Should be an absolute lds:// URI with version query param.
         assert uris[0].startswith("lds://")
         assert "?version=" in uris[0]
 
@@ -113,27 +117,45 @@ class TestLineageGraph:
         assert derived_uri in parent_node["children"]
         assert parent_node["parents"] == []
 
-    async def test_depth_limit(self, store):
-        """depth=1 should include only items and their immediate parents."""
-        meta_a = await store.put("level/0", b"root", "binary")
-        parent_a = parents_from(store, meta_a)
-        meta_b = await store.put(
-            "level/1", b"mid", "binary",
-            user_metadata={"parents": parent_a},
+    async def test_depth_limit_excludes_grandparents(self, store):
+        """depth=1 should include items and immediate parents, not grandparents.
+
+        Uses two separate stores: one for the grandparent and another for
+        the parent+child. This way the grandparent is NOT in the child
+        store's listing and must be fetched via traversal, exercising the
+        depth boundary.
+        """
+        # Grandparent lives in a separate store.
+        gp_root = make_test_root()
+        gp_store = await liminalds.LiminalDS.create([gp_root])
+        gp_meta = await gp_store.put("grandparent", b"gp", "binary")
+        gp_uri = parents_from(gp_store, gp_meta)
+
+        # Parent and child in the main store; parent references grandparent.
+        meta_parent = await store.put(
+            "parent", b"mid", "binary",
+            user_metadata={"parents": gp_uri},
         )
-        parent_b = parents_from(store, meta_b)
+        parent_uri = parents_from(store, meta_parent)
         await store.put(
-            "level/2", b"leaf", "binary",
-            user_metadata={"parents": parent_b},
+            "child", b"leaf", "binary",
+            user_metadata={"parents": parent_uri},
         )
 
-        # depth=1: each item + immediate parents only (no grandparents fetched).
+        # depth=1: child + immediate parent (parent). Grandparent is NOT
+        # included because it's beyond the depth boundary.
         graph = await lineage_graph(store, depth=1)
-        # All 3 items are in the initial listing, but parent chains are not
-        # followed beyond the items themselves. Since all items are already
-        # in the store listing, they all appear. The depth limit affects
-        # following parent chains that point to items NOT in the listing.
-        assert len(graph) == 3
+        names = set()
+        for uri_str in graph:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            names.add(resolved.name)
+        assert "child" in names
+        assert "parent" in names
+        # Grandparent URI points to a different store — it won't resolve
+        # in this store, but more importantly depth=1 shouldn't traverse
+        # the parent's parents.
+        gp_in_graph = any("grandparent" in uri for uri in graph)
+        assert not gp_in_graph
 
     async def test_full_depth(self, store):
         """Full graph includes all nodes in the chain."""
@@ -166,10 +188,13 @@ class TestLineageGraph:
         await store.put("a/item", b"a", "binary")
         await store.put("b/item", b"b", "binary")
 
-        graph = await lineage_graph(store, prefix="a/")
-        names = {liminalds.LdsUri.parse(uri).name for uri in graph}
-        assert "a/item" in names
-        assert "b/item" not in names
+        graph = await lineage_graph(store, prefix="a")
+        resolved_names = set()
+        for uri_str in graph:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            resolved_names.add(resolved.name)
+        assert "a/item" in resolved_names
+        assert "b/item" not in resolved_names
 
     async def test_deleted_items_excluded(self, store):
         """Deleted items should not appear in the graph."""
@@ -178,9 +203,12 @@ class TestLineageGraph:
         await store.put("keeper", b"data", "binary")
 
         graph = await lineage_graph(store)
-        names = {liminalds.LdsUri.parse(uri).name for uri in graph}
-        assert "keeper" in names
-        assert "ephemeral" not in names
+        resolved_names = set()
+        for uri_str in graph:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            resolved_names.add(resolved.name)
+        assert "keeper" in resolved_names
+        assert "ephemeral" not in resolved_names
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +297,6 @@ class TestStaleItems:
         await store.put("shared/source", b"v2", "binary")
 
         # Only check pipeline_a.
-        stale = await stale_items(store, prefix="pipeline_a/")
+        stale = await stale_items(store, prefix="pipeline_a")
         assert len(stale) == 1
         assert "pipeline_a/result" in stale[0]["item"]

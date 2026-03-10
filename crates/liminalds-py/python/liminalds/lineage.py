@@ -9,6 +9,22 @@ from __future__ import annotations
 from liminalds import LdsUri
 
 
+def _normalize_prefix(prefix: str | None) -> str | None:
+    """Strip a trailing slash from prefix to avoid double-slash in S3 keys."""
+    if prefix is not None:
+        return prefix.rstrip("/") or None
+    return None
+
+
+def _resolve_uri_name(uri_str: str, s3_root: str) -> str:
+    """Parse an absolute URI and resolve it to get the bare item name."""
+    parsed = LdsUri.parse(uri_str)
+    if parsed.is_absolute:
+        resolved = parsed.resolve(s3_root)
+        return resolved.name
+    return parsed.name
+
+
 def parents_from(store, *metadata_dicts: dict) -> list[str]:
     """Build a list of absolute parent URIs from metadata dicts.
 
@@ -18,7 +34,6 @@ def parents_from(store, *metadata_dicts: dict) -> list[str]:
 
     Returns a list of ``lds://`` URI strings, one per metadata dict.
     """
-    # Use the last layer (write layer) for URI resolution.
     s3_root = store.layers[-1]
     uris: list[str] = []
     for meta in metadata_dicts:
@@ -43,6 +58,7 @@ async def lineage_graph(
 
     Returns a dict mapping URI strings to ``{"parents": [...], "children": [...]}``.
     """
+    prefix = _normalize_prefix(prefix)
     items = await store.list(prefix)
     s3_root = store.layers[-1]
 
@@ -64,29 +80,30 @@ async def lineage_graph(
         parents = _extract_parents(meta)
         graph[uri_str] = {"parents": list(parents), "children": []}
 
-    # Follow parent chains up to `depth` levels.
-    if depth is None or depth > 1:
+    # Follow parent chains up to `depth` hops.
+    # depth=1 means follow immediate parents; depth=2 adds grandparents; etc.
+    if depth is None or depth >= 1:
         visited_uris = set(graph.keys())
         frontier = set()
         for node in graph.values():
             frontier.update(node["parents"])
         frontier -= visited_uris
 
-        current_depth = 1  # We've already done level 0 (the items themselves).
-        while frontier and (depth is None or current_depth < depth):
+        current_depth = 0
+        max_depth = float("inf") if depth is None else depth
+        while frontier and current_depth < max_depth:
             next_frontier: set[str] = set()
             for parent_uri_str in frontier:
                 if parent_uri_str in graph:
                     continue
                 parsed = LdsUri.parse(parent_uri_str)
                 if not parsed.is_versioned:
-                    # Can't resolve an unversioned URI to metadata.
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
+                item_name = _resolve_uri_name(parent_uri_str, s3_root)
                 try:
-                    _, parent_meta = await store.get(parsed.name, parsed.version)
+                    _, parent_meta = await store.get(item_name, parsed.version)
                 except KeyError:
-                    # Parent item no longer exists; treat as a root node.
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
                 parent_parents = _extract_parents(parent_meta)
@@ -99,17 +116,6 @@ async def lineage_graph(
             visited_uris.update(frontier)
             frontier = next_frontier - visited_uris
             current_depth += 1
-
-    # Ensure all referenced parents that are within the graph have entries.
-    all_parent_uris: set[str] = set()
-    for node in graph.values():
-        all_parent_uris.update(node["parents"])
-    for parent_uri_str in all_parent_uris:
-        if parent_uri_str not in graph:
-            # At the depth boundary — parent exists in metadata but was not
-            # traversed.  Omit it from the graph (per spec: "their entries
-            # are omitted").
-            pass
 
     # Strip parent references that point outside the graph (depth-limited).
     for node in graph.values():
@@ -130,6 +136,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
     For each item with parents, checks whether any parent has a newer
     version.  Returns a list of dicts describing the stale relationships.
     """
+    prefix = _normalize_prefix(prefix)
     items = await store.list(prefix)
     s3_root = store.layers[-1]
 
@@ -161,14 +168,13 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
             if not parsed.is_versioned:
                 continue
 
-            parent_name = parsed.name
+            parent_name = _resolve_uri_name(parent_uri_str, s3_root)
             used_version = parsed.version
 
             # Look up the latest version of this parent.
             if parent_name not in latest_version_cache:
                 try:
                     versions = await store.list_versions(parent_name)
-                    # Filter out deletions and find latest.
                     live = [
                         v
                         for v in versions
