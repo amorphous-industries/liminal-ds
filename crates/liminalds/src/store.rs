@@ -498,6 +498,22 @@ impl LiminalDS {
         Ok(())
     }
 
+    // -- Layer accessors ------------------------------------------------------
+
+    /// Returns a reference to the write layer (last layer).
+    ///
+    /// Returns `None` if no layers are configured.
+    pub fn write_layer(&self) -> Option<&Layer> {
+        self.layers.last()
+    }
+
+    /// Returns a reference to a layer by index.
+    ///
+    /// Returns `None` if `index` is out of bounds.
+    pub fn layer(&self, index: usize) -> Option<&Layer> {
+        self.layers.get(index)
+    }
+
     // -- Typed accessors ------------------------------------------------------
 
     /// Returns a name-bound Arrow accessor with the given compression.
@@ -513,5 +529,60 @@ impl LiminalDS {
     /// Returns a name-bound binary accessor with the given MIME type.
     pub fn binary(&self, name: &str, mime_type: &str) -> BinaryAccessor<'_> {
         BinaryAccessor::new(self, name.to_string(), mime_type.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Create a dummy client for unit tests that don't make S3 calls.
+    fn dummy_client() -> aws_sdk_s3::Client {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .build();
+        aws_sdk_s3::Client::from_conf(config)
+    }
+
+    #[test]
+    fn write_layer_returns_last() {
+        let store = LiminalDS::with_client(
+            dummy_client(),
+            vec!["s3://a/x".into(), "s3://b/y".into()],
+        );
+        let wl = store.write_layer().unwrap();
+        assert_eq!(wl.root, "s3://b/y");
+    }
+
+    #[test]
+    fn write_layer_single_layer() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let wl = store.write_layer().unwrap();
+        assert_eq!(wl.root, "s3://bucket/prefix");
+    }
+
+    #[test]
+    fn write_layer_empty_returns_none() {
+        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        assert!(store.write_layer().is_none());
+    }
+
+    #[test]
+    fn layer_by_index() {
+        let store = LiminalDS::with_client(
+            dummy_client(),
+            vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()],
+        );
+        assert_eq!(store.layer(0).unwrap().root, "s3://a/x");
+        assert_eq!(store.layer(1).unwrap().root, "s3://b/y");
+        assert_eq!(store.layer(2).unwrap().root, "s3://c/z");
+        assert!(store.layer(3).is_none());
+    }
+
+    #[test]
+    fn layer_by_index_empty_returns_none() {
+        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        assert!(store.layer(0).is_none());
     }
 }
