@@ -25,6 +25,9 @@ def make_test_root() -> str:
 
 @pytest_asyncio.fixture
 async def store():
+    # Each test gets a unique S3 prefix to avoid collisions.
+    # NOTE: Objects are not cleaned up after tests. The test bucket should
+    # have a lifecycle policy to expire objects automatically.
     ds = await liminalds.LiminalDS.create([make_test_root()])
     return ds
 
