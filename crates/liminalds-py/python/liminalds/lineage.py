@@ -16,11 +16,18 @@ def _normalize_prefix(prefix: str | None) -> str | None:
     return None
 
 
-def _resolve_uri_name(uri_str: str, s3_root: str) -> str:
-    """Parse an absolute URI and resolve it to get the bare item name."""
+def _resolve_uri_name(uri_str: str, s3_root: str) -> str | None:
+    """Parse an absolute URI and resolve it to get the bare item name.
+
+    Returns ``None`` if the URI points to a different store (bucket or prefix
+    mismatch), so callers can skip cross-store references explicitly.
+    """
     parsed = LdsUri.parse(uri_str)
     if parsed.is_absolute:
         resolved = parsed.resolve(s3_root)
+        # resolve() is a no-op when bucket/prefix don't match — prefix stays None.
+        if resolved.prefix is None:
+            return None
         return resolved.name
     return parsed.name
 
@@ -101,6 +108,10 @@ async def lineage_graph(
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
                 item_name = _resolve_uri_name(parent_uri_str, s3_root)
+                if item_name is None:
+                    # Cross-store parent — can't resolve in this store.
+                    graph[parent_uri_str] = {"parents": [], "children": []}
+                    continue
                 try:
                     _, parent_meta = await store.get(item_name, parsed.version)
                 except KeyError:
@@ -169,6 +180,9 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
                 continue
 
             parent_name = _resolve_uri_name(parent_uri_str, s3_root)
+            if parent_name is None:
+                # Cross-store parent — can't check staleness.
+                continue
             used_version = parsed.version
 
             # Look up the latest version of this parent.
