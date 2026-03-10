@@ -34,6 +34,14 @@ def _resolve_uri_name(parsed: LdsUri, layers: list[str]) -> str | None:
     return parsed.name
 
 
+def _write_layer(store) -> str:
+    """Return the store's write layer (last layer), or raise if empty."""
+    layers = store.layers
+    if not layers:
+        raise ValueError("Store has no layers configured")
+    return layers[-1]
+
+
 def parents_from(store, *metadata_dicts: dict) -> list[str]:
     """Build a list of absolute parent URIs from metadata dicts.
 
@@ -43,7 +51,7 @@ def parents_from(store, *metadata_dicts: dict) -> list[str]:
 
     Returns a list of ``lds://`` URI strings, one per metadata dict.
     """
-    s3_root = store.layers[-1]
+    s3_root = _write_layer(store)
     uris: list[str] = []
     for meta in metadata_dicts:
         name = meta["name"]
@@ -71,7 +79,7 @@ async def lineage_graph(
     items = await store.list(prefix)
     layers = store.layers
     # URI construction uses the write layer (last); resolution tries all layers.
-    s3_root = layers[-1]
+    s3_root = _write_layer(store)
     latest = _latest_versions(items)
 
     # Build URI -> node mapping and seed with direct items.
@@ -162,7 +170,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
     prefix = _normalize_prefix(prefix)
     items = await store.list(prefix)
     layers = store.layers
-    s3_root = layers[-1]
+    s3_root = _write_layer(store)
     latest = _latest_versions(items)
 
     # Cache of latest version per item name (fetched on demand).
