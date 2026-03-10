@@ -21,7 +21,10 @@ crates/
     tests/
       integration_*.rs      # Integration tests (require S3 bucket)
   liminalds-py/             # Python bindings via PyO3/Maturin
-    src/lib.rs              # asyncio-compatible wrapper
+    src/lib.rs              # asyncio-compatible wrapper (native extension)
+    python/liminalds/       # Pure-Python modules alongside the native extension
+      __init__.py           # Re-exports from native extension
+      lineage.py            # Lineage helpers (parents_from, lineage_graph, stale_items)
 ```
 
 ## Key Concepts
@@ -81,6 +84,24 @@ Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get
 - `get_arrow(name, version?)` → (RecordBatch, metadata)
 - `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
 - `get_pandas(name, version?)` → (DataFrame, metadata) — Python only
+- `uri(name, version)` → `LdsUri` — absolute URI for an item at a specific version
+- `uri_latest(name)` → `LdsUri` — absolute URI for the latest version (async)
+
+### URI type
+
+- `LdsUri.parse(s)` — parse an absolute or relative URI string
+- `LdsUri.relative(name, version)` / `LdsUri.relative_unversioned(name)` — construct relative URI
+- `LdsUri.absolute(layer_or_s3_root, name, version)` / `LdsUri.absolute_unversioned(...)` — construct absolute URI
+- Properties: `name`, `version`, `bucket`, `prefix`, `is_absolute`, `is_versioned`
+- `str(uri)` — format as `lds://bucket/prefix/name?version=...` or `name?version=...`
+
+### Lineage helpers (Python only)
+
+Pure-Python module `liminalds.lineage` for tracking data derivation via `user_metadata.parents`:
+
+- `parents_from(store, *metadata_dicts)` → `list[str]` — extract absolute parent URIs from metadata dicts
+- `lineage_graph(store, prefix?, depth?)` → `dict` — build the lineage DAG with `parents`/`children` edges
+- `stale_items(store, prefix?)` → `list[dict]` — find items whose parents have newer versions
 
 ## Versioning
 

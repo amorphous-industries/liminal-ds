@@ -16,6 +16,7 @@ use crate::object_key::{
 };
 use crate::timestamp::LdsTimestamp;
 use crate::typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};
+use crate::uri::LdsUri;
 
 /// An S3-backed append-only distributed data store.
 ///
@@ -496,6 +497,27 @@ impl LiminalDS {
             .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         Ok(())
+    }
+
+    // -- URI helpers -----------------------------------------------------------
+
+    /// Return the absolute URI for an item at a specific version.
+    ///
+    /// Uses the last layer's S3 root to construct the `lds://` URI.
+    pub fn uri(&self, name: &str, version: &LdsTimestamp) -> LdsUri {
+        let layer = self
+            .layers
+            .last()
+            .expect("LiminalDS must have at least one layer");
+        LdsUri::absolute(layer, name, version)
+    }
+
+    /// Return the absolute URI for the latest version of an item.
+    ///
+    /// Fetches the latest version via `get()`, then constructs an absolute URI.
+    pub async fn uri_latest(&self, name: &str) -> Result<LdsUri, LiminalDsError> {
+        let (_, meta) = self.get(name, None).await?;
+        Ok(self.uri(name, &meta.version))
     }
 
     // -- Typed accessors ------------------------------------------------------
