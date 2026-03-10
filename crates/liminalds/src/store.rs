@@ -165,9 +165,10 @@ impl LiminalDS {
         version: Option<&LdsTimestamp>,
     ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
         if let Some(v) = version {
-            // Specific version: scan all layers for objects/{name}.{version}.
+            // Specific version: scan layers from last to first so that the
+            // returned layer_idx reflects last-layer-wins semantics.
             let rel_key = object_key(name, v);
-            for (layer_idx, layer) in self.layers.iter().enumerate() {
+            for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
                 let (bucket, _) = match layer.bucket_and_prefix() {
                     Some(bp) => bp,
                     None => continue,
