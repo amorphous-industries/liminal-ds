@@ -131,7 +131,10 @@ async def lineage_graph(
             frontier = next_frontier - visited_uris
             current_depth += 1
 
-    # Strip parent references that point outside the graph (depth-limited).
+    # Strip parent references that point outside the graph.  This removes
+    # parents excluded by the depth limit as well as cross-store URIs that
+    # were not traversed.  The result is a self-contained graph where every
+    # URI in a node's "parents" list is itself a key in the graph.
     for node in graph.values():
         node["parents"] = [p for p in node["parents"] if p in graph]
 
