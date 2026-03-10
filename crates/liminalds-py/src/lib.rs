@@ -989,6 +989,12 @@ impl PyLiminalDS {
         })
     }
 
+    /// The S3 root URLs for each layer.
+    #[getter]
+    fn layers(&self) -> Vec<String> {
+        self.inner.layers().iter().map(|s| s.to_string()).collect()
+    }
+
     /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
     #[pyo3(signature = (prefix=None))]
     fn list<'py>(&self, py: Python<'py>, prefix: Option<String>) -> PyResult<Bound<'py, PyAny>> {

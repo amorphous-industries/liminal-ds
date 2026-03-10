@@ -43,6 +43,11 @@ impl LiminalDS {
         LiminalDS { client, layers }
     }
 
+    /// Returns the S3 root URLs for each layer.
+    pub fn layers(&self) -> Vec<&str> {
+        self.layers.iter().map(|l| l.root.as_str()).collect()
+    }
+
     /// Writes a new version of `name` with the given data payload.
     ///
     /// Write ordering: data → metadata → objects (the objects key is the commit point).
