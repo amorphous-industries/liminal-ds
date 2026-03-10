@@ -1,8 +1,8 @@
 """Unit tests for the liminalds Python bindings.
 
 These tests exercise the module-level functions (lds_to_datetime,
-datetime_to_lds) and stub-level validation. They do not require AWS
-credentials or a real S3 bucket.
+datetime_to_lds), stub-level validation, and pure lineage helpers.
+They do not require AWS credentials or a real S3 bucket.
 """
 
 import datetime
@@ -10,6 +10,7 @@ import pytest
 
 import liminalds
 from liminalds import LdsUri
+from liminalds.lineage import _extract_parents, _normalize_prefix, _resolve_uri_name, parents_from
 
 
 # ---------------------------------------------------------------------------
@@ -181,3 +182,129 @@ class TestRoundTrip:
         cds = liminalds.datetime_to_lds(original)
         back = liminalds.lds_to_datetime(cds)
         assert back == original
+
+
+# ---------------------------------------------------------------------------
+# lineage: _extract_parents
+# ---------------------------------------------------------------------------
+
+class TestExtractParents:
+    def test_extracts_string_list(self):
+        meta = {"user_metadata": {"parents": ["lds://b/p/a?version=LDS20260308.143022.518734Z"]}}
+        assert _extract_parents(meta) == ["lds://b/p/a?version=LDS20260308.143022.518734Z"]
+
+    def test_empty_when_no_user_metadata(self):
+        assert _extract_parents({}) == []
+
+    def test_empty_when_no_parents_key(self):
+        assert _extract_parents({"user_metadata": {"other": 1}}) == []
+
+    def test_empty_when_user_metadata_not_dict(self):
+        assert _extract_parents({"user_metadata": "string"}) == []
+
+    def test_empty_when_parents_not_list(self):
+        assert _extract_parents({"user_metadata": {"parents": "not-a-list"}}) == []
+
+    def test_filters_non_string_entries(self):
+        meta = {"user_metadata": {"parents": ["valid", 123, None, "also-valid"]}}
+        assert _extract_parents(meta) == ["valid", "also-valid"]
+
+    def test_empty_parents_list(self):
+        assert _extract_parents({"user_metadata": {"parents": []}}) == []
+
+
+# ---------------------------------------------------------------------------
+# lineage: _normalize_prefix
+# ---------------------------------------------------------------------------
+
+class TestNormalizePrefix:
+    def test_none_passthrough(self):
+        assert _normalize_prefix(None) is None
+
+    def test_strips_trailing_slash(self):
+        assert _normalize_prefix("foo/") == "foo"
+
+    def test_strips_multiple_trailing_slashes(self):
+        assert _normalize_prefix("foo///") == "foo"
+
+    def test_no_trailing_slash(self):
+        assert _normalize_prefix("foo") == "foo"
+
+    def test_empty_string_becomes_none(self):
+        assert _normalize_prefix("") is None
+
+    def test_slash_only_becomes_none(self):
+        assert _normalize_prefix("/") is None
+
+
+# ---------------------------------------------------------------------------
+# lineage: _resolve_uri_name
+# ---------------------------------------------------------------------------
+
+class TestResolveUriName:
+    def test_resolves_matching_layer(self):
+        uri = "lds://my-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z"
+        assert _resolve_uri_name(uri, ["s3://my-bucket/prefix"]) == "items/foo"
+
+    def test_returns_none_for_no_matching_layer(self):
+        uri = "lds://other-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z"
+        assert _resolve_uri_name(uri, ["s3://my-bucket/prefix"]) is None
+
+    def test_tries_multiple_layers(self):
+        uri = "lds://bucket-a/pfx-a/item?version=LDS20260308.143022.518734Z"
+        layers = ["s3://bucket-a/pfx-a", "s3://bucket-b/pfx-b"]
+        assert _resolve_uri_name(uri, layers) == "item"
+
+    def test_second_layer_matches(self):
+        uri = "lds://bucket-b/pfx-b/item?version=LDS20260308.143022.518734Z"
+        layers = ["s3://bucket-a/pfx-a", "s3://bucket-b/pfx-b"]
+        assert _resolve_uri_name(uri, layers) == "item"
+
+    def test_relative_uri_returns_name_directly(self):
+        uri = "items/foo?version=LDS20260308.143022.518734Z"
+        assert _resolve_uri_name(uri, ["s3://any-bucket/any-prefix"]) == "items/foo"
+
+    def test_returns_none_for_empty_layers(self):
+        uri = "lds://bucket/prefix/item?version=LDS20260308.143022.518734Z"
+        assert _resolve_uri_name(uri, []) is None
+
+
+# ---------------------------------------------------------------------------
+# lineage: parents_from (synchronous, no S3 needed)
+# ---------------------------------------------------------------------------
+
+class TestParentsFromUnit:
+    def test_builds_absolute_uris(self):
+        class FakeStore:
+            layers = ["s3://my-bucket/my-prefix"]
+
+        meta = {"name": "items/foo", "version": "LDS20260308.143022.518734Z"}
+        uris = parents_from(FakeStore(), meta)
+        assert len(uris) == 1
+        assert uris[0] == "lds://my-bucket/my-prefix/items/foo?version=LDS20260308.143022.518734Z"
+
+    def test_multiple_metadata_dicts(self):
+        class FakeStore:
+            layers = ["s3://b/p"]
+
+        meta_a = {"name": "a", "version": "LDS20260308.143022.518734Z"}
+        meta_b = {"name": "b", "version": "LDS20260308.143022.518735Z"}
+        uris = parents_from(FakeStore(), meta_a, meta_b)
+        assert len(uris) == 2
+        assert "a" in uris[0]
+        assert "b" in uris[1]
+
+    def test_no_metadata_returns_empty(self):
+        class FakeStore:
+            layers = ["s3://b/p"]
+
+        assert parents_from(FakeStore()) == []
+
+    def test_uses_last_layer(self):
+        class FakeStore:
+            layers = ["s3://read-only/base", "s3://write/layer"]
+
+        meta = {"name": "item", "version": "LDS20260308.143022.518734Z"}
+        uris = parents_from(FakeStore(), meta)
+        assert "write" in uris[0]
+        assert "read-only" not in uris[0]
