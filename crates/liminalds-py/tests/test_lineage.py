@@ -259,20 +259,29 @@ class TestLineageGraph:
         assert len(graph) >= 1
         # Should complete without hanging.
 
-    async def test_cycle_between_items(self, store):
-        """A mutual cycle (A→B→A) should not cause an infinite loop."""
-        # Write A first (no parents).
+    async def test_apparent_cycle_terminates(self, store):
+        """Cross-version parent references that look cyclic terminate correctly.
+
+        True mutual cycles are impossible with immutable versioned items:
+        you can't make v1 reference something written after it. However,
+        overwriting an item creates a new version that can reference an
+        older version of another item, forming an apparent cycle across
+        versions (cycle_a v2 → cycle_b v1 → cycle_a v1). The traversal
+        must handle this without looping.
+        """
+        # Write A v1 (no parents).
         meta_a = await store.put("cycle_a", b"a", "binary")
         uri_a = parents_from(store, meta_a)
 
-        # Write B with A as parent.
+        # Write B v1 with A v1 as parent.
         meta_b = await store.put(
             "cycle_b", b"b", "binary",
             user_metadata={"parents": uri_a},
         )
         uri_b = parents_from(store, meta_b)
 
-        # Overwrite A with B as parent, creating a cycle.
+        # Overwrite A (v2) with B v1 as parent.
+        # Latest versions: cycle_a v2 → cycle_b v1 → cycle_a v1 (terminal).
         await store.put(
             "cycle_a", b"a2", "binary",
             user_metadata={"parents": uri_b},
