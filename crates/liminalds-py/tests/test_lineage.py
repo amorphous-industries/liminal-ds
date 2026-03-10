@@ -249,6 +249,48 @@ class TestLineageGraph:
         assert "keeper" in resolved_names
         assert "ephemeral" not in resolved_names
 
+    async def test_self_referential_parent(self, store):
+        """An item declaring itself as its own parent should not cause an infinite loop."""
+        meta = await store.put("self_ref", b"data", "binary")
+        self_uri = parents_from(store, meta)
+        # Overwrite with a self-referential parent.
+        await store.put(
+            "self_ref", b"data2", "binary",
+            user_metadata={"parents": self_uri},
+        )
+
+        graph = await lineage_graph(store)
+        assert len(graph) >= 1
+        # Should complete without hanging.
+
+    async def test_cycle_between_items(self, store):
+        """A mutual cycle (A→B→A) should not cause an infinite loop."""
+        # Write A first (no parents).
+        meta_a = await store.put("cycle_a", b"a", "binary")
+        uri_a = parents_from(store, meta_a)
+
+        # Write B with A as parent.
+        meta_b = await store.put(
+            "cycle_b", b"b", "binary",
+            user_metadata={"parents": uri_a},
+        )
+        uri_b = parents_from(store, meta_b)
+
+        # Overwrite A with B as parent, creating a cycle.
+        await store.put(
+            "cycle_a", b"a2", "binary",
+            user_metadata={"parents": uri_b},
+        )
+
+        graph = await lineage_graph(store)
+        # Both items should be in the graph, and it should terminate.
+        names = set()
+        for uri_str in graph:
+            resolved = liminalds.LdsUri.parse(uri_str).resolve(store.layers[-1])
+            names.add(resolved.name)
+        assert "cycle_a" in names
+        assert "cycle_b" in names
+
 
 # ---------------------------------------------------------------------------
 # stale_items
