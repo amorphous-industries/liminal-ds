@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from liminalds import LdsUri
 
+__all__ = ["parents_from", "lineage_graph", "stale_items"]
+
 
 def _normalize_prefix(prefix: str | None) -> str | None:
     """Strip a trailing slash from prefix to avoid double-slash in S3 keys."""
