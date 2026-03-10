@@ -45,7 +45,7 @@ async fn test_get_latest() {
         .await
         .expect("second put should succeed");
 
-    let (data, _meta) = store
+    let (data, _meta, _layer_idx) = store
         .get("data/sensor", None)
         .await
         .expect("get should succeed");
@@ -84,7 +84,7 @@ async fn test_get_specific_version() {
         .await
         .expect("second put should succeed");
 
-    let (data, _meta) = store
+    let (data, _meta, _layer_idx) = store
         .get("readings/temp", Some(&first_meta.version))
         .await
         .expect("get specific version should succeed");
@@ -158,7 +158,7 @@ async fn test_get_arrow_round_trip() {
         .await
         .expect("put_arrow should succeed");
 
-    let (retrieved, meta) = store
+    let (retrieved, meta, _layer_idx) = store
         .get_arrow("arrow/data", None)
         .await
         .expect("get_arrow should succeed");
@@ -204,7 +204,7 @@ async fn test_get_raw_feather_bytes() {
         .expect("put_arrow should succeed");
 
     // Fetch raw bytes via get() and decode manually
-    let (data, _meta) = store.get("arrow/raw", None).await.expect("get should succeed");
+    let (data, _meta, _layer_idx) = store.get("arrow/raw", None).await.expect("get should succeed");
     let decoded = liminalds::arrow::decode(&data).expect("manual decode should succeed");
     assert_eq!(decoded, batch);
 }

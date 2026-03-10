@@ -35,9 +35,9 @@ async fn test_list_all() {
     assert_eq!(results.len(), 3, "expected 3 results, got: {}", results.len());
 
     // Lexicographic order by name.
-    assert_eq!(results[0].name, "a/one");
-    assert_eq!(results[1].name, "b/two");
-    assert_eq!(results[2].name, "c/three");
+    assert_eq!(results[0].0.name, "a/one");
+    assert_eq!(results[1].0.name, "b/two");
+    assert_eq!(results[2].0.name, "c/three");
 }
 
 #[tokio::test]
@@ -66,11 +66,11 @@ async fn test_list_prefix() {
 
     let results = store.list(Some("sensors")).await.expect("list with prefix should succeed");
     assert_eq!(results.len(), 2, "expected 2 results under 'sensors', got: {}", results.len());
-    for r in &results {
+    for (meta, _layer_idx) in &results {
         assert!(
-            r.name.starts_with("sensors/"),
+            meta.name.starts_with("sensors/"),
             "expected name starting with 'sensors/', got: {}",
-            r.name
+            meta.name
         );
     }
 }
@@ -92,7 +92,7 @@ async fn test_list_includes_all_versions() {
         .expect("second put");
 
     let results = store.list(None).await.expect("list should succeed");
-    let sensor_entries: Vec<_> = results.iter().filter(|m| m.name == "data/sensor").collect();
+    let sensor_entries: Vec<_> = results.iter().filter(|(m, _)| m.name == "data/sensor").collect();
     assert_eq!(
         sensor_entries.len(),
         2,
@@ -101,7 +101,7 @@ async fn test_list_includes_all_versions() {
     );
     // Ascending by version.
     assert!(
-        sensor_entries[0].version < sensor_entries[1].version,
+        sensor_entries[0].0.version < sensor_entries[1].0.version,
         "versions should be in ascending order"
     );
 }
@@ -130,8 +130,8 @@ async fn test_list_versions() {
     let results = store.list_versions("readings/x").await.expect("list_versions should succeed");
     assert_eq!(results.len(), 3, "expected 3 versions, got: {}", results.len());
     // Ascending order.
-    assert!(results[0].version < results[1].version);
-    assert!(results[1].version < results[2].version);
+    assert!(results[0].0.version < results[1].0.version);
+    assert!(results[1].0.version < results[2].0.version);
 }
 
 #[tokio::test]
@@ -174,12 +174,12 @@ async fn test_list_mixed_arrow_and_json() {
     let results = store.list(Some("data")).await.expect("list should succeed");
     assert_eq!(results.len(), 2, "expected 2 items");
 
-    let arrow_item = results.iter().find(|m| m.name == "data/arrow").expect("should find arrow item");
+    let (arrow_item, _) = results.iter().find(|(m, _)| m.name == "data/arrow").expect("should find arrow item");
     assert!(
         matches!(arrow_item.content_type, ContentType::Arrow { .. }),
         "expected Arrow content type"
     );
 
-    let json_item = results.iter().find(|m| m.name == "data/json").expect("should find json item");
+    let (json_item, _) = results.iter().find(|(m, _)| m.name == "data/json").expect("should find json item");
     assert_eq!(json_item.content_type, ContentType::Json);
 }

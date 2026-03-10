@@ -335,7 +335,7 @@ impl PyJsonAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -370,7 +370,7 @@ impl PyJsonAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for meta in results {
+                for (meta, _layer_idx) in results {
                     list.append(metadata_to_dict(py, meta)?)?;
                 }
                 Ok(list.into_any().unbind())
@@ -459,7 +459,7 @@ impl PyArrowAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -537,7 +537,7 @@ impl PyArrowAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -575,7 +575,7 @@ impl PyArrowAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for meta in results {
+                for (meta, _layer_idx) in results {
                     list.append(metadata_to_dict(py, meta)?)?;
                 }
                 Ok(list.into_any().unbind())
@@ -663,7 +663,7 @@ impl PyBinaryAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -695,7 +695,7 @@ impl PyBinaryAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for meta in results {
+                for (meta, _layer_idx) in results {
                     list.append(metadata_to_dict(py, meta)?)?;
                 }
                 Ok(list.into_any().unbind())
@@ -826,7 +826,7 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -860,7 +860,7 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -953,7 +953,7 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta) = inner
+            let (data, meta, _layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -999,7 +999,7 @@ impl PyLiminalDS {
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for meta in results {
+                for (meta, _layer_idx) in results {
                     list.append(metadata_to_dict(py, meta)?)?;
                 }
                 Ok(list.into_any().unbind())
@@ -1020,7 +1020,7 @@ impl PyLiminalDS {
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for meta in results {
+                for (meta, _layer_idx) in results {
                     list.append(metadata_to_dict(py, meta)?)?;
                 }
                 Ok(list.into_any().unbind())

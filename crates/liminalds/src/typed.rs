@@ -43,11 +43,11 @@ impl<'a> ArrowAccessor<'a> {
     pub async fn get(
         &self,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(RecordBatch, SystemMetadata), LiminalDsError> {
+    ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
         self.store.get_arrow(&self.name, version).await
     }
 
-    pub async fn list_versions(&self) -> Result<Vec<SystemMetadata>, LiminalDsError> {
+    pub async fn list_versions(&self) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         self.store.list_versions(&self.name).await
     }
 
@@ -88,8 +88,8 @@ impl<'a> JsonAccessor<'a> {
     pub async fn get(
         &self,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(serde_json::Value, SystemMetadata), LiminalDsError> {
-        let (data, meta) = self.store.get(&self.name, version).await?;
+    ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
+        let (data, meta, layer_idx) = self.store.get(&self.name, version).await?;
         match &meta.content_type {
             ContentType::Json => {}
             other => {
@@ -99,10 +99,10 @@ impl<'a> JsonAccessor<'a> {
             }
         }
         let value: serde_json::Value = serde_json::from_slice(&data)?;
-        Ok((value, meta))
+        Ok((value, meta, layer_idx))
     }
 
-    pub async fn list_versions(&self) -> Result<Vec<SystemMetadata>, LiminalDsError> {
+    pub async fn list_versions(&self) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         self.store.list_versions(&self.name).await
     }
 
@@ -154,8 +154,8 @@ impl<'a> BinaryAccessor<'a> {
     pub async fn get(
         &self,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(Bytes, SystemMetadata), LiminalDsError> {
-        let (data, meta) = self.store.get(&self.name, version).await?;
+    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+        let (data, meta, layer_idx) = self.store.get(&self.name, version).await?;
         match &meta.content_type {
             ContentType::Binary { mime_type } if mime_type == &self.mime_type => {}
             other => {
@@ -167,10 +167,10 @@ impl<'a> BinaryAccessor<'a> {
                 })
             }
         }
-        Ok((data, meta))
+        Ok((data, meta, layer_idx))
     }
 
-    pub async fn list_versions(&self) -> Result<Vec<SystemMetadata>, LiminalDsError> {
+    pub async fn list_versions(&self) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         self.store.list_versions(&self.name).await
     }
 
