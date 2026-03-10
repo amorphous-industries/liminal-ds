@@ -243,30 +243,30 @@ class TestNormalizePrefix:
 
 class TestResolveUriName:
     def test_resolves_matching_layer(self):
-        uri = "lds://my-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z"
-        assert _resolve_uri_name(uri, ["s3://my-bucket/prefix"]) == "items/foo"
+        parsed = LdsUri.parse("lds://my-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z")
+        assert _resolve_uri_name(parsed, ["s3://my-bucket/prefix"]) == "items/foo"
 
     def test_returns_none_for_no_matching_layer(self):
-        uri = "lds://other-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z"
-        assert _resolve_uri_name(uri, ["s3://my-bucket/prefix"]) is None
+        parsed = LdsUri.parse("lds://other-bucket/prefix/items/foo?version=LDS20260308.143022.518734Z")
+        assert _resolve_uri_name(parsed, ["s3://my-bucket/prefix"]) is None
 
     def test_tries_multiple_layers(self):
-        uri = "lds://bucket-a/pfx-a/item?version=LDS20260308.143022.518734Z"
+        parsed = LdsUri.parse("lds://bucket-a/pfx-a/item?version=LDS20260308.143022.518734Z")
         layers = ["s3://bucket-a/pfx-a", "s3://bucket-b/pfx-b"]
-        assert _resolve_uri_name(uri, layers) == "item"
+        assert _resolve_uri_name(parsed, layers) == "item"
 
     def test_second_layer_matches(self):
-        uri = "lds://bucket-b/pfx-b/item?version=LDS20260308.143022.518734Z"
+        parsed = LdsUri.parse("lds://bucket-b/pfx-b/item?version=LDS20260308.143022.518734Z")
         layers = ["s3://bucket-a/pfx-a", "s3://bucket-b/pfx-b"]
-        assert _resolve_uri_name(uri, layers) == "item"
+        assert _resolve_uri_name(parsed, layers) == "item"
 
     def test_relative_uri_returns_name_directly(self):
-        uri = "items/foo?version=LDS20260308.143022.518734Z"
-        assert _resolve_uri_name(uri, ["s3://any-bucket/any-prefix"]) == "items/foo"
+        parsed = LdsUri.parse("items/foo?version=LDS20260308.143022.518734Z")
+        assert _resolve_uri_name(parsed, ["s3://any-bucket/any-prefix"]) == "items/foo"
 
     def test_returns_none_for_empty_layers(self):
-        uri = "lds://bucket/prefix/item?version=LDS20260308.143022.518734Z"
-        assert _resolve_uri_name(uri, []) is None
+        parsed = LdsUri.parse("lds://bucket/prefix/item?version=LDS20260308.143022.518734Z")
+        assert _resolve_uri_name(parsed, []) is None
 
 
 # ---------------------------------------------------------------------------

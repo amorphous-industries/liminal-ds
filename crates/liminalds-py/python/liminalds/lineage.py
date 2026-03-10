@@ -16,13 +16,12 @@ def _normalize_prefix(prefix: str | None) -> str | None:
     return None
 
 
-def _resolve_uri_name(uri_str: str, layers: list[str]) -> str | None:
-    """Parse an absolute URI and resolve it to get the bare item name.
+def _resolve_uri_name(parsed: LdsUri, layers: list[str]) -> str | None:
+    """Resolve a parsed URI to get the bare item name.
 
     Tries each layer in *layers* until one matches.  Returns ``None`` if the
     URI doesn't match any layer (cross-store reference).
     """
-    parsed = LdsUri.parse(uri_str)
     if parsed.is_absolute:
         for layer_root in layers:
             resolved = parsed.resolve(layer_root)
@@ -111,7 +110,7 @@ async def lineage_graph(
                 if not parsed.is_versioned:
                     graph[parent_uri_str] = {"parents": [], "children": []}
                     continue
-                item_name = _resolve_uri_name(parent_uri_str, layers)
+                item_name = _resolve_uri_name(parsed, layers)
                 if item_name is None:
                     # Cross-store parent — can't resolve in any layer.
                     graph[parent_uri_str] = {"parents": [], "children": []}
@@ -185,7 +184,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
             if not parsed.is_versioned:
                 continue
 
-            parent_name = _resolve_uri_name(parent_uri_str, layers)
+            parent_name = _resolve_uri_name(parsed, layers)
             if parent_name is None:
                 # Cross-store parent — can't check staleness.
                 continue
