@@ -35,14 +35,6 @@ def _write_layer(store) -> str:
     return layers[-1]
 
 
-def _all_layers(stores: list) -> list[str]:
-    """Collect all layer roots from all stores."""
-    layers: list[str] = []
-    for s in stores:
-        layers.extend(s.layers)
-    return layers
-
-
 def parents_from(store, *metadata_dicts: dict) -> list[str]:
     """Build a list of absolute parent URIs from metadata dicts.
 
@@ -54,10 +46,13 @@ def parents_from(store, *metadata_dicts: dict) -> list[str]:
     """
     s3_root = _write_layer(store)
     uris: list[str] = []
-    for meta in metadata_dicts:
-        name = meta["name"]
-        version = meta["version"]
-        uri = LdsUri.absolute(s3_root, name, version)
+    for i, meta in enumerate(metadata_dicts):
+        if not isinstance(meta, dict) or "name" not in meta or "version" not in meta:
+            raise ValueError(
+                f"metadata_dicts[{i}] must be a dict with 'name' and 'version' keys, "
+                f"got {type(meta).__name__}"
+            )
+        uri = LdsUri.absolute(s3_root, meta["name"], meta["version"])
         uris.append(str(uri))
     return uris
 
@@ -70,7 +65,6 @@ async def _resolve_uri(uri_str: str, stores: list) -> tuple[str, dict] | None:
     item cannot be found in any store.
     """
     parsed = LdsUri.parse(uri_str)
-    all_layers = _all_layers(stores)
 
     for store in stores:
         item_name = _resolve_uri_name(parsed, store.layers)
@@ -159,6 +153,8 @@ async def lineage_graph(
 
     start_uri, start_meta = result
     graph: dict[str, dict] = {}
+    # Map non-canonical URIs to their canonical form for edge wiring.
+    alias: dict[str, str] = {}
 
     parents = _extract_parents(start_meta)
     graph[start_uri] = {"parents": list(parents), "children": []}
@@ -172,7 +168,7 @@ async def lineage_graph(
     while frontier and hops < max_hops:
         next_frontier: set[str] = set()
         for parent_uri_str in frontier:
-            if parent_uri_str in graph:
+            if parent_uri_str in graph or parent_uri_str in alias:
                 continue
             resolved = await _resolve_uri(parent_uri_str, stores)
             if resolved is None:
@@ -180,25 +176,26 @@ async def lineage_graph(
                 graph[parent_uri_str] = {"parents": [], "children": []}
                 continue
             canonical, meta = resolved
-            # Use canonical URI as key (may differ from parent_uri_str).
-            if canonical != parent_uri_str and canonical in graph:
-                # Already visited under canonical name.
+            if canonical != parent_uri_str:
+                alias[parent_uri_str] = canonical
+            if canonical in graph:
                 continue
             parent_parents = _extract_parents(meta)
             graph[canonical] = {"parents": list(parent_parents), "children": []}
-            # If the URI in the graph differs from what was referenced,
-            # add an alias so edge wiring finds it.
-            if canonical != parent_uri_str:
-                graph[parent_uri_str] = graph[canonical]
             next_frontier.update(parent_parents)
 
         visited.update(frontier)
         frontier = next_frontier - visited
         hops += 1
 
-    # Strip parent references that point outside the graph.
+    def _canonical(uri: str) -> str:
+        return alias.get(uri, uri)
+
+    # Normalize parent references to canonical URIs and strip those outside the graph.
     for node in graph.values():
-        node["parents"] = [p for p in node["parents"] if p in graph]
+        node["parents"] = [
+            _canonical(p) for p in node["parents"] if _canonical(p) in graph
+        ]
 
     # Build reverse edges (children).
     for uri_str, node in graph.items():
