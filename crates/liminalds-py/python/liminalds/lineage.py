@@ -116,8 +116,15 @@ async def lineage_graph(
                 graph[parent_uri_str] = {"parents": [], "children": []}
                 continue
             try:
-                _, parent_meta = await store.get(item_name, parsed.version)
+                versions = await store.list_versions(item_name)
             except KeyError:
+                graph[parent_uri_str] = {"parents": [], "children": []}
+                continue
+            parent_meta = next(
+                (m for m in versions if m.get("version") == parsed.version),
+                None,
+            )
+            if parent_meta is None:
                 graph[parent_uri_str] = {"parents": [], "children": []}
                 continue
             parent_parents = _extract_parents(parent_meta)
