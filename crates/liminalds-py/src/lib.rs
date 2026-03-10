@@ -10,7 +10,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
 use liminalds_core::{
-    ArrowCompression, ContentType, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError, SystemMetadata,
+    ArrowCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError,
+    SystemMetadata,
 };
 
 // ---------------------------------------------------------------------------
@@ -73,7 +74,9 @@ fn content_type_to_py<'py>(py: Python<'py>, ct: &ContentType) -> PyResult<Bound<
 }
 
 /// Convert `SystemMetadata` to a Python dict, returned as a GIL-independent `Py<PyAny>`.
-fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata) -> PyResult<Py<PyAny>> {
+///
+/// The `layer` parameter is used to construct an absolute `lds://` URI for the item.
+fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
 
     dict.set_item("metadata_version", meta.metadata_version)?;
@@ -104,7 +107,18 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata) -> PyResult<Py<PyAny>>
     let user_meta = json_to_py(py, &meta.user_metadata)?;
     dict.set_item("user_metadata", user_meta)?;
 
+    // Absolute versioned URI for this item.
+    let uri = LdsUri::absolute(layer, &meta.name, &meta.version);
+    dict.set_item("uri", uri.to_string())?;
+
     Ok(dict.into_any().unbind())
+}
+
+/// Return the write layer (last layer), or error if no layers configured.
+fn get_write_layer(inner: &LiminalDS) -> PyResult<&Layer> {
+    inner
+        .write_layer()
+        .ok_or_else(|| PyValueError::new_err("no layers configured"))
 }
 
 /// Accept either a LDS string or a timezone-aware `datetime` and return a `LdsTimestamp`.
@@ -314,7 +328,8 @@ impl PyJsonAccessor {
                 .put(&name, data, ContentType::Json, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -335,7 +350,7 @@ impl PyJsonAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -350,12 +365,14 @@ impl PyJsonAccessor {
                 }
             }
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let json_mod = py.import("json")?;
                 let json_str =
                     std::str::from_utf8(&data).map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let py_data = json_mod.call_method1("loads", (json_str,))?;
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
             })
         })
@@ -370,8 +387,10 @@ impl PyJsonAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for (meta, _layer_idx) in results {
-                    list.append(metadata_to_dict(py, meta)?)?;
+                for (meta, layer_idx) in results {
+                    let layer = inner.layer(layer_idx)
+                        .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
+                    list.append(metadata_to_dict(py, meta, layer)?)?;
                 }
                 Ok(list.into_any().unbind())
             })
@@ -439,7 +458,8 @@ impl PyArrowAccessor {
                 .put(&name, data, ct, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -459,7 +479,7 @@ impl PyArrowAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -477,9 +497,11 @@ impl PyArrowAccessor {
             let batch = liminalds_core::arrow::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let py_batch = recordbatch_to_py(py, batch)?;
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
             })
         })
@@ -517,7 +539,8 @@ impl PyArrowAccessor {
                 .put(&name, data, ct, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -537,7 +560,7 @@ impl PyArrowAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -555,12 +578,14 @@ impl PyArrowAccessor {
             let batch = liminalds_core::arrow::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 lazy_import(py, "pandas", "get_pandas")?;
                 lazy_import(py, "pyarrow", "get_pandas")?;
                 let py_batch = recordbatch_to_py(py, batch)?;
                 let df = py_batch.call_method0("to_pandas")?;
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [df, py_meta])?.into_any().unbind())
             })
         })
@@ -575,8 +600,10 @@ impl PyArrowAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for (meta, _layer_idx) in results {
-                    list.append(metadata_to_dict(py, meta)?)?;
+                for (meta, layer_idx) in results {
+                    let layer = inner.layer(layer_idx)
+                        .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
+                    list.append(metadata_to_dict(py, meta, layer)?)?;
                 }
                 Ok(list.into_any().unbind())
             })
@@ -642,7 +669,8 @@ impl PyBinaryAccessor {
                 .put(&name, data, ct, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -663,7 +691,7 @@ impl PyBinaryAccessor {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -678,9 +706,11 @@ impl PyBinaryAccessor {
                 }
             }
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let py_bytes: Bound<'_, PyAny> = PyBytes::new(py, &data).into_any();
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_bytes, py_meta])?.into_any().unbind())
             })
         })
@@ -695,8 +725,10 @@ impl PyBinaryAccessor {
             let results = inner.list_versions(&name).await.map_err(map_err)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for (meta, _layer_idx) in results {
-                    list.append(metadata_to_dict(py, meta)?)?;
+                for (meta, layer_idx) in results {
+                    let layer = inner.layer(layer_idx)
+                        .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
+                    list.append(metadata_to_dict(py, meta, layer)?)?;
                 }
                 Ok(list.into_any().unbind())
             })
@@ -771,7 +803,8 @@ impl PyLiminalDS {
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -805,7 +838,8 @@ impl PyLiminalDS {
                 .put(&name, data, ct, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -826,14 +860,16 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let py_bytes: Bound<'_, PyAny> = PyBytes::new(py, &data).into_any();
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_bytes, py_meta])?.into_any().unbind())
             })
         })
@@ -860,7 +896,7 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -880,10 +916,12 @@ impl PyLiminalDS {
             let batch = liminalds_core::arrow::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 // Export to pyarrow via Arrow C Data Interface (cheap pointer handoff)
                 let py_batch = recordbatch_to_py(py, batch)?;
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
             })
         })
@@ -928,7 +966,8 @@ impl PyLiminalDS {
                 .put(&name, data, ct, user_meta)
                 .await
                 .map_err(map_err)?;
-            Python::attach(|py| metadata_to_dict(py, meta))
+            let wl = get_write_layer(&inner)?;
+            Python::attach(|py| metadata_to_dict(py, meta, wl))
         })
     }
 
@@ -953,7 +992,7 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, _layer_idx) = inner
+            let (data, meta, layer_idx) = inner
                 .get(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
@@ -973,6 +1012,8 @@ impl PyLiminalDS {
             let batch = liminalds_core::arrow::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+            let layer = inner.layer(layer_idx)
+                .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 lazy_import(py, "pandas", "get_pandas")?;
                 lazy_import(py, "pyarrow", "get_pandas")?;
@@ -983,7 +1024,7 @@ impl PyLiminalDS {
                 // Convert to DataFrame (zero-copy for numerics)
                 let df = py_batch.call_method0("to_pandas")?;
 
-                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta)?.into_bound(py);
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [df, py_meta])?.into_any().unbind())
             })
         })
@@ -999,8 +1040,10 @@ impl PyLiminalDS {
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for (meta, _layer_idx) in results {
-                    list.append(metadata_to_dict(py, meta)?)?;
+                for (meta, layer_idx) in results {
+                    let layer = inner.layer(layer_idx)
+                        .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
+                    list.append(metadata_to_dict(py, meta, layer)?)?;
                 }
                 Ok(list.into_any().unbind())
             })
@@ -1020,8 +1063,10 @@ impl PyLiminalDS {
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for (meta, _layer_idx) in results {
-                    list.append(metadata_to_dict(py, meta)?)?;
+                for (meta, layer_idx) in results {
+                    let layer = inner.layer(layer_idx)
+                        .ok_or_else(|| PyValueError::new_err("invalid layer index"))?;
+                    list.append(metadata_to_dict(py, meta, layer)?)?;
                 }
                 Ok(list.into_any().unbind())
             })
