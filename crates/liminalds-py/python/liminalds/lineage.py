@@ -70,17 +70,7 @@ async def lineage_graph(
     layers = store.layers
     # URI construction uses the write layer (last); resolution tries all layers.
     s3_root = layers[-1]
-
-    # Collect latest non-deleted version per name.
-    latest: dict[str, dict] = {}
-    for meta in items:
-        ct = meta.get("content_type", {})
-        if ct.get("type") == "deleted":
-            continue
-        name = meta["name"]
-        # LDS timestamps are fixed-width and lexicographically sortable.
-        if name not in latest or meta["version"] > latest[name]["version"]:
-            latest[name] = meta
+    latest = _latest_versions(items)
 
     # Build URI -> node mapping and seed with direct items.
     graph: dict[str, dict] = {}
@@ -171,17 +161,7 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
     items = await store.list(prefix)
     layers = store.layers
     s3_root = layers[-1]
-
-    # Collect latest non-deleted version per name.
-    latest: dict[str, dict] = {}
-    for meta in items:
-        ct = meta.get("content_type", {})
-        if ct.get("type") == "deleted":
-            continue
-        name = meta["name"]
-        # LDS timestamps are fixed-width and lexicographically sortable.
-        if name not in latest or meta["version"] > latest[name]["version"]:
-            latest[name] = meta
+    latest = _latest_versions(items)
 
     # Cache of latest version per item name (fetched on demand).
     latest_version_cache: dict[str, str | None] = {}
@@ -243,6 +223,22 @@ async def stale_items(store, prefix: str | None = None) -> list[dict]:
             results.append({"item": item_uri, "stale_parents": stale_parents})
 
     return results
+
+
+def _latest_versions(items: list[dict]) -> dict[str, dict]:
+    """Return the latest non-deleted version per item name.
+
+    LDS timestamps are fixed-width and lexicographically sortable, so
+    string comparison gives chronological ordering.
+    """
+    latest: dict[str, dict] = {}
+    for meta in items:
+        if meta.get("content_type", {}).get("type") == "deleted":
+            continue
+        name = meta["name"]
+        if name not in latest or meta["version"] > latest[name]["version"]:
+            latest[name] = meta
+    return latest
 
 
 def _extract_parents(meta: dict) -> list[str]:
