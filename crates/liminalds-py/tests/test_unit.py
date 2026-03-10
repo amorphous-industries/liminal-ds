@@ -9,6 +9,107 @@ import datetime
 import pytest
 
 import liminalds
+from liminalds import LdsUri
+
+
+# ---------------------------------------------------------------------------
+# LdsUri
+# ---------------------------------------------------------------------------
+
+class TestLdsUri:
+    def test_parse_relative_versioned(self):
+        uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
+        assert uri.name == "features/extraction"
+        assert uri.version == "LDS20260308.143022.518734Z"
+        assert uri.is_absolute is False
+        assert uri.is_versioned is True
+
+    def test_parse_relative_unversioned(self):
+        uri = LdsUri.parse("features/extraction")
+        assert uri.name == "features/extraction"
+        assert uri.version is None
+        assert uri.is_absolute is False
+        assert uri.is_versioned is False
+
+    def test_parse_absolute_versioned(self):
+        uri = LdsUri.parse("lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z")
+        assert uri.is_absolute is True
+        assert uri.is_versioned is True
+        assert uri.bucket == "my-bucket"
+        # prefix is None for parsed absolute URIs (not yet resolved)
+        assert uri.prefix is None
+        assert uri.name == "relatrix/features/extraction"
+
+    def test_relative_constructor(self):
+        uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        assert str(uri) == "features/extraction?version=LDS20260308.143022.518734Z"
+        assert uri.is_absolute is False
+
+    def test_relative_unversioned_constructor(self):
+        uri = LdsUri.relative_unversioned("features/extraction")
+        assert str(uri) == "features/extraction"
+        assert uri.is_versioned is False
+
+    def test_absolute_constructor(self):
+        uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
+        assert str(uri) == "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+        assert uri.is_absolute is True
+        assert uri.bucket == "my-bucket"
+        assert uri.prefix == "relatrix"
+
+    def test_absolute_unversioned_constructor(self):
+        uri = LdsUri.absolute_unversioned("s3://my-bucket/relatrix", "features/extraction")
+        assert str(uri) == "lds://my-bucket/relatrix/features/extraction"
+        assert uri.is_versioned is False
+
+    def test_absolute_invalid_s3_root_raises(self):
+        with pytest.raises(ValueError, match="Invalid S3 root URL"):
+            LdsUri.absolute("not-s3://foo", "name", "LDS20260308.143022.518734Z")
+
+    def test_absolute_unversioned_invalid_s3_root_raises(self):
+        with pytest.raises(ValueError, match="Invalid S3 root URL"):
+            LdsUri.absolute_unversioned("not-s3://foo", "name")
+
+    def test_repr(self):
+        uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        assert repr(uri) == "LdsUri('features/extraction?version=LDS20260308.143022.518734Z')"
+
+    def test_equality(self):
+        a = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        b = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        assert a == b
+
+    def test_hash(self):
+        a = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        b = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        assert hash(a) == hash(b)
+        # Usable in sets/dicts
+        s = {a, b}
+        assert len(s) == 1
+
+    def test_absolute_empty_bucket_raises(self):
+        with pytest.raises(ValueError):
+            LdsUri.absolute("s3://", "name", "LDS20260308.143022.518734Z")
+        with pytest.raises(ValueError):
+            LdsUri.absolute("s3:///relatrix", "name", "LDS20260308.143022.518734Z")
+
+    def test_absolute_unversioned_empty_bucket_raises(self):
+        with pytest.raises(ValueError):
+            LdsUri.absolute_unversioned("s3://", "name")
+        with pytest.raises(ValueError):
+            LdsUri.absolute_unversioned("s3:///relatrix", "name")
+
+    def test_parse_invalid_raises_value_error(self):
+        with pytest.raises(ValueError):
+            LdsUri.parse("lds://")
+
+    def test_parse_bad_version_raises_value_error(self):
+        with pytest.raises(ValueError):
+            LdsUri.parse("features/extraction?version=not-a-timestamp")
+
+    def test_relative_bad_version_raises_value_error(self):
+        with pytest.raises(ValueError):
+            LdsUri.relative("features/extraction", "not-a-timestamp")
 
 
 # ---------------------------------------------------------------------------

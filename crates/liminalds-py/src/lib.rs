@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
 
 use liminalds_core::{
-    ArrowCompression, ContentType, LdsTimestamp, LiminalDS, LiminalDsError, SystemMetadata,
+    ArrowCompression, ContentType, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError, SystemMetadata,
 };
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1124,168 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 // ---------------------------------------------------------------------------
+// LdsUri Python class
+// ---------------------------------------------------------------------------
+
+/// A parsed liminal_ds URI identifying an item (optionally at a specific version).
+///
+/// Supports both absolute (`lds://{bucket}/{prefix}/{name}?version=...`) and
+/// relative (`{name}?version=...`) forms.
+///
+/// ```python
+/// from liminalds import LdsUri
+///
+/// # Parse
+/// uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
+/// uri.name       # "features/extraction"
+/// uri.version    # "LDS20260308.143022.518734Z"
+/// uri.is_absolute  # False
+///
+/// # Construct relative
+/// uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+/// str(uri)  # "features/extraction?version=LDS20260308.143022.518734Z"
+///
+/// # Construct absolute
+/// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
+/// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+/// ```
+#[pyclass(name = "LdsUri")]
+pub struct PyLdsUri {
+    inner: LdsUri,
+}
+
+#[pymethods]
+impl PyLdsUri {
+    /// Parse a URI string (absolute or relative).
+    #[staticmethod]
+    fn parse(s: &str) -> PyResult<Self> {
+        LdsUri::parse(s)
+            .map(|inner| PyLdsUri { inner })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Create a relative URI pinned to a specific version.
+    #[staticmethod]
+    fn relative(name: &str, version: &str) -> PyResult<Self> {
+        let ts = version
+            .parse::<LdsTimestamp>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyLdsUri {
+            inner: LdsUri::relative(name, &ts),
+        })
+    }
+
+    /// Create a relative URI referring to the latest version (no version pinned).
+    #[staticmethod]
+    fn relative_unversioned(name: &str) -> Self {
+        PyLdsUri {
+            inner: LdsUri::relative_unversioned(name),
+        }
+    }
+
+    /// Create an absolute URI from an S3 root URL, item name, and version.
+    ///
+    /// ```python
+    /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
+    /// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+    /// ```
+    #[staticmethod]
+    fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
+        let layer = liminalds_core::Layer::new(s3_root);
+        match layer.bucket_and_prefix() {
+            Some((bucket, _)) if !bucket.is_empty() => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+                )));
+            }
+        }
+        let ts = version
+            .parse::<LdsTimestamp>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyLdsUri {
+            inner: LdsUri::absolute(&layer, name, &ts),
+        })
+    }
+
+    /// Create an absolute URI referring to the latest version (no version pinned).
+    #[staticmethod]
+    fn absolute_unversioned(s3_root: &str, name: &str) -> PyResult<Self> {
+        let layer = liminalds_core::Layer::new(s3_root);
+        match layer.bucket_and_prefix() {
+            Some((bucket, _)) if !bucket.is_empty() => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+                )));
+            }
+        }
+        Ok(PyLdsUri {
+            inner: LdsUri::absolute_unversioned(&layer, name),
+        })
+    }
+
+    /// Item name.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Version string, or None if unversioned.
+    #[getter]
+    fn version(&self) -> Option<String> {
+        self.inner.version.map(|v| v.to_string())
+    }
+
+    /// S3 bucket, or None for relative URIs.
+    #[getter]
+    fn bucket(&self) -> Option<&str> {
+        self.inner.bucket.as_deref()
+    }
+
+    /// S3 key prefix, or None for relative/unresolved URIs.
+    #[getter]
+    fn prefix(&self) -> Option<&str> {
+        self.inner.prefix.as_deref()
+    }
+
+    /// True if this URI specifies a version.
+    #[getter]
+    fn is_versioned(&self) -> bool {
+        self.inner.is_versioned()
+    }
+
+    /// True if this is an absolute URI (has a bucket).
+    #[getter]
+    fn is_absolute(&self) -> bool {
+        self.inner.is_absolute()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        let s = self.inner.to_string();
+        let escaped: String = s.chars().flat_map(|c| c.escape_default()).collect();
+        format!("LdsUri('{escaped}')")
+    }
+
+    fn __eq__(&self, other: &PyLdsUri) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __hash__(&self) -> isize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.inner.hash(&mut hasher);
+        let h = hasher.finish() as isize;
+        // Python reserves -1 as an error sentinel for __hash__
+        if h == -1 { -2 } else { h }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
@@ -1131,6 +1293,7 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 #[pymodule]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLiminalDS>()?;
+    m.add_class::<PyLdsUri>()?;
     m.add_class::<PyJsonAccessor>()?;
     m.add_class::<PyArrowAccessor>()?;
     m.add_class::<PyBinaryAccessor>()?;
