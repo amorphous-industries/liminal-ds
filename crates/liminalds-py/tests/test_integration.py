@@ -480,3 +480,77 @@ class TestBinaryAccessor:
         bin_ = store.binary("typed/bin_meta")
         meta = await bin_.put(b"data", user_metadata={"source": "test"})
         assert meta["user_metadata"] == {"source": "test"}
+
+
+# ---------------------------------------------------------------------------
+# Metadata URI injection
+# ---------------------------------------------------------------------------
+
+class TestMetadataUri:
+    """Verify the 'uri' field in metadata dicts."""
+
+    async def test_put_returns_uri(self, store):
+        meta = await store.put("items/foo", b"data", "binary")
+        assert "uri" in meta
+        assert meta["uri"].startswith("lds://")
+        assert "items/foo" in meta["uri"]
+        assert f"?version={meta['version']}" in meta["uri"]
+
+    async def test_get_returns_uri(self, store):
+        put_meta = await store.put("items/foo", b"data", "binary")
+        _, got_meta = await store.get("items/foo")
+        assert "uri" in got_meta
+        assert got_meta["uri"] == put_meta["uri"]
+
+    async def test_list_returns_uri(self, store):
+        await store.put("items/foo", b"data", "binary")
+        items = await store.list()
+        assert all("uri" in m for m in items)
+        assert all(m["uri"].startswith("lds://") for m in items)
+
+    async def test_list_versions_returns_uri(self, store):
+        await store.put("items/foo", b"v1", "binary")
+        await store.put("items/foo", b"v2", "binary")
+        versions = await store.list_versions("items/foo")
+        assert all("uri" in m for m in versions)
+        # Each version should have a distinct URI
+        uris = [m["uri"] for m in versions]
+        assert len(set(uris)) == len(uris)
+
+    async def test_uri_round_trips_through_parse(self, store):
+        meta = await store.put("items/foo", b"data", "binary")
+        parsed = liminalds.LdsUri.parse(meta["uri"])
+        assert parsed.is_absolute is True
+        assert parsed.is_versioned is True
+
+    async def test_typed_json_accessor_returns_uri(self, store):
+        js = store.json("items/j")
+        meta = await js.put({"key": "val"})
+        assert "uri" in meta
+        assert meta["uri"].startswith("lds://")
+
+        data, got_meta = await js.get()
+        assert "uri" in got_meta
+        assert got_meta["uri"] == meta["uri"]
+
+    async def test_typed_binary_accessor_returns_uri(self, store):
+        bin_ = store.binary("items/b")
+        meta = await bin_.put(b"data")
+        assert "uri" in meta
+        assert meta["uri"].startswith("lds://")
+
+        data, got_meta = await bin_.get()
+        assert "uri" in got_meta
+        assert got_meta["uri"] == meta["uri"]
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+    async def test_typed_arrow_accessor_returns_uri(self, store):
+        ar = store.arrow("items/a")
+        batch = pa.record_batch({"x": [1, 2, 3]})
+        meta = await ar.put(batch)
+        assert "uri" in meta
+        assert meta["uri"].startswith("lds://")
+
+        result, got_meta = await ar.get()
+        assert "uri" in got_meta
+        assert got_meta["uri"] == meta["uri"]
