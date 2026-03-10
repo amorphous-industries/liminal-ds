@@ -157,16 +157,17 @@ impl LiminalDS {
     /// Retrieves a specific version of `name`, or the latest version if
     /// `version` is `None`.
     ///
-    /// Returns the raw data bytes and the associated `SystemMetadata`.
+    /// Returns the raw data bytes, the associated `SystemMetadata`, and the
+    /// index of the layer the item was found on.
     pub async fn get(
         &self,
         name: &str,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(Bytes, SystemMetadata), LiminalDsError> {
+    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
         if let Some(v) = version {
             // Specific version: scan all layers for objects/{name}.{version}.
             let rel_key = object_key(name, v);
-            for layer in &self.layers {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (bucket, _) = match layer.bucket_and_prefix() {
                     Some(bp) => bp,
                     None => continue,
@@ -181,7 +182,7 @@ impl LiminalDS {
                         let data_full_key = layer.full_key(&data_key(&metadata.id));
                         let data =
                             self.get_object_bytes(&bucket, &data_full_key, name).await?;
-                        return Ok((data, metadata));
+                        return Ok((data, metadata, layer_idx));
                     }
                     Err(LiminalDsError::ItemNotFound { .. }) => continue,
                     Err(e) => return Err(e),
@@ -274,7 +275,7 @@ impl LiminalDS {
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
                     let data_full_key = layer.full_key(&data_key(&metadata.id));
                     let data = self.get_object_bytes(&bucket, &data_full_key, name).await?;
-                    Ok((data, metadata))
+                    Ok((data, metadata, layer_idx))
                 }
             }
         }
@@ -378,10 +379,12 @@ impl LiminalDS {
     /// Deletion markers are included; callers can detect them via
     /// `content_type == ContentType::Deleted`.  Results are sorted
     /// lexicographically by `(name, version)`.
+    ///
+    /// Each result includes the index of the layer the item was found on.
     pub async fn list(
         &self,
         prefix: Option<&str>,
-    ) -> Result<Vec<SystemMetadata>, LiminalDsError> {
+    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}/"),
@@ -389,40 +392,42 @@ impl LiminalDS {
         };
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), SystemMetadata> = HashMap::new();
-        for layer in &self.layers {
+        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
                 let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), metadata);
+                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
             }
         }
 
-        let mut results: Vec<SystemMetadata> = map.into_values().collect();
-        results.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
         Ok(results)
     }
 
     /// Lists all versions of a specific item across all layers, ordered by
     /// LDS timestamp (oldest first).  Deletion markers are included.
+    ///
+    /// Each result includes the index of the layer the item was found on.
     pub async fn list_versions(
         &self,
         name: &str,
-    ) -> Result<Vec<SystemMetadata>, LiminalDsError> {
+    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let prefix = objects_prefix(name);
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), SystemMetadata> = HashMap::new();
-        for layer in &self.layers {
+        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
                 let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), metadata);
+                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
             }
         }
 
-        let mut results: Vec<SystemMetadata> = map.into_values().collect();
-        results.sort_by_key(|m| m.version);
+        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        results.sort_by_key(|(m, _)| m.version);
         Ok(results)
     }
 
@@ -446,12 +451,15 @@ impl LiminalDS {
     ///
     /// If `version` is `None`, returns the latest version. Errors if the
     /// stored content type is not Arrow.
+    ///
+    /// Returns the RecordBatch, metadata, and the index of the layer the item
+    /// was found on.
     pub async fn get_arrow(
         &self,
         name: &str,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(RecordBatch, SystemMetadata), LiminalDsError> {
-        let (data, meta) = self.get(name, version).await?;
+    ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
+        let (data, meta, layer_idx) = self.get(name, version).await?;
         match &meta.content_type {
             ContentType::Arrow { .. } => {}
             other => {
@@ -461,7 +469,7 @@ impl LiminalDS {
             }
         }
         let batch = arrow_codec::decode(&data)?;
-        Ok((batch, meta))
+        Ok((batch, meta, layer_idx))
     }
 
     /// Writes a deletion marker for `name` to the last layer.
