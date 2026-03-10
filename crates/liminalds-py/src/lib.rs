@@ -1192,10 +1192,13 @@ impl PyLdsUri {
     #[staticmethod]
     fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
         let layer = liminalds_core::Layer::new(s3_root);
-        if layer.bucket_and_prefix().is_none() {
-            return Err(PyValueError::new_err(format!(
-                "Invalid S3 root URL: '{s3_root}' (must start with 's3://')"
-            )));
+        match layer.bucket_and_prefix() {
+            Some((bucket, _)) if !bucket.is_empty() => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+                )));
+            }
         }
         let ts = version
             .parse::<LdsTimestamp>()
@@ -1209,10 +1212,13 @@ impl PyLdsUri {
     #[staticmethod]
     fn absolute_unversioned(s3_root: &str, name: &str) -> PyResult<Self> {
         let layer = liminalds_core::Layer::new(s3_root);
-        if layer.bucket_and_prefix().is_none() {
-            return Err(PyValueError::new_err(format!(
-                "Invalid S3 root URL: '{s3_root}' (must start with 's3://')"
-            )));
+        match layer.bucket_and_prefix() {
+            Some((bucket, _)) if !bucket.is_empty() => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+                )));
+            }
         }
         Ok(PyLdsUri {
             inner: LdsUri::absolute_unversioned(&layer, name),
@@ -1260,7 +1266,9 @@ impl PyLdsUri {
     }
 
     fn __repr__(&self) -> String {
-        format!("LdsUri('{}')", self.inner)
+        let s = self.inner.to_string();
+        let escaped: String = s.chars().flat_map(|c| c.escape_default()).collect();
+        format!("LdsUri('{escaped}')")
     }
 
     fn __eq__(&self, other: &PyLdsUri) -> bool {

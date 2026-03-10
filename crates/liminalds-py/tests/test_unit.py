@@ -87,6 +87,18 @@ class TestLdsUri:
         s = {a, b}
         assert len(s) == 1
 
+    def test_absolute_empty_bucket_raises(self):
+        with pytest.raises(ValueError):
+            LdsUri.absolute("s3://", "name", "LDS20260308.143022.518734Z")
+        with pytest.raises(ValueError):
+            LdsUri.absolute("s3:///relatrix", "name", "LDS20260308.143022.518734Z")
+
+    def test_absolute_unversioned_empty_bucket_raises(self):
+        with pytest.raises(ValueError):
+            LdsUri.absolute_unversioned("s3://", "name")
+        with pytest.raises(ValueError):
+            LdsUri.absolute_unversioned("s3:///relatrix", "name")
+
     def test_parse_invalid_raises_value_error(self):
         with pytest.raises(ValueError):
             LdsUri.parse("lds://")
