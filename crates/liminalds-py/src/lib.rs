@@ -1237,6 +1237,14 @@ impl PyLdsUri {
     /// Resolving against the correct S3 root extracts the bare item name.
     fn resolve(&self, s3_root: &str) -> PyResult<Self> {
         let layer = liminalds_core::Layer::new(s3_root);
+        match layer.bucket_and_prefix() {
+            Some((bucket, _)) if !bucket.is_empty() => {}
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+                )));
+            }
+        }
         Ok(PyLdsUri {
             inner: self.inner.clone().resolve(&layer),
         })
