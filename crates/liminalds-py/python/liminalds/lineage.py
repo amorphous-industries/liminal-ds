@@ -26,7 +26,10 @@ def parents_from(*metadata_dicts: dict) -> list[str]:
 
 def _parse_layer_root(layer_root: str) -> tuple[str, str]:
     """Parse an S3 root URL into (bucket, prefix)."""
-    rest = layer_root.removeprefix("s3://")
+    if layer_root.startswith("s3://"):
+        rest = layer_root[len("s3://"):]
+    else:
+        rest = layer_root
     slash = rest.find("/")
     if slash == -1:
         return (rest, "")
@@ -37,27 +40,42 @@ def _resolve_store(stores: list, uri_str: str):
     """Match a URI string to a store and return (store, item_name).
 
     Parses the URI, then checks each store's layers to find one whose
-    bucket and prefix match the URI. Returns the matched store and the
-    bare item name (with the layer prefix stripped).
+    bucket and prefix match the URI. When multiple stores share a bucket,
+    the most specific matching prefix (longest ``layer_prefix``) is
+    selected. Bucket-only layers (empty prefix) are only used as a
+    fallback if no more specific prefix matches.
 
     Raises ``ValueError`` if no store matches.
     """
     parsed = LdsUri.parse(uri_str)
     uri_bucket = parsed.bucket
 
+    best_store = None
+    best_item_name = None
+    best_prefix_len = -1
+
     for store in stores:
         for layer_root in store.layers:
             layer_bucket, layer_prefix = _parse_layer_root(layer_root)
             if layer_bucket != uri_bucket:
                 continue
-            # Check if the URI's full path starts with the layer prefix.
             if layer_prefix:
                 expected_prefix = f"{layer_prefix}/"
                 if parsed.name.startswith(expected_prefix):
-                    item_name = parsed.name[len(expected_prefix) :]
-                    return store, item_name
+                    item_name = parsed.name[len(expected_prefix):]
+                    if len(layer_prefix) > best_prefix_len:
+                        best_store = store
+                        best_item_name = item_name
+                        best_prefix_len = len(layer_prefix)
             else:
-                return store, parsed.name
+                # Bucket-only layer: fallback if no prefixed match found.
+                if best_prefix_len < 0:
+                    best_store = store
+                    best_item_name = parsed.name
+                    best_prefix_len = 0
+
+    if best_store is not None:
+        return best_store, best_item_name
 
     all_layers = [l for s in stores for l in s.layers]
     raise ValueError(
@@ -151,6 +169,10 @@ async def stale_items(
     """
     graph = await lineage_graph(uri, stores, depth=depth)
 
+    # Cache latest version per item to avoid redundant list_versions calls
+    # when the same parent appears in multiple nodes.
+    latest_cache: dict[str, str | None] = {}
+
     results = []
     for node_uri, node in graph.items():
         stale_parents = []
@@ -161,15 +183,18 @@ async def stale_items(
                 continue
 
             store, item_name = _resolve_store(stores, parent_uri)
-            versions = await store.list_versions(item_name)
 
-            # Find latest non-deleted version.
-            latest_version = None
-            for v in reversed(versions):
-                if v["content_type"]["type"] != "deleted":
-                    latest_version = v["version"]
-                    break
+            if item_name not in latest_cache:
+                versions = await store.list_versions(item_name)
+                # Find latest non-deleted version.
+                latest_version = None
+                for v in reversed(versions):
+                    if v["content_type"]["type"] != "deleted":
+                        latest_version = v["version"]
+                        break
+                latest_cache[item_name] = latest_version
 
+            latest_version = latest_cache[item_name]
             if latest_version is not None and latest_version > used_version:
                 stale_parents.append(
                     {
