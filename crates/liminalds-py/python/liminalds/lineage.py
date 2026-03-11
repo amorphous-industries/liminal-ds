@@ -125,7 +125,8 @@ async def lineage_graph(
         version = parsed.version
 
         _, meta = await store.get(item_name, version=version)
-        parent_uris = meta.get("user_metadata", {}).get("parents", [])
+        user_meta = meta.get("user_metadata") or {}
+        parent_uris = user_meta.get("parents", [])
 
         graph[current_uri] = {"parents": list(parent_uris), "children": []}
 
@@ -169,22 +170,30 @@ async def stale_items(
     """
     graph = await lineage_graph(uri, stores, depth=depth)
 
-    # Cache latest version per item to avoid redundant list_versions calls
-    # when the same parent appears in multiple nodes.
-    latest_cache: dict[str, str | None] = {}
+    # Cache latest version per (store identity, item_name) to avoid
+    # redundant list_versions calls when the same parent appears in
+    # multiple nodes.
+    latest_cache: dict[tuple, str | None] = {}
 
     results = []
     for node_uri, node in graph.items():
         stale_parents = []
         for parent_uri in node["parents"]:
+            # Only check parents that are within the traversed graph.
+            # This respects the depth limit: parents beyond the depth
+            # boundary are not in the graph and should not be checked.
+            if parent_uri not in graph:
+                continue
+
             parsed = LdsUri.parse(parent_uri)
             used_version = parsed.version
             if used_version is None:
                 continue
 
             store, item_name = _resolve_store(stores, parent_uri)
+            cache_key = (id(store), item_name)
 
-            if item_name not in latest_cache:
+            if cache_key not in latest_cache:
                 versions = await store.list_versions(item_name)
                 # Find latest non-deleted version.
                 latest_version = None
@@ -192,9 +201,9 @@ async def stale_items(
                     if v["content_type"]["type"] != "deleted":
                         latest_version = v["version"]
                         break
-                latest_cache[item_name] = latest_version
+                latest_cache[cache_key] = latest_version
 
-            latest_version = latest_cache[item_name]
+            latest_version = latest_cache[cache_key]
             if latest_version is not None and latest_version > used_version:
                 stale_parents.append(
                     {
