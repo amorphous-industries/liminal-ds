@@ -10,7 +10,7 @@ import pytest
 
 import liminalds
 from liminalds import LdsUri
-from liminalds.lineage import parents_from
+from liminalds.lineage import parents_from, _parse_layer_root, _resolve_store
 
 
 # ---------------------------------------------------------------------------
@@ -234,3 +234,106 @@ class TestParentsFrom:
     def test_missing_uri_raises_key_error(self):
         with pytest.raises(KeyError):
             parents_from({"name": "item1"})
+
+
+# ---------------------------------------------------------------------------
+# lineage._parse_layer_root
+# ---------------------------------------------------------------------------
+
+class TestParseLayerRoot:
+    def test_bucket_and_prefix(self):
+        assert _parse_layer_root("s3://my-bucket/my-prefix") == ("my-bucket", "my-prefix")
+
+    def test_deep_prefix(self):
+        assert _parse_layer_root("s3://my-bucket/a/b/c") == ("my-bucket", "a/b/c")
+
+    def test_bucket_only(self):
+        assert _parse_layer_root("s3://my-bucket") == ("my-bucket", "")
+
+    def test_no_s3_scheme(self):
+        assert _parse_layer_root("my-bucket/prefix") == ("my-bucket", "prefix")
+
+
+# ---------------------------------------------------------------------------
+# lineage._resolve_store
+# ---------------------------------------------------------------------------
+
+class _FakeStore:
+    """Minimal mock with a .layers property for testing _resolve_store."""
+    def __init__(self, layer_roots):
+        self._layers = layer_roots
+
+    @property
+    def layers(self):
+        return self._layers
+
+
+class TestResolveStore:
+    def test_simple_match(self):
+        store = _FakeStore(["s3://bucket/prefix"])
+        result_store, item_name = _resolve_store(
+            [store],
+            "lds://bucket/prefix/my/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is store
+        assert item_name == "my/item"
+
+    def test_bucket_only_layer(self):
+        store = _FakeStore(["s3://bucket"])
+        result_store, item_name = _resolve_store(
+            [store],
+            "lds://bucket/my/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is store
+        assert item_name == "my/item"
+
+    def test_no_match_raises(self):
+        store = _FakeStore(["s3://other-bucket/prefix"])
+        with pytest.raises(ValueError, match="No store found"):
+            _resolve_store(
+                [store],
+                "lds://bucket/prefix/item?version=LDS20260308.140000.000000Z",
+            )
+
+    def test_longest_prefix_wins(self):
+        """When multiple stores share a bucket, the most specific prefix wins."""
+        short_store = _FakeStore(["s3://bucket/app"])
+        long_store = _FakeStore(["s3://bucket/app/data"])
+        result_store, item_name = _resolve_store(
+            [short_store, long_store],
+            "lds://bucket/app/data/my/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is long_store
+        assert item_name == "my/item"
+
+    def test_longest_prefix_wins_reversed_order(self):
+        """Order of stores in the list should not matter."""
+        short_store = _FakeStore(["s3://bucket/app"])
+        long_store = _FakeStore(["s3://bucket/app/data"])
+        result_store, item_name = _resolve_store(
+            [long_store, short_store],
+            "lds://bucket/app/data/my/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is long_store
+        assert item_name == "my/item"
+
+    def test_bucket_only_is_fallback_not_preferred(self):
+        """A bucket-only layer should not beat a more specific prefixed layer."""
+        bucket_only = _FakeStore(["s3://bucket"])
+        prefixed = _FakeStore(["s3://bucket/prefix"])
+        result_store, item_name = _resolve_store(
+            [bucket_only, prefixed],
+            "lds://bucket/prefix/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is prefixed
+        assert item_name == "item"
+
+    def test_multiple_stores_different_buckets(self):
+        store_a = _FakeStore(["s3://bucket-a/prefix"])
+        store_b = _FakeStore(["s3://bucket-b/prefix"])
+        result_store, item_name = _resolve_store(
+            [store_a, store_b],
+            "lds://bucket-b/prefix/item?version=LDS20260308.140000.000000Z",
+        )
+        assert result_store is store_b
+        assert item_name == "item"
