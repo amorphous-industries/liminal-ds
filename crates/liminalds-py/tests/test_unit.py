@@ -181,3 +181,12 @@ class TestRoundTrip:
         cds = liminalds.datetime_to_lds(original)
         back = liminalds.lds_to_datetime(cds)
         assert back == original
+
+
+# ---------------------------------------------------------------------------
+# LiminalDS.layers property
+# ---------------------------------------------------------------------------
+
+class TestLayers:
+    def test_layers_attribute_exists(self):
+        assert hasattr(liminalds.LiminalDS, "layers")

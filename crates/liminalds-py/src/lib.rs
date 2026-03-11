@@ -1126,6 +1126,12 @@ impl PyLiminalDS {
             mime_type: mime_type.to_string(),
         }
     }
+
+    /// Returns the S3 root URLs for all layers.
+    #[getter]
+    fn layers(&self) -> Vec<String> {
+        self.inner.layer_roots().iter().map(|s| s.to_string()).collect()
+    }
 }
 
 // ---------------------------------------------------------------------------

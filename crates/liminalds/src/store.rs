@@ -523,6 +523,11 @@ impl LiminalDS {
         self.layers.get(index)
     }
 
+    /// Returns the S3 root URLs for all layers.
+    pub fn layer_roots(&self) -> Vec<&str> {
+        self.layers.iter().map(|l| l.root.as_str()).collect()
+    }
+
     // -- Typed accessors ------------------------------------------------------
 
     /// Returns a name-bound Arrow accessor with the given compression.
@@ -593,5 +598,20 @@ mod tests {
     fn layer_by_index_empty_returns_none() {
         let store = LiminalDS::with_client(dummy_client(), vec![]);
         assert!(store.layer(0).is_none());
+    }
+
+    #[test]
+    fn layer_roots_returns_all_roots() {
+        let store = LiminalDS::with_client(
+            dummy_client(),
+            vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()],
+        );
+        assert_eq!(store.layer_roots(), vec!["s3://a/x", "s3://b/y", "s3://c/z"]);
+    }
+
+    #[test]
+    fn layer_roots_empty() {
+        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        assert!(store.layer_roots().is_empty());
     }
 }
