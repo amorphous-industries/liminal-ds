@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 
 import liminalds
+from liminalds.lineage import parents_from, lineage_graph, stale_items
 
 try:
     import pyarrow as pa
@@ -554,3 +555,163 @@ class TestMetadataUri:
         result, got_meta = await ar.get()
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
+
+
+# ---------------------------------------------------------------------------
+# Lineage helpers
+# ---------------------------------------------------------------------------
+
+class TestLineage:
+    async def test_parents_from_with_real_metadata(self, store):
+        meta1 = await store.put("data/a", b"aaa", "binary")
+        meta2 = await store.put("data/b", b"bbb", "binary")
+        uris = parents_from(meta1, meta2)
+        assert len(uris) == 2
+        assert uris[0] == meta1["uri"]
+        assert uris[1] == meta2["uri"]
+
+    async def test_lineage_graph_single_item_no_parents(self, store):
+        meta = await store.put("root/item", b"data", "binary")
+        graph = await lineage_graph(meta["uri"], stores=[store])
+        assert meta["uri"] in graph
+        assert graph[meta["uri"]]["parents"] == []
+        assert graph[meta["uri"]]["children"] == []
+
+    async def test_lineage_graph_with_parents(self, store):
+        parent_meta = await store.put("raw/corpus", b"corpus", "binary")
+        child_meta = await store.put(
+            "derived/features",
+            b"features",
+            "binary",
+            user_metadata={"parents": parents_from(parent_meta)},
+        )
+
+        graph = await lineage_graph(child_meta["uri"], stores=[store])
+
+        # Child should list parent
+        assert graph[child_meta["uri"]]["parents"] == [parent_meta["uri"]]
+        # Parent should list child
+        assert graph[parent_meta["uri"]]["children"] == [child_meta["uri"]]
+        # Parent is a root node
+        assert graph[parent_meta["uri"]]["parents"] == []
+
+    async def test_lineage_graph_depth_limit(self, store):
+        grandparent = await store.put("level/0", b"gp", "binary")
+        parent = await store.put(
+            "level/1",
+            b"p",
+            "binary",
+            user_metadata={"parents": parents_from(grandparent)},
+        )
+        child = await store.put(
+            "level/2",
+            b"c",
+            "binary",
+            user_metadata={"parents": parents_from(parent)},
+        )
+
+        # depth=1: child + immediate parent only
+        graph = await lineage_graph(child["uri"], stores=[store], depth=1)
+        assert child["uri"] in graph
+        assert parent["uri"] in graph
+        assert grandparent["uri"] not in graph
+
+        # depth=None: full ancestry
+        full_graph = await lineage_graph(child["uri"], stores=[store])
+        assert grandparent["uri"] in full_graph
+
+    async def test_lineage_graph_multiple_parents(self, store):
+        p1 = await store.put("input/a", b"a", "binary")
+        p2 = await store.put("input/b", b"b", "binary")
+        child = await store.put(
+            "output/merged",
+            b"merged",
+            "binary",
+            user_metadata={"parents": parents_from(p1, p2)},
+        )
+
+        graph = await lineage_graph(child["uri"], stores=[store])
+        assert set(graph[child["uri"]]["parents"]) == {p1["uri"], p2["uri"]}
+        assert graph[p1["uri"]]["children"] == [child["uri"]]
+        assert graph[p2["uri"]]["children"] == [child["uri"]]
+
+    async def test_stale_items_no_staleness(self, store):
+        parent = await store.put("stable/input", b"data", "binary")
+        child = await store.put(
+            "stable/output",
+            b"result",
+            "binary",
+            user_metadata={"parents": parents_from(parent)},
+        )
+
+        stale = await stale_items(child["uri"], stores=[store])
+        assert stale == []
+
+    async def test_stale_items_detects_updated_parent(self, store):
+        parent_v1 = await store.put("changing/input", b"v1", "binary")
+        child = await store.put(
+            "derived/output",
+            b"result",
+            "binary",
+            user_metadata={"parents": parents_from(parent_v1)},
+        )
+
+        # Update the parent — now the child's reference is stale
+        parent_v2 = await store.put("changing/input", b"v2", "binary")
+
+        stale = await stale_items(child["uri"], stores=[store])
+        assert len(stale) == 1
+        assert stale[0]["item"] == child["uri"]
+        assert len(stale[0]["stale_parents"]) == 1
+        sp = stale[0]["stale_parents"][0]
+        assert sp["parent"] == "changing/input"
+        assert sp["used_version"] == parent_v1["version"]
+        assert sp["latest_version"] == parent_v2["version"]
+
+    async def test_stale_items_depth_limit(self, store):
+        grandparent = await store.put("stale/gp", b"gp", "binary")
+        parent = await store.put(
+            "stale/p",
+            b"p",
+            "binary",
+            user_metadata={"parents": parents_from(grandparent)},
+        )
+        child = await store.put(
+            "stale/c",
+            b"c",
+            "binary",
+            user_metadata={"parents": parents_from(parent)},
+        )
+
+        # Update grandparent
+        await store.put("stale/gp", b"gp_v2", "binary")
+
+        # depth=1: only checks child's immediate parents (parent is not stale)
+        stale_shallow = await stale_items(child["uri"], stores=[store], depth=1)
+        assert stale_shallow == []
+
+        # depth=None: finds the stale grandparent
+        stale_deep = await stale_items(child["uri"], stores=[store])
+        assert len(stale_deep) == 1
+        assert stale_deep[0]["item"] == parent["uri"]
+
+    async def test_cross_store_lineage(self):
+        """Two stores with different S3 roots, items referencing each other."""
+        store_a = await liminalds.LiminalDS.create([make_test_root()])
+        store_b = await liminalds.LiminalDS.create([make_test_root()])
+
+        parent = await store_a.put("shared/input", b"data", "binary")
+        child = await store_b.put(
+            "local/output",
+            b"result",
+            "binary",
+            user_metadata={"parents": parents_from(parent)},
+        )
+
+        graph = await lineage_graph(
+            child["uri"], stores=[store_a, store_b]
+        )
+        assert child["uri"] in graph
+        assert parent["uri"] in graph
+        assert graph[child["uri"]]["parents"] == [parent["uri"]]
+        assert graph[parent["uri"]]["children"] == [child["uri"]]

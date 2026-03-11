@@ -10,6 +10,7 @@ import pytest
 
 import liminalds
 from liminalds import LdsUri
+from liminalds.lineage import parents_from
 
 
 # ---------------------------------------------------------------------------
@@ -211,3 +212,25 @@ class TestLayers:
         store = await liminalds.LiminalDS.create(["s3://bucket/prefix"])
         with pytest.raises(AttributeError):
             store.layers = []
+
+
+# ---------------------------------------------------------------------------
+# lineage.parents_from
+# ---------------------------------------------------------------------------
+
+class TestParentsFrom:
+    def test_extracts_uris(self):
+        meta1 = {"uri": "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z", "name": "item1"}
+        meta2 = {"uri": "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z", "name": "item2"}
+        result = parents_from(meta1, meta2)
+        assert result == [
+            "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z",
+            "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+        ]
+
+    def test_empty_input(self):
+        assert parents_from() == []
+
+    def test_missing_uri_raises_key_error(self):
+        with pytest.raises(KeyError):
+            parents_from({"name": "item1"})
