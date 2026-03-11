@@ -1335,8 +1335,8 @@ impl PyLdsUri {
 // Module init
 // ---------------------------------------------------------------------------
 
-/// The `liminalds` Python extension module.
-#[pymodule]
+/// The `liminalds._liminalds` native extension module.
+#[pymodule(name = "_liminalds")]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLiminalDS>()?;
     m.add_class::<PyLdsUri>()?;
