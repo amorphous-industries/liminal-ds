@@ -299,7 +299,7 @@ fn recordbatch_to_py<'py>(
 /// meta = await js.put({"key": "value"})
 /// data, meta = await js.get()
 /// ```
-#[pyclass(name = "JsonAccessor")]
+#[pyclass(name = "JsonAccessor", module = "liminalds")]
 pub struct PyJsonAccessor {
     inner: Arc<LiminalDS>,
     name: String,
@@ -422,7 +422,7 @@ impl PyJsonAccessor {
 /// batch, meta = await ar.get()
 /// df, meta = await ar.get_pandas()
 /// ```
-#[pyclass(name = "ArrowAccessor")]
+#[pyclass(name = "ArrowAccessor", module = "liminalds")]
 pub struct PyArrowAccessor {
     inner: Arc<LiminalDS>,
     name: String,
@@ -631,7 +631,7 @@ impl PyArrowAccessor {
 /// meta = await bin.put(pdf_bytes)
 /// data, meta = await bin.get()
 /// ```
-#[pyclass(name = "BinaryAccessor")]
+#[pyclass(name = "BinaryAccessor", module = "liminalds")]
 pub struct PyBinaryAccessor {
     inner: Arc<LiminalDS>,
     name: String,
@@ -752,7 +752,7 @@ impl PyBinaryAccessor {
 // ---------------------------------------------------------------------------
 
 /// Python wrapper around `liminalds::LiminalDS`.
-#[pyclass(name = "LiminalDS")]
+#[pyclass(name = "LiminalDS", module = "liminalds")]
 pub struct PyLiminalDS {
     inner: Arc<LiminalDS>,
 }
@@ -1195,7 +1195,7 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
 /// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
 /// ```
-#[pyclass(name = "LdsUri")]
+#[pyclass(name = "LdsUri", module = "liminalds")]
 pub struct PyLdsUri {
     inner: LdsUri,
 }
@@ -1335,8 +1335,8 @@ impl PyLdsUri {
 // Module init
 // ---------------------------------------------------------------------------
 
-/// The `liminalds` Python extension module.
-#[pymodule]
+/// The `liminalds._liminalds` native extension module.
+#[pymodule(name = "_liminalds")]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLiminalDS>()?;
     m.add_class::<PyLdsUri>()?;
