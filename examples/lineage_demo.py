@@ -37,8 +37,56 @@
 # %%
 import uuid
 
+import matplotlib.pyplot as plt
+import networkx as nx
+
 import liminalds
 from liminalds.lineage import parents_from, lineage_graph, stale_items
+
+
+# %%
+def draw_lineage(graph, stale_uris=None, title="Lineage Graph"):
+    """Render a lineage graph as a matplotlib figure."""
+    stale_uris = stale_uris or set()
+
+    G = nx.DiGraph()
+    labels = {}
+    for uri, node in graph.items():
+        parsed = liminalds.LdsUri.parse(uri)
+        # Use the last path segment as a short label
+        short = parsed.name.rsplit("/", 1)[-1]
+        labels[uri] = short
+        G.add_node(uri)
+        for child_uri in node["children"]:
+            G.add_edge(uri, child_uri)
+
+    # Assign colours: blue for shared-store roots, green for fresh, red for stale
+    node_colors = []
+    for uri in G.nodes():
+        if uri in stale_uris:
+            node_colors.append("#ff6b6b")  # red — stale
+        elif graph[uri]["parents"] == []:
+            node_colors.append("#74b9ff")  # blue — root / shared store
+        else:
+            node_colors.append("#55efc4")  # green — fresh derived
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    pos = nx.shell_layout(G)
+    nx.draw(
+        G, pos, ax=ax,
+        labels=labels,
+        with_labels=True,
+        node_color=node_colors,
+        node_size=2800,
+        font_size=10,
+        font_weight="bold",
+        arrowsize=20,
+        edgecolors="black",
+        linewidths=1.5,
+    )
+    ax.set_title(title, fontsize=14)
+    plt.tight_layout()
+    plt.show()
 
 # %% [markdown]
 # ## 1. Create stores
@@ -149,6 +197,9 @@ for uri, node in graph.items():
         print(f"    children: {child_names}")
     print()
 
+# %%
+draw_lineage(graph, title="Lineage Graph — all nodes fresh")
+
 # %% [markdown]
 # ## 6. Verify the graph structure
 #
@@ -211,6 +262,10 @@ for entry in stale:
         print(f"    used version: {sp['used_version']}")
         print(f"    latest:       {sp['latest_version']}")
         print()
+
+# %%
+stale_uris = {e["item"] for e in stale}
+draw_lineage(graph, stale_uris=stale_uris, title="Lineage Graph — stale nodes highlighted")
 
 # %% [markdown]
 # Both `features/textual` and `features/statistical` depend on `raw/corpus`,
