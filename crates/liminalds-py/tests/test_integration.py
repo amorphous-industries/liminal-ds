@@ -733,20 +733,22 @@ class TestLineage:
         parent_a = await store_a.put("shared/data", b"a_v1", "binary")
         parent_b = await store_b.put("shared/data", b"b_v1", "binary")
 
-        # Child in store_b depends on parent in store_a
+        # Child depends on BOTH parents (same item name, different stores)
         child = await store_b.put(
             "derived/output",
             b"result",
             "binary",
-            user_metadata={"parents": parents_from(parent_a)},
+            user_metadata={"parents": parents_from(parent_a, parent_b)},
         )
 
         # Update only store_a's "shared/data" — store_b's is unchanged
-        await store_a.put("shared/data", b"a_v2", "binary")
+        parent_a_v2 = await store_a.put("shared/data", b"a_v2", "binary")
 
-        # stale_items must check store_a's versions (not store_b's)
+        # stale_items must treat only store_a's parent as stale
         stale = await stale_items(child["uri"], stores=[store_a, store_b])
         assert len(stale) == 1
+        assert len(stale[0]["stale_parents"]) == 1
         sp = stale[0]["stale_parents"][0]
         assert sp["parent"] == "shared/data"
         assert sp["used_version"] == parent_a["version"]
+        assert sp["latest_version"] == parent_a_v2["version"]
