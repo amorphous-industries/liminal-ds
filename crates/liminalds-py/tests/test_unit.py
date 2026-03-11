@@ -181,3 +181,33 @@ class TestRoundTrip:
         cds = liminalds.datetime_to_lds(original)
         back = liminalds.lds_to_datetime(cds)
         assert back == original
+
+
+# ---------------------------------------------------------------------------
+# LiminalDS.layers property
+# ---------------------------------------------------------------------------
+
+class TestLayers:
+    def test_layers_attribute_exists(self):
+        assert hasattr(liminalds.LiminalDS, "layers")
+
+    @pytest.mark.asyncio
+    async def test_layers_returns_configured_roots(self, monkeypatch):
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "dummy")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+        store = await liminalds.LiminalDS.create(["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"])
+        assert store.layers == ["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"]
+
+    @pytest.mark.asyncio
+    async def test_layers_read_only(self, monkeypatch):
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "dummy")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+        store = await liminalds.LiminalDS.create(["s3://bucket/prefix"])
+        with pytest.raises(AttributeError):
+            store.layers = []
