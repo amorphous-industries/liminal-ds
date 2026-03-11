@@ -36,7 +36,6 @@
 
 # %%
 import uuid
-import json
 
 import liminalds
 from liminalds.lineage import parents_from, lineage_graph, stale_items
@@ -139,7 +138,7 @@ graph = await lineage_graph(training_meta["uri"], stores=all_stores)
 
 print(f"Nodes in graph: {len(graph)}\n")
 for uri, node in graph.items():
-    # Extract just the item name from the URI for readability
+    # Extract the post-bucket path from the URI for readability
     parsed = liminalds.LdsUri.parse(uri)
     print(f"  {parsed.name}")
     if node["parents"]:
