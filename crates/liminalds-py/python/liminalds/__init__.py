@@ -8,6 +8,8 @@ from liminalds._liminalds import (
     datetime_to_lds,
 )
 
+from liminalds import lineage
+
 __all__ = [
     "LiminalDS",
     "LdsUri",
@@ -16,4 +18,5 @@ __all__ = [
     "BinaryAccessor",
     "lds_to_datetime",
     "datetime_to_lds",
+    "lineage",
 ]
