@@ -1,7 +1,5 @@
 """Type stubs for the liminalds._liminalds native extension module."""
 
-from __future__ import annotations
-
 import datetime
 from typing import Any, Literal
 
@@ -15,8 +13,8 @@ LdsTimestampStr = str
 #: Accepted version argument: an LDS timestamp string or a UTC datetime.
 VersionArg = str | datetime.datetime
 
-#: Accepted user_metadata argument: any JSON-serialisable dict.
-UserMetadata = dict[str, Any]
+#: Accepted user_metadata argument: any JSON-serialisable value.
+UserMetadata = Any
 
 #: Valid Arrow compression values.
 Compression = Literal["lz4", "zstd", "none"]
@@ -111,7 +109,9 @@ class LdsUri:
 
     @property
     def prefix(self) -> str | None:
-        """S3 key prefix, or ``None`` for relative/bucket-only URIs."""
+        """S3 key prefix, or ``None`` for relative URIs, bucket-only URIs, or
+        absolute URIs constructed via :meth:`parse` (where the prefix/name
+        boundary is ambiguous until the URI is resolved against a store)."""
         ...
 
     @property
