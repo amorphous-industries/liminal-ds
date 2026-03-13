@@ -97,7 +97,9 @@ Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get
 
 ## Development Workflow
 
-All new work should follow this process:
+All new work should follow this process.
+
+**Prefer small diffs.** Each PR should be a focused, reviewable unit of work. Break larger features into multiple sequential PRs — e.g. Rust core first, then Python bindings, then tests or docs. Smaller PRs are easier to review, less likely to conflict, and safer to merge. If a single PR touches more than ~300 lines across unrelated concerns, consider splitting it.
 
 1. **Create a feature branch** from `main`:
    ```bash
