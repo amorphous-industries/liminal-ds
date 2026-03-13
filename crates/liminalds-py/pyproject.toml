@@ -11,6 +11,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
+    "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
@@ -20,6 +21,10 @@ test = ["pytest", "pytest-asyncio"]
 features = ["pyo3/extension-module"]
 module-name = "liminalds._liminalds"
 python-source = "python"
+include = [
+    { path = "python/liminalds/py.typed", format = "wheel" },
+    { path = "python/liminalds/_liminalds.pyi", format = "wheel" },
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
