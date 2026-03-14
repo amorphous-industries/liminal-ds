@@ -505,11 +505,13 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = concurrency.unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        });
+        let concurrency = concurrency
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .max(1); // guard against concurrency=0
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let mut join_set = tokio::task::JoinSet::new();
@@ -526,17 +528,28 @@ impl LiminalDS {
             });
         }
 
-        let mut indexed: Vec<(usize, Result<(SystemMetadata, usize), LiminalDsError>)> =
-            Vec::with_capacity(items.len());
+        // Pre-allocate output indexed by position; avoids a sort pass.
+        let mut out: Vec<Option<Result<(SystemMetadata, usize), LiminalDsError>>> =
+            (0..items.len()).map(|_| None).collect();
+
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
-                Ok((i, result)) => indexed.push((i, result)),
-                Err(e) => panic!("batch_get_metadata task panicked: {e}"),
+                Ok((i, result)) => out[i] = Some(result),
+                Err(e) => {
+                    // A task panicked or was cancelled. We cannot recover which
+                    // index it was, so fill every unfilled slot with an error
+                    // rather than propagating a panic into the caller.
+                    let msg = e.to_string();
+                    for slot in out.iter_mut().filter(|s| s.is_none()) {
+                        *slot = Some(Err(LiminalDsError::S3(format!("batch task failed: {msg}"))));
+                    }
+                }
             }
         }
 
-        indexed.sort_by_key(|(i, _)| *i);
-        indexed.into_iter().map(|(_, r)| r).collect()
+        out.into_iter()
+            .map(|slot| slot.expect("all result slots filled"))
+            .collect()
     }
 
     // -- Layer accessors ------------------------------------------------------

@@ -972,37 +972,73 @@ impl PyLiminalDS {
         uris: Vec<String>,
         concurrency: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
         let inner = self.inner.clone();
         let layer_roots: Vec<String> =
             inner.layer_roots().iter().map(|s| s.to_string()).collect();
 
-        // Resolve all URIs synchronously up-front. URI-resolution failures
-        // (e.g. malformed URI) surface as a top-level error since they
-        // indicate programmer error. S3-level failures (item not found,
-        // network error) are returned as per-item exception objects.
-        let mut resolved: Vec<(String, Option<LdsTimestamp>)> = Vec::with_capacity(uris.len());
+        // Classify each URI up-front:
+        //   - Malformed URI (parse error) → abort the whole batch immediately.
+        //   - No matching layer (KeyError)  → per-item error stored as a message.
+        //   - Resolved successfully         → queued for S3 fetch.
+        enum Slot {
+            Fetch(String, Option<LdsTimestamp>),
+            LayerMismatch(String),
+        }
+
+        let mut slots: Vec<Slot> = Vec::with_capacity(uris.len());
         for uri_str in &uris {
-            let (name, version) = resolve_uri_inner(uri_str, &layer_roots)?;
-            resolved.push((name, version));
+            match resolve_uri_inner(uri_str, &layer_roots) {
+                Ok((name, version)) => slots.push(Slot::Fetch(name, version)),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => {
+                    slots.push(Slot::LayerMismatch(e.to_string()));
+                }
+                Err(e) => return Err(e), // malformed URI → abort batch
+            }
         }
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let refs: Vec<(&str, Option<LdsTimestamp>)> = resolved
+            // Build the fetch slice from only the Fetch slots, preserving order.
+            let fetch_items: Vec<(String, Option<LdsTimestamp>)> = slots
                 .iter()
-                .map(|(name, version)| (name.as_str(), *version))
+                .filter_map(|s| {
+                    if let Slot::Fetch(name, ver) = s {
+                        Some((name.clone(), *ver))
+                    } else {
+                        None
+                    }
+                })
                 .collect();
-            let results = inner.batch_get_metadata(&refs, concurrency).await;
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+
+            let fetch_results = inner.batch_get_metadata(&refs, concurrency).await;
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for result in results {
-                    match result {
-                        Ok((meta, layer_idx)) => {
-                            let layer = get_layer(&inner, layer_idx)?;
-                            list.append(metadata_to_dict(py, meta, layer)?)?;
+                let mut fetch_iter = fetch_results.into_iter();
+
+                for slot in &slots {
+                    match slot {
+                        Slot::Fetch(_, _) => {
+                            match fetch_iter.next().expect("fetch count matches Fetch slots") {
+                                Ok((meta, layer_idx)) => {
+                                    let layer = get_layer(&inner, layer_idx)?;
+                                    list.append(metadata_to_dict(py, meta, layer)?)?;
+                                }
+                                Err(e) => {
+                                    list.append(map_err(e).into_value(py).into_any())?;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            let err_obj = map_err(e).into_value(py).into_any();
+                        Slot::LayerMismatch(msg) => {
+                            let err_obj =
+                                PyKeyError::new_err(msg.clone()).into_value(py).into_any();
                             list.append(err_obj)?;
                         }
                     }
