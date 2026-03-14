@@ -1,9 +1,12 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::arrow as arrow_codec;
@@ -16,12 +19,14 @@ use crate::object_key::{
 };
 use crate::timestamp::LdsTimestamp;
 use crate::typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};
+use crate::uri::LdsUri;
 
 /// An S3-backed append-only distributed data store.
 ///
 /// A `LiminalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
 /// the last layer. Reads and listings merge all layers, with last-writer-wins
 /// semantics based on LDS timestamp.
+#[derive(Clone)]
 pub struct LiminalDS {
     pub(crate) client: aws_sdk_s3::Client,
     layers: Vec<Layer>,
@@ -488,6 +493,168 @@ impl LiminalDS {
         Ok(())
     }
 
+    /// Resolve a [`LdsUri`] against the store's configured layers.
+    ///
+    /// - **Relative URI**: returns the name and version directly.
+    /// - **Absolute URI**: tries layers sorted by descending prefix length so
+    ///   that more-specific roots are preferred over less-specific ones.
+    ///   Returns `Err` if no layer matches.
+    fn resolve_uri(&self, uri: &LdsUri) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+        if !uri.is_absolute() {
+            return Ok((uri.name.clone(), uri.version));
+        }
+
+        // Sort by descending prefix length so the most-specific root wins.
+        let mut layers: Vec<&Layer> = self.layers.iter().collect();
+        layers.sort_by_key(|l| {
+            Reverse(l.bucket_and_prefix().map_or(0, |(_, p)| p.len()))
+        });
+
+        for layer in layers {
+            let resolved = uri.clone().resolve(layer);
+            if resolved != *uri {
+                return Ok((resolved.name, resolved.version));
+            }
+        }
+
+        Err(LiminalDsError::InvalidLdsUri {
+            value: uri.to_string(),
+            reason: "URI does not match any configured layer".to_string(),
+        })
+    }
+
+    /// Fetches multiple items in parallel, returning raw bytes for each.
+    ///
+    /// Results are in the same order as `uris`. Each element is either
+    /// `Ok((bytes, metadata, layer_idx))` or an `Err`. One failed item does
+    /// not abort the batch.
+    ///
+    /// `concurrency` caps the number of in-flight S3 fetches. Defaults to
+    /// `std::thread::available_parallelism()` (falls back to 4).
+    pub async fn batch_get_raw(
+        &self,
+        uris: &[LdsUri],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
+        let concurrency = concurrency.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
+
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut handles = Vec::with_capacity(uris.len());
+
+        for (i, uri) in uris.iter().enumerate() {
+            let name_version = self.resolve_uri(uri);
+            let sem = semaphore.clone();
+            let store = self.clone();
+            handles.push(tokio::spawn(async move {
+                let result = match name_version {
+                    Err(e) => Err(e),
+                    Ok((name, version)) => {
+                        let _permit = sem.acquire().await.expect("semaphore closed");
+                        store.get(&name, version.as_ref()).await
+                    }
+                };
+                (i, result)
+            }));
+        }
+
+        let mut results: Vec<Option<Result<(Bytes, SystemMetadata, usize), LiminalDsError>>> =
+            (0..uris.len()).map(|_| None).collect();
+        for handle in handles {
+            let (i, result) = handle.await.expect("batch task panicked");
+            results[i] = Some(result);
+        }
+        results.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    /// Fetches multiple Arrow items in parallel, deserializing each to a [`RecordBatch`].
+    ///
+    /// Results are in the same order as `uris`. Errors are per-item.
+    pub async fn batch_get_arrow(
+        &self,
+        uris: &[LdsUri],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
+        let concurrency = concurrency.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
+
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut handles = Vec::with_capacity(uris.len());
+
+        for (i, uri) in uris.iter().enumerate() {
+            let name_version = self.resolve_uri(uri);
+            let sem = semaphore.clone();
+            let store = self.clone();
+            handles.push(tokio::spawn(async move {
+                let result = match name_version {
+                    Err(e) => Err(e),
+                    Ok((name, version)) => {
+                        let _permit = sem.acquire().await.expect("semaphore closed");
+                        store.get_arrow(&name, version.as_ref()).await
+                    }
+                };
+                (i, result)
+            }));
+        }
+
+        let mut results: Vec<Option<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>>> =
+            (0..uris.len()).map(|_| None).collect();
+        for handle in handles {
+            let (i, result) = handle.await.expect("batch task panicked");
+            results[i] = Some(result);
+        }
+        results.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    /// Fetches metadata for multiple items in parallel without downloading data blobs.
+    ///
+    /// Results are in the same order as `uris`. Errors are per-item.
+    /// Makes exactly one S3 GET per item (vs two for the other batch variants).
+    pub async fn batch_get_metadata(
+        &self,
+        uris: &[LdsUri],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
+        let concurrency = concurrency.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
+
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut handles = Vec::with_capacity(uris.len());
+
+        for (i, uri) in uris.iter().enumerate() {
+            let name_version = self.resolve_uri(uri);
+            let sem = semaphore.clone();
+            let store = self.clone();
+            handles.push(tokio::spawn(async move {
+                let result = match name_version {
+                    Err(e) => Err(e),
+                    Ok((name, version)) => {
+                        let _permit = sem.acquire().await.expect("semaphore closed");
+                        store.get_metadata(&name, version.as_ref()).await
+                    }
+                };
+                (i, result)
+            }));
+        }
+
+        let mut results: Vec<Option<Result<(SystemMetadata, usize), LiminalDsError>>> =
+            (0..uris.len()).map(|_| None).collect();
+        for handle in handles {
+            let (i, result) = handle.await.expect("batch task panicked");
+            results[i] = Some(result);
+        }
+        results.into_iter().map(|r| r.unwrap()).collect()
+    }
+
     // -- Layer accessors ------------------------------------------------------
 
     /// Returns a reference to the write layer (last layer).
@@ -594,5 +761,78 @@ mod tests {
     fn layer_roots_empty() {
         let store = LiminalDS::with_client(dummy_client(), vec![]);
         assert!(store.layer_roots().is_empty());
+    }
+
+    // -- resolve_uri tests ------------------------------------------------
+
+    #[test]
+    fn resolve_uri_relative_unversioned() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let uri = LdsUri::relative_unversioned("features/extraction");
+        let (name, version) = store.resolve_uri(&uri).unwrap();
+        assert_eq!(name, "features/extraction");
+        assert!(version.is_none());
+    }
+
+    #[test]
+    fn resolve_uri_relative_versioned() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let ts: crate::timestamp::LdsTimestamp =
+            "LDS20260308.143022.518734Z".parse().unwrap();
+        let uri = LdsUri::relative("features/extraction", &ts);
+        let (name, version) = store.resolve_uri(&uri).unwrap();
+        assert_eq!(name, "features/extraction");
+        assert_eq!(version, Some(ts));
+    }
+
+    #[test]
+    fn resolve_uri_absolute_matching_layer() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let uri: LdsUri = "lds://bucket/prefix/features/extraction".parse().unwrap();
+        let (name, version) = store.resolve_uri(&uri).unwrap();
+        assert_eq!(name, "features/extraction");
+        assert!(version.is_none());
+    }
+
+    #[test]
+    fn resolve_uri_absolute_versioned() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let uri: LdsUri =
+            "lds://bucket/prefix/features/extraction?version=LDS20260308.143022.518734Z"
+                .parse()
+                .unwrap();
+        let (name, version) = store.resolve_uri(&uri).unwrap();
+        assert_eq!(name, "features/extraction");
+        assert!(version.is_some());
+    }
+
+    #[test]
+    fn resolve_uri_absolute_no_match_returns_err() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let uri: LdsUri = "lds://other-bucket/prefix/features/extraction".parse().unwrap();
+        assert!(store.resolve_uri(&uri).is_err());
+    }
+
+    #[test]
+    fn resolve_uri_most_specific_prefix_wins() {
+        let store = LiminalDS::with_client(
+            dummy_client(),
+            vec!["s3://bucket".into(), "s3://bucket/prefix".into()],
+        );
+        let uri: LdsUri = "lds://bucket/prefix/features/extraction".parse().unwrap();
+        let (name, _) = store.resolve_uri(&uri).unwrap();
+        // "s3://bucket/prefix" is more specific; item name should be "features/extraction"
+        assert_eq!(name, "features/extraction");
+    }
+
+    #[test]
+    fn resolve_uri_empty_uris_produces_empty_results() {
+        // batch_get_raw / etc with empty slice returns empty vec without panicking
+        // (pure structural test — no async needed)
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let uris: Vec<LdsUri> = vec![];
+        // Just verify resolve_uri logic handles 0 items via the Vec:
+        let results: Vec<_> = uris.iter().map(|u| store.resolve_uri(u)).collect();
+        assert!(results.is_empty());
     }
 }
