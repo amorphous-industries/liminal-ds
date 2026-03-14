@@ -258,11 +258,14 @@ jobs:
           # Derive base version from the latest semver tag (e.g. v0.3.1 → 0.3.1).
           # This stays accurate automatically after each release — no VERSION file needed.
           BASE_VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
+          # Increment patch so dev wheels sort after the latest release (PEP 440).
+          # e.g. latest tag v0.3.1 → next patch 0.3.2 → 0.3.2.dev42
+          NEXT_PATCH=$(echo "$BASE_VERSION" | awk -F. '{print $1"."$2"."$3+1}')
           # run_number is monotonically increasing and unique per workflow run.
           RUN=${{ github.run_number }}
 
-          # PEP 440 dev version: e.g. 0.3.1.dev42
-          PY_VERSION="${BASE_VERSION}.dev${RUN}"
+          # PEP 440 dev version: e.g. 0.3.2.dev42
+          PY_VERSION="${NEXT_PATCH}.dev${RUN}"
 
           echo "PY_VERSION=${PY_VERSION}" >> "$GITHUB_ENV"
           echo "Prerelease version: ${PY_VERSION}"
@@ -270,9 +273,11 @@ jobs:
           # Only stamp pyproject.toml — maturin uses it for the wheel version.
           # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
           # valid semver, and we don't publish the Rust crates).
-          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
-            crates/liminalds-py/pyproject.toml
+          # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
+          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+          sed "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
+            crates/liminalds-py/pyproject.toml > "$tmp"
+          mv "$tmp" crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped version ---"
           grep '^version' crates/liminalds-py/pyproject.toml
@@ -351,15 +356,17 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "Release version: ${VERSION}"
 
-          # Stamp Cargo.toml files
-          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+          # Stamp Cargo.toml files and pyproject.toml.
+          # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
+          for f in \
             crates/liminalds/Cargo.toml \
-            crates/liminalds-py/Cargo.toml
-
-          # Stamp pyproject.toml
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+            crates/liminalds-py/Cargo.toml \
             crates/liminalds-py/pyproject.toml
+          do
+            tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+            sed "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" "$f" > "$tmp"
+            mv "$tmp" "$f"
+          done
 
           echo "--- Stamped versions ---"
           grep '^version' crates/liminalds/Cargo.toml
