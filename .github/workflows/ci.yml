@@ -270,9 +270,11 @@ jobs:
           # Only stamp pyproject.toml — maturin uses it for the wheel version.
           # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
           # valid semver, and we don't publish the Rust crates).
-          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
-            crates/liminalds-py/pyproject.toml
+          # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
+          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+          sed "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
+            crates/liminalds-py/pyproject.toml > "$tmp"
+          mv "$tmp" crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped version ---"
           grep '^version' crates/liminalds-py/pyproject.toml
@@ -351,15 +353,17 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "Release version: ${VERSION}"
 
-          # Stamp Cargo.toml files
-          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+          # Stamp Cargo.toml files and pyproject.toml.
+          # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
+          for f in \
             crates/liminalds/Cargo.toml \
-            crates/liminalds-py/Cargo.toml
-
-          # Stamp pyproject.toml
-          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+            crates/liminalds-py/Cargo.toml \
             crates/liminalds-py/pyproject.toml
+          do
+            tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+            sed "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" "$f" > "$tmp"
+            mv "$tmp" "$f"
+          done
 
           echo "--- Stamped versions ---"
           grep '^version' crates/liminalds/Cargo.toml
