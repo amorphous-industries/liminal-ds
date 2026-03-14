@@ -7,7 +7,11 @@ on:
   pull_request:
 
 jobs:
-  unit-tests:
+  # ---------------------------------------------------------------------------
+  # Build the wheel once with the fast CI profile; test jobs download and
+  # reuse it instead of each compiling from scratch.
+  # ---------------------------------------------------------------------------
+  build-wheel:
     runs-on: ubuntu-latest
 
     permissions:
@@ -22,7 +26,38 @@ jobs:
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
 
-      - name: Unit tests
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+
+      - name: Build wheel (ci profile)
+        run: pip install maturin && cd crates/liminalds-py && maturin build --profile ci
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: liminalds-wheel
+          path: target/wheels/*.whl
+          retention-days: 1
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    needs: build-wheel
+
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+
+      - name: Rust unit tests
         run: cargo test -p liminalds --lib
 
       - name: Set up Python
@@ -30,15 +65,14 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Install test deps
-        run: pip install maturin pytest pytest-asyncio
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: liminalds-wheel
+          path: wheels/
 
-      - name: Build Python wheel
-        working-directory: crates/liminalds-py
-        run: maturin build --release
-
-      - name: Install Python wheel
-        run: pip install --find-links target/wheels liminalds
+      - name: Install wheel and test deps
+        run: pip install --find-links wheels liminalds pytest pytest-asyncio
 
       - name: Python unit tests
         working-directory: crates/liminalds-py
@@ -46,6 +80,7 @@ jobs:
 
   integration-tests:
     runs-on: ubuntu-latest
+    needs: build-wheel
     # Only run integration tests for pushes to main and PRs from within the same repo
     # (not forks), since they require OIDC credentials to access the S3 test bucket.
     if: >
@@ -83,22 +118,22 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Install test deps
-        run: pip install maturin pytest pytest-asyncio pyarrow pandas
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: liminalds-wheel
+          path: wheels/
 
-      - name: Build Python wheel
-        working-directory: crates/liminalds-py
-        run: maturin build --release
-
-      - name: Install Python wheel
-        run: pip install --find-links target/wheels liminalds
+      - name: Install wheel and test deps
+        run: pip install --find-links wheels liminalds pytest pytest-asyncio pyarrow pandas
 
       - name: Python integration tests
         working-directory: crates/liminalds-py
         run: python -m pytest tests/test_integration.py -v
 
   # ---------------------------------------------------------------------------
-  # Prerelease: publish a dev wheel on every PR (same-repo only)
+  # Prerelease: publish a dev wheel on every PR (same-repo only).
+  # Builds its own wheel with --release since it ships to users.
   # ---------------------------------------------------------------------------
   prerelease:
     runs-on: ubuntu-latest
