@@ -1048,6 +1048,116 @@ impl PyLiminalDS {
         })
     }
 
+    /// Fetch raw bytes for multiple items concurrently.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// ``(bytes, metadata_dict)`` tuple (on success) or an exception object
+    /// (on per-item failure).  A failed item does **not** abort the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_raw(uris, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         data, meta = r
+    ///         print(meta["name"], len(data), "bytes")
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_raw<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        enum Slot {
+            Fetch(String, Option<LdsTimestamp>),
+            LayerMismatch(String),
+        }
+
+        let mut slots: Vec<Slot> = Vec::with_capacity(uris.len());
+        for uri_str in &uris {
+            match resolve_uri_inner(uri_str, &layer_roots) {
+                Ok((name, version)) => slots.push(Slot::Fetch(name, version)),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => {
+                    // Extract the message from the exception value to avoid
+                    // "KeyError: " type prefix that `e.to_string()` includes,
+                    // which would produce a doubled prefix when re-wrapped.
+                    let msg = e
+                        .value(py)
+                        .str()
+                        .ok()
+                        .and_then(|s| s.to_str().ok().map(str::to_string))
+                        .unwrap_or_else(|| "URI does not match any configured layer".to_string());
+                    slots.push(Slot::LayerMismatch(msg));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let fetch_items: Vec<(String, Option<LdsTimestamp>)> = slots
+                .iter()
+                .filter_map(|s| {
+                    if let Slot::Fetch(name, ver) = s {
+                        Some((name.clone(), *ver))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+
+            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                let mut fetch_iter = fetch_results.into_iter();
+
+                for slot in &slots {
+                    match slot {
+                        Slot::Fetch(_, _) => {
+                            match fetch_iter.next().expect("fetch count matches Fetch slots") {
+                                Ok((data, meta, layer_idx)) => {
+                                    let layer = get_layer(&inner, layer_idx)?;
+                                    let py_bytes: Bound<'_, PyAny> =
+                                        PyBytes::new(py, &data).into_any();
+                                    let py_meta: Bound<'_, PyAny> =
+                                        metadata_to_dict(py, meta, layer)?.into_bound(py);
+                                    list.append(PyTuple::new(py, [py_bytes, py_meta])?)?;
+                                }
+                                Err(e) => {
+                                    list.append(map_err(e).into_value(py).into_any())?;
+                                }
+                            }
+                        }
+                        Slot::LayerMismatch(msg) => {
+                            let err_obj =
+                                PyKeyError::new_err(msg.clone()).into_value(py).into_any();
+                            list.append(err_obj)?;
+                        }
+                    }
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
     /// Retrieve `name` as a pyarrow RecordBatch.
     /// Returns `(RecordBatch, metadata_dict)`.
     ///
