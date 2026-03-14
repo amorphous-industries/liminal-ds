@@ -214,9 +214,14 @@ jobs:
   # ---------------------------------------------------------------------------
   # Prerelease: publish a dev wheel on each push to main.
   # Builds its own wheel with --release since it ships to users.
+  # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   prerelease:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
     needs: [rust-unit-tests, python-unit-tests, integration-tests, notebook-tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
@@ -265,7 +270,8 @@ jobs:
           # Only stamp pyproject.toml — maturin uses it for the wheel version.
           # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
           # valid semver, and we don't publish the Rust crates).
-          sed -i "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
+          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
             crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped version ---"
@@ -291,9 +297,14 @@ jobs:
   # ---------------------------------------------------------------------------
   # Release: publish a release wheel when a version tag is pushed.
   # Tags are created via the GitHub "Create a new release" UI.
+  # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   release:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
     needs: [rust-unit-tests, python-unit-tests, integration-tests, notebook-tests]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
 
@@ -341,12 +352,13 @@ jobs:
           echo "Release version: ${VERSION}"
 
           # Stamp Cargo.toml files
-          sed -i "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
             crates/liminalds/Cargo.toml \
             crates/liminalds-py/Cargo.toml
 
           # Stamp pyproject.toml
-          sed -i "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
             crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped versions ---"
