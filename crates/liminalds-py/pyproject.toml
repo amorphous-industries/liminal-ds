@@ -16,7 +16,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-asyncio"]
+test  = ["pytest", "pytest-asyncio"]
+arrow = ["pyarrow>=14.0"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
