@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
@@ -22,6 +23,7 @@ use crate::typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};
 /// A `LiminalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
 /// the last layer. Reads and listings merge all layers, with last-writer-wins
 /// semantics based on LDS timestamp.
+#[derive(Clone)]
 pub struct LiminalDS {
     pub(crate) client: aws_sdk_s3::Client,
     layers: Vec<Layer>,
@@ -486,6 +488,55 @@ impl LiminalDS {
             .map_err(|e| LiminalDsError::S3(e.to_string()))?;
 
         Ok(())
+    }
+
+    // -- Batch API ------------------------------------------------------------
+
+    /// Fetch metadata for multiple items concurrently.
+    ///
+    /// Each element of `items` is `(name, version)`. Results are returned in
+    /// the same order as the input slice. One failed item does not abort the
+    /// batch — its slot holds an `Err`.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// the number of available CPU cores (`std::thread::available_parallelism`).
+    pub async fn batch_get_metadata(
+        &self,
+        items: &[(&str, Option<LdsTimestamp>)],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
+        let concurrency = concurrency.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (i, (name, version)) in items.iter().enumerate() {
+            let sem = semaphore.clone();
+            let store = self.clone();
+            let name = name.to_string();
+            let version = *version;
+
+            join_set.spawn(async move {
+                let _permit = sem.acquire().await.unwrap();
+                (i, store.get_metadata(&name, version.as_ref()).await)
+            });
+        }
+
+        let mut indexed: Vec<(usize, Result<(SystemMetadata, usize), LiminalDsError>)> =
+            Vec::with_capacity(items.len());
+        while let Some(join_result) = join_set.join_next().await {
+            match join_result {
+                Ok((i, result)) => indexed.push((i, result)),
+                Err(e) => panic!("batch_get_metadata task panicked: {e}"),
+            }
+        }
+
+        indexed.sort_by_key(|(i, _)| *i);
+        indexed.into_iter().map(|(_, r)| r).collect()
     }
 
     // -- Layer accessors ------------------------------------------------------

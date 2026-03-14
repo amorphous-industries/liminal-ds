@@ -947,6 +947,71 @@ impl PyLiminalDS {
         })
     }
 
+    /// Fetch metadata for multiple items concurrently without downloading data blobs.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// metadata dict (on success) or an exception object (on per-item failure).
+    /// A failed item does **not** abort the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_metadata(uris, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         print(r["name"], r["version"])
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        // Resolve all URIs synchronously up-front. URI-resolution failures
+        // (e.g. malformed URI) surface as a top-level error since they
+        // indicate programmer error. S3-level failures (item not found,
+        // network error) are returned as per-item exception objects.
+        let mut resolved: Vec<(String, Option<LdsTimestamp>)> = Vec::with_capacity(uris.len());
+        for uri_str in &uris {
+            let (name, version) = resolve_uri_inner(uri_str, &layer_roots)?;
+            resolved.push((name, version));
+        }
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let refs: Vec<(&str, Option<LdsTimestamp>)> = resolved
+                .iter()
+                .map(|(name, version)| (name.as_str(), *version))
+                .collect();
+            let results = inner.batch_get_metadata(&refs, concurrency).await;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for result in results {
+                    match result {
+                        Ok((meta, layer_idx)) => {
+                            let layer = get_layer(&inner, layer_idx)?;
+                            list.append(metadata_to_dict(py, meta, layer)?)?;
+                        }
+                        Err(e) => {
+                            let err_obj = map_err(e).into_value(py).into_any();
+                            list.append(err_obj)?;
+                        }
+                    }
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
     /// Retrieve `name` as a pyarrow RecordBatch.
     /// Returns `(RecordBatch, metadata_dict)`.
     ///

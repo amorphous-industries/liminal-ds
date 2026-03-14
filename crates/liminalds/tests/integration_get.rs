@@ -282,3 +282,169 @@ async fn test_get_metadata_respects_deletion() {
         result
     );
 }
+
+// ---------------------------------------------------------------------------
+// batch_get_metadata
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_all_found() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let meta_a = store
+        .put(
+            "batch/a",
+            Bytes::from_static(b"aaa"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::json!({"key": "a"}),
+        )
+        .await
+        .expect("put a should succeed");
+
+    let meta_b = store
+        .put(
+            "batch/b",
+            Bytes::from_static(b"bbb"),
+            ContentType::Json,
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put b should succeed");
+
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("batch/a", None),
+        ("batch/b", None),
+    ];
+    let results = store.batch_get_metadata(items, None).await;
+
+    assert_eq!(results.len(), 2, "should have one result per input");
+
+    let (got_a, _) = results[0].as_ref().expect("batch/a should succeed");
+    assert_eq!(got_a.name, "batch/a");
+    assert_eq!(got_a.version, meta_a.version);
+    assert_eq!(got_a.user_metadata, serde_json::json!({"key": "a"}));
+
+    let (got_b, _) = results[1].as_ref().expect("batch/b should succeed");
+    assert_eq!(got_b.name, "batch/b");
+    assert_eq!(got_b.version, meta_b.version);
+    assert!(matches!(got_b.content_type, ContentType::Json));
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_partial_failure() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let meta = store
+        .put(
+            "batch/exists",
+            Bytes::from_static(b"data"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("batch/exists", None),
+        ("batch/missing", None),
+        ("batch/also-missing", None),
+    ];
+    let results = store.batch_get_metadata(items, None).await;
+
+    assert_eq!(results.len(), 3);
+    assert!(results[0].is_ok(), "existing item should succeed");
+    assert_eq!(results[0].as_ref().unwrap().0.version, meta.version);
+    assert!(
+        matches!(results[1], Err(LiminalDsError::ItemNotFound { .. })),
+        "missing item should be ItemNotFound, got: {:?}",
+        results[1]
+    );
+    assert!(
+        matches!(results[2], Err(LiminalDsError::ItemNotFound { .. })),
+        "missing item should be ItemNotFound, got: {:?}",
+        results[2]
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_ordering_preserved() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    // Write N items; verify results come back in the same order as input.
+    let n = 10usize;
+    let mut expected_versions = Vec::new();
+    for i in 0..n {
+        let meta = store
+            .put(
+                &format!("batch/item{i:02}"),
+                Bytes::from(format!("data-{i}")),
+                ContentType::Binary { mime_type: "application/octet-stream".into() },
+                serde_json::Value::Null,
+            )
+            .await
+            .expect("put should succeed");
+        expected_versions.push(meta.version);
+    }
+
+    let names: Vec<String> = (0..n).map(|i| format!("batch/item{i:02}")).collect();
+    let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
+        names.iter().map(|name| (name.as_str(), None)).collect();
+
+    let results = store.batch_get_metadata(&items, Some(4)).await;
+
+    assert_eq!(results.len(), n);
+    for (i, result) in results.iter().enumerate() {
+        let (meta, _) = result.as_ref().expect("each item should be found");
+        assert_eq!(meta.name, names[i], "name at position {i} should match");
+        assert_eq!(meta.version, expected_versions[i], "version at position {i} should match");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_versioned_uri() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let v1 = store
+        .put(
+            "batch/versioned",
+            Bytes::from_static(b"v1"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("first put should succeed");
+
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    store
+        .put(
+            "batch/versioned",
+            Bytes::from_static(b"v2"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("second put should succeed");
+
+    // Fetch both: pinned to v1, and latest (v2).
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("batch/versioned", Some(v1.version)),
+        ("batch/versioned", None),
+    ];
+    let results = store.batch_get_metadata(items, None).await;
+
+    assert_eq!(results.len(), 2);
+    let (got_v1, _) = results[0].as_ref().expect("pinned version should succeed");
+    assert_eq!(got_v1.version, v1.version, "first result should be v1");
+
+    let (got_latest, _) = results[1].as_ref().expect("latest should succeed");
+    assert_ne!(got_latest.version, v1.version, "second result should be v2 (latest)");
+}
