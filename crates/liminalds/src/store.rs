@@ -559,46 +559,59 @@ impl LiminalDS {
     /// batch — its slot holds an `Err`.
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64. Values of `Some(0)` are silently clamped to 1.
+    /// 64. Panics if `concurrency` is `Some(0)`.
     pub async fn batch_get_raw(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = concurrency.unwrap_or(64).max(1);
+        if items.is_empty() {
+            return vec![];
+        }
+
+        let concurrency = match concurrency {
+            Some(0) => panic!("`concurrency` must be >= 1, got 0"),
+            Some(c) => c,
+            None => 64,
+        };
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // and layers is a small Vec of lightweight Layer structs.
         let store = Arc::new(self.clone());
-        let mut join_set = tokio::task::JoinSet::new();
 
-        for (i, (name, version)) in items.iter().enumerate() {
+        // Spawn all tasks upfront. Using Vec<JoinHandle> instead of JoinSet
+        // preserves the task index when a task panics — a JoinError carries no
+        // return value, so the outer Vec position is the only attribution we
+        // have for the panicking slot.
+        let mut handles = Vec::with_capacity(items.len());
+        for (name, version) in items.iter() {
             let sem = semaphore.clone();
             let store = store.clone();
             let name = name.to_string();
             let version = *version;
 
-            join_set.spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let _permit = sem
                     .acquire()
                     .await
                     .expect("batch_get_raw semaphore closed unexpectedly");
-                (i, store.get(&name, version.as_ref()).await)
-            });
+                store.get(&name, version.as_ref()).await
+            }));
         }
 
+        // Collect results in spawn order. All tasks are already running; awaiting
+        // in sequence only affects when we observe the result, not concurrency.
+        // Safety: every handle is awaited exactly once, so every slot is filled —
+        // either from a successful result or from the panic-attribution Err branch.
         let mut out: Vec<Option<Result<(Bytes, SystemMetadata, usize), LiminalDsError>>> =
             (0..items.len()).map(|_| None).collect();
 
-        while let Some(join_result) = join_set.join_next().await {
-            match join_result {
-                Ok((i, result)) => out[i] = Some(result),
-                Err(e) => {
-                    let msg = e.to_string();
-                    for slot in out.iter_mut().filter(|s| s.is_none()) {
-                        *slot = Some(Err(LiminalDsError::S3(format!("batch task failed: {msg}"))));
-                    }
-                }
-            }
+        for (i, handle) in handles.into_iter().enumerate() {
+            out[i] = Some(match handle.await {
+                Ok(result) => result,
+                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+            });
         }
 
         out.into_iter()
