@@ -568,15 +568,15 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
-        if items.is_empty() {
-            return vec![];
-        }
-
         let concurrency = match concurrency {
             Some(0) => panic!("`concurrency` must be >= 1, got 0"),
             Some(c) => c,
             None => 64,
         };
+
+        if items.is_empty() {
+            return vec![];
+        }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
@@ -629,15 +629,15 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
-        if items.is_empty() {
-            return vec![];
-        }
-
         let concurrency = match concurrency {
             Some(0) => panic!("`concurrency` must be >= 1, got 0"),
             Some(c) => c,
             None => 64,
         };
+
+        if items.is_empty() {
+            return vec![];
+        }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
