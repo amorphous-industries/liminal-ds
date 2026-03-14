@@ -552,6 +552,70 @@ impl LiminalDS {
             .collect()
     }
 
+    /// Fetch Arrow RecordBatches for multiple items concurrently.
+    ///
+    /// Each element of `items` is `(name, version)`. Results are returned in
+    /// the same order as the input slice. One failed item does not abort the
+    /// batch — its slot holds an `Err`.
+    ///
+    /// Returns `UnsupportedContentType` for any item whose stored content type
+    /// is not Arrow.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// 64. Panics if `concurrency` is `Some(0)`.
+    pub async fn batch_get_arrow(
+        &self,
+        items: &[(&str, Option<LdsTimestamp>)],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
+        if items.is_empty() {
+            return vec![];
+        }
+
+        let concurrency = match concurrency {
+            Some(0) => panic!("`concurrency` must be >= 1, got 0"),
+            Some(c) => c,
+            None => 64,
+        };
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // and layers is a small Vec of lightweight Layer structs.
+        let store = Arc::new(self.clone());
+
+        let mut handles = Vec::with_capacity(items.len());
+        for (name, version) in items.iter() {
+            let sem = semaphore.clone();
+            let store = store.clone();
+            let name = name.to_string();
+            let version = *version;
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_get_arrow semaphore closed unexpectedly");
+                store.get_arrow(&name, version.as_ref()).await
+            }));
+        }
+
+        // Collect results in spawn order; all tasks run concurrently.
+        // Safety: every handle is awaited exactly once, so every slot is filled.
+        let mut out: Vec<Option<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>>> =
+            (0..items.len()).map(|_| None).collect();
+
+        for (i, handle) in handles.into_iter().enumerate() {
+            out[i] = Some(match handle.await {
+                Ok(result) => result,
+                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+            });
+        }
+
+        out.into_iter()
+            .map(|slot| slot.expect("all result slots filled"))
+            .collect()
+    }
+
     /// Fetch raw bytes for multiple items concurrently.
     ///
     /// Each element of `items` is `(name, version)`. Results are returned in

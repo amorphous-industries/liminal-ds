@@ -952,3 +952,110 @@ class TestBatchGetRaw:
         assert got["content_type"] == meta["content_type"]
         assert got["user_metadata"] == {"src": "test"}
         assert "uri" in got
+
+
+# ---------------------------------------------------------------------------
+# batch_get_arrow
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+class TestBatchGetArrow:
+    async def test_all_found_returns_tuples(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        meta_a = await store.put_arrow("arrow/a", batch)
+        meta_b = await store.put_arrow("arrow/b", batch)
+
+        results = await store.batch_get_arrow([meta_a["uri"], meta_b["uri"]])
+
+        assert len(results) == 2
+
+        got_a, dict_a = results[0]
+        assert isinstance(got_a, pa.RecordBatch)
+        assert got_a.equals(batch)
+        assert dict_a["name"] == "arrow/a"
+        assert dict_a["version"] == meta_a["version"]
+
+        got_b, dict_b = results[1]
+        assert got_b.equals(batch)
+        assert dict_b["name"] == "arrow/b"
+        assert dict_b["version"] == meta_b["version"]
+
+    async def test_partial_failure_returns_exception_object(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        meta = await store.put_arrow("arrow/exists", batch)
+
+        results = await store.batch_get_arrow([meta["uri"], "arrow/missing"])
+
+        assert len(results) == 2
+        got, meta_dict = results[0]
+        assert got.equals(batch)
+        assert meta_dict["version"] == meta["version"]
+        assert isinstance(results[1], Exception), "missing item should be an exception object"
+
+    async def test_ordering_preserved(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        n = 5
+        metas = []
+        for i in range(n):
+            m = await store.put_arrow(f"arrow/order{i:02d}", batch)
+            metas.append(m)
+
+        uris = [m["uri"] for m in metas]
+        results = await store.batch_get_arrow(uris)
+
+        assert len(results) == n
+        for i, result in enumerate(results):
+            got, meta_dict = result
+            assert isinstance(got, pa.RecordBatch), f"position {i} should be a RecordBatch"
+            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
+            assert meta_dict["name"] == f"arrow/order{i:02d}", f"name at position {i} should match"
+
+    async def test_versioned_uri_pinned(self, store):
+        batch_v1 = pa.record_batch({"col": [1]})
+        batch_v2 = pa.record_batch({"col": [2]})
+        v1 = await store.put_arrow("arrow/ver", batch_v1)
+        v2 = await store.put_arrow("arrow/ver", batch_v2)
+
+        results = await store.batch_get_arrow([v1["uri"], v2["uri"]])
+
+        assert len(results) == 2
+        got_v1, dict_v1 = results[0]
+        assert got_v1.equals(batch_v1)
+        assert dict_v1["version"] == v1["version"]
+
+        got_v2, dict_v2 = results[1]
+        assert got_v2.equals(batch_v2)
+        assert dict_v2["version"] == v2["version"]
+
+    async def test_empty_batch_returns_empty_list(self, store):
+        results = await store.batch_get_arrow([])
+        assert results == []
+
+    async def test_concurrency_kwarg_accepted(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        meta = await store.put_arrow("arrow/conc", batch)
+        results = await store.batch_get_arrow([meta["uri"]], concurrency=5)
+        assert len(results) == 1
+        got, _ = results[0]
+        assert got.equals(batch)
+
+    async def test_relative_uri_accepted(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        meta = await store.put_arrow("arrow/rel", batch)
+        versioned_rel = f"arrow/rel?version={meta['version']}"
+
+        results = await store.batch_get_arrow([versioned_rel])
+        assert len(results) == 1
+        got, meta_dict = results[0]
+        assert got.equals(batch)
+        assert meta_dict["version"] == meta["version"]
+
+    async def test_wrong_content_type_returns_exception(self, store):
+        await store.put("arrow/binary-item", b"not arrow data", "binary")
+
+        results = await store.batch_get_arrow(["arrow/binary-item"])
+
+        assert len(results) == 1
+        assert isinstance(results[0], Exception), (
+            "binary item fetched via batch_get_arrow should return an exception"
+        )

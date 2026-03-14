@@ -618,3 +618,138 @@ async fn test_batch_get_metadata_versioned_uri() {
     let (got_latest, _) = results[1].as_ref().expect("latest should succeed");
     assert_ne!(got_latest.version, v1.version, "second result should be v2 (latest)");
 }
+
+// ---------------------------------------------------------------------------
+// batch_get_arrow
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_arrow_all_found() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+
+    let meta_a = store
+        .put_arrow("arrow/a", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow a should succeed");
+
+    let meta_b = store
+        .put_arrow("arrow/b", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow b should succeed");
+
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("arrow/a", None),
+        ("arrow/b", None),
+    ];
+    let results = store.batch_get_arrow(items, None).await;
+
+    assert_eq!(results.len(), 2);
+
+    let (got_a, sys_meta_a, _) = results[0].as_ref().expect("arrow/a should succeed");
+    assert_eq!(*got_a, batch, "arrow/a data should match sample_batch");
+    assert_eq!(sys_meta_a.version, meta_a.version);
+
+    let (got_b, sys_meta_b, _) = results[1].as_ref().expect("arrow/b should succeed");
+    assert_eq!(*got_b, batch, "arrow/b data should match sample_batch");
+    assert_eq!(sys_meta_b.version, meta_b.version);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_arrow_partial_failure() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+
+    let meta = store
+        .put_arrow("arrow/exists", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .await
+        .expect("put_arrow should succeed");
+
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("arrow/exists", None),
+        ("arrow/missing", None),
+    ];
+    let results = store.batch_get_arrow(items, None).await;
+
+    assert_eq!(results.len(), 2);
+    let (_, sys_meta, _) = results[0].as_ref().expect("existing item should succeed");
+    assert_eq!(sys_meta.version, meta.version);
+
+    assert!(
+        matches!(results[1], Err(LiminalDsError::ItemNotFound { .. })),
+        "missing item should be ItemNotFound, got: {:?}",
+        results[1]
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_arrow_ordering_preserved() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let batch = sample_batch();
+    let n = 5usize;
+    let mut expected_versions = Vec::new();
+
+    for i in 0..n {
+        let meta = store
+            .put_arrow(
+                &format!("arrow/item{i:02}"),
+                &batch,
+                ArrowCompression::Lz4,
+                serde_json::Value::Null,
+            )
+            .await
+            .expect("put_arrow should succeed");
+        expected_versions.push(meta.version);
+    }
+
+    let names: Vec<String> = (0..n).map(|i| format!("arrow/item{i:02}")).collect();
+    let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
+        names.iter().map(|name| (name.as_str(), None)).collect();
+
+    let results = store.batch_get_arrow(&items, Some(4)).await;
+
+    assert_eq!(results.len(), n);
+    for (i, result) in results.iter().enumerate() {
+        let (_, sys_meta, _) = result.as_ref().expect("each item should be found");
+        assert_eq!(sys_meta.name, names[i], "name at position {i} should match");
+        assert_eq!(sys_meta.version, expected_versions[i], "version at position {i} should match");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_arrow_wrong_content_type() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "arrow/binary-item",
+            Bytes::from_static(b"not arrow data"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+        ("arrow/binary-item", None),
+    ];
+    let results = store.batch_get_arrow(items, None).await;
+
+    assert_eq!(results.len(), 1);
+    assert!(
+        matches!(results[0], Err(LiminalDsError::UnsupportedContentType { .. })),
+        "binary item fetched via batch_get_arrow should return UnsupportedContentType, got: {:?}",
+        results[0]
+    );
+}
