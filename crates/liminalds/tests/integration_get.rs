@@ -422,7 +422,7 @@ async fn test_batch_get_metadata_versioned_uri() {
         .await
         .expect("first put should succeed");
 
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
     store
         .put(

@@ -499,26 +499,24 @@ impl LiminalDS {
     /// batch — its slot holds an `Err`.
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// the number of available CPU cores (`std::thread::available_parallelism`).
+    /// 64 — `get_metadata` is I/O-bound (S3 GET), so a value far above the
+    /// CPU core count is appropriate. Must be >= 1.
     pub async fn batch_get_metadata(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = concurrency
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-            })
-            .max(1); // guard against concurrency=0
+        let concurrency = concurrency.unwrap_or(64).max(1); // guard against concurrency=0
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        // One Arc clone before the loop; each task gets a cheap bump, not a
+        // full Vec<Layer> clone.
+        let store = Arc::new(self.clone());
         let mut join_set = tokio::task::JoinSet::new();
 
         for (i, (name, version)) in items.iter().enumerate() {
             let sem = semaphore.clone();
-            let store = self.clone();
+            let store = store.clone();
             let name = name.to_string();
             let version = *version;
 
@@ -537,8 +535,10 @@ impl LiminalDS {
                 Ok((i, result)) => out[i] = Some(result),
                 Err(e) => {
                     // A task panicked or was cancelled. We cannot recover which
-                    // index it was, so fill every unfilled slot with an error
-                    // rather than propagating a panic into the caller.
+                    // index it was, so fill every currently-empty slot with an
+                    // error. Tasks that complete successfully after this will
+                    // overwrite their own slots with real results, so only the
+                    // truly-lost slot keeps the error.
                     let msg = e.to_string();
                     for slot in out.iter_mut().filter(|s| s.is_none()) {
                         *slot = Some(Err(LiminalDsError::S3(format!("batch task failed: {msg}"))));
