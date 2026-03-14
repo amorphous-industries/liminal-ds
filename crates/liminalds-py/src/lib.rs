@@ -1216,6 +1216,78 @@ impl PyLiminalDS {
         })
     }
 
+    /// Fetch and deserialize JSON items concurrently.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// ``(object, metadata_dict)`` tuple (on success) or an exception object
+    /// (on per-item failure).  Items whose stored content type is not JSON
+    /// produce a per-item ``ValueError``.  A failed item does **not** abort
+    /// the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_json(uris, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         obj, meta = r
+    ///         print(meta["name"], obj)
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_json<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
+        let fetch_items = fetch_items_from_slots(&slots);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
+
+            Python::attach(|py| {
+                assemble_batch_list(py, &slots, fetch_results, |py, (data, meta, layer_idx)| {
+                    // Verify content type is JSON
+                    match &meta.content_type {
+                        ContentType::Json => {}
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "expected json content type, got {:?}",
+                                other
+                            )));
+                        }
+                    }
+
+                    let value: serde_json::Value = serde_json::from_slice(&data)
+                        .map_err(|e| PyValueError::new_err(format!("JSON decode error: {e}")))?;
+                    let py_obj = json_to_py(py, &value)?;
+
+                    let layer = get_layer(&inner, layer_idx)?;
+                    let py_meta: Bound<'_, PyAny> =
+                        metadata_to_dict(py, meta, layer)?.into_bound(py);
+                    PyTuple::new(py, [py_obj, py_meta]).map(|t| t.into_any())
+                })
+            })
+        })
+    }
+
     /// Retrieve `name` as a pyarrow RecordBatch.
     /// Returns `(RecordBatch, metadata_dict)`.
     ///
