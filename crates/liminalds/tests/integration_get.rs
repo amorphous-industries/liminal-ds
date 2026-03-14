@@ -208,3 +208,75 @@ async fn test_get_raw_feather_bytes() {
     let decoded = liminalds::arrow::decode(&data).expect("manual decode should succeed");
     assert_eq!(decoded, batch);
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_get_metadata_fields_match_put() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let put_meta = store
+        .put(
+            "meta/item",
+            Bytes::from_static(b"payload"),
+            ContentType::Binary {
+                mime_type: "application/octet-stream".into(),
+            },
+            serde_json::json!({"source": "test"}),
+        )
+        .await
+        .expect("put should succeed");
+
+    let (meta, layer_idx) = store
+        .get_metadata("meta/item", None)
+        .await
+        .expect("get_metadata should succeed");
+
+    assert_eq!(meta.name, put_meta.name);
+    assert_eq!(meta.version, put_meta.version);
+    assert_eq!(meta.size, put_meta.size);
+    assert_eq!(meta.id, put_meta.id);
+    assert_eq!(layer_idx, 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_get_metadata_not_found() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let result = store.get_metadata("nonexistent/item", None).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_get_metadata_respects_deletion() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "sensor",
+            Bytes::from_static(b"data"),
+            ContentType::Binary {
+                mime_type: "application/octet-stream".into(),
+            },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store.delete("sensor").await.expect("delete should succeed");
+
+    let result = store.get_metadata("sensor", None).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound after deletion, got: {:?}",
+        result
+    );
+}

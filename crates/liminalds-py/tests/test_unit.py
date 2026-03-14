@@ -11,6 +11,7 @@ import pytest
 import liminalds
 from liminalds import LdsUri
 from liminalds.lineage import parents_from, _parse_layer_root, _resolve_store
+from liminalds._liminalds import _resolve_uri
 
 
 # ---------------------------------------------------------------------------
@@ -337,3 +338,47 @@ class TestResolveStore:
         )
         assert result_store is store_b
         assert item_name == "item"
+
+
+# ---------------------------------------------------------------------------
+# _resolve_uri
+# ---------------------------------------------------------------------------
+
+class TestResolveUri:
+    VERSION = "LDS20260308.143022.518734Z"
+
+    def test_relative_unversioned(self):
+        name, version = _resolve_uri("features/extraction", ["s3://my-bucket/prefix"])
+        assert name == "features/extraction"
+        assert version is None
+
+    def test_relative_versioned(self):
+        name, version = _resolve_uri(
+            f"features/extraction?version={self.VERSION}",
+            ["s3://my-bucket/prefix"],
+        )
+        assert name == "features/extraction"
+        assert version == self.VERSION
+
+    def test_absolute_strips_prefix(self):
+        name, version = _resolve_uri(
+            f"lds://my-bucket/prefix/features/extraction?version={self.VERSION}",
+            ["s3://my-bucket/prefix"],
+        )
+        assert name == "features/extraction"
+        assert version == self.VERSION
+
+    def test_absolute_no_prefix(self):
+        name, version = _resolve_uri(
+            f"lds://my-bucket/features/extraction?version={self.VERSION}",
+            ["s3://my-bucket"],
+        )
+        assert name == "features/extraction"
+        assert version == self.VERSION
+
+    def test_unmatched_layer_raises(self):
+        with pytest.raises(KeyError):
+            _resolve_uri(
+                f"lds://other-bucket/prefix/features/extraction?version={self.VERSION}",
+                ["s3://my-bucket/prefix"],
+            )

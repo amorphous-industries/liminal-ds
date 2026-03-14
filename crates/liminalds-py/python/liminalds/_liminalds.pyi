@@ -332,6 +332,18 @@ class LiminalDS:
         """Retrieve *name* as raw bytes. Returns ``(bytes, metadata_dict)``."""
         ...
 
+    async def get_metadata(self, uri: str) -> MetadataDict:
+        """Fetch metadata for *uri* without downloading the data blob.
+
+        *uri* may be a relative URI (``"name"`` or ``"name?version=..."``) or
+        an absolute ``lds://`` URI.  Absolute URIs are resolved against the
+        store's configured layers to strip the layer prefix.
+
+        Returns a metadata dict identical in shape to the one returned by
+        :meth:`get`.  Raises ``KeyError`` if the item is not found.
+        """
+        ...
+
     async def get_arrow(
         self,
         name: str,
@@ -402,4 +414,12 @@ def lds_to_datetime(cds: str) -> datetime.datetime:
 
 def datetime_to_lds(dt: datetime.datetime) -> str:
     """Convert a timezone-aware ``datetime.datetime`` to a LDS timestamp string."""
+    ...
+
+def _resolve_uri(uri: str, layer_roots: list[str]) -> tuple[str, str | None]:
+    """Resolve a URI string against a list of S3 layer root URLs.
+
+    Returns ``(item_name, version_str_or_None)``.
+    Raises ``KeyError`` if an absolute URI does not match any layer root.
+    """
     ...
