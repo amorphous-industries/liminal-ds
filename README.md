@@ -325,6 +325,20 @@ cd crates/liminalds-py
 maturin develop
 ```
 
+### Notebooks
+
+Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them:
+
+```bash
+pip install liminalds[arrow] jupytext nbconvert ipykernel pandas matplotlib networkx
+python -m ipykernel install --user --name python3
+
+# Execute a notebook
+jupytext --to notebook --execute notebooks/batch_api.py
+```
+
+The `batch_api.py` notebook requires the `[arrow]` extra (pyarrow). The `lineage_demo.py` notebook only needs the base package plus `matplotlib` and `networkx`.
+
 ### Integration Tests
 
 Integration tests require a real S3 bucket named `test-liminal-ds` and are marked with `#[ignore]` (Rust) so they must be run explicitly:
