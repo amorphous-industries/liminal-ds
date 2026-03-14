@@ -752,3 +752,97 @@ class TestLineage:
         assert sp["parent"] == "shared/data"
         assert sp["used_version"] == parent_a["version"]
         assert sp["latest_version"] == parent_a_v2["version"]
+
+
+# ---------------------------------------------------------------------------
+# batch_get_metadata
+# ---------------------------------------------------------------------------
+
+class TestBatchGetMetadata:
+    async def test_all_found_returns_dicts(self, store):
+        meta_a = await store.put("batch/a", b"aaa", "binary")
+        meta_b = await store.put("batch/b", b"{}", "json")
+
+        results = await store.batch_get_metadata([meta_a["uri"], meta_b["uri"]])
+
+        assert len(results) == 2
+        assert isinstance(results[0], dict)
+        assert isinstance(results[1], dict)
+        assert results[0]["name"] == "batch/a"
+        assert results[0]["version"] == meta_a["version"]
+        assert results[1]["name"] == "batch/b"
+        assert results[1]["version"] == meta_b["version"]
+
+    async def test_partial_failure_returns_exception_object(self, store):
+        meta = await store.put("batch/exists", b"data", "binary")
+
+        results = await store.batch_get_metadata([meta["uri"], "batch/missing"])
+
+        assert len(results) == 2
+        assert isinstance(results[0], dict), "found item should be a dict"
+        assert results[0]["version"] == meta["version"]
+        assert isinstance(results[1], Exception), "missing item should be an exception object"
+
+    async def test_ordering_preserved(self, store):
+        n = 8
+        metas = []
+        for i in range(n):
+            m = await store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary")
+            metas.append(m)
+
+        uris = [m["uri"] for m in metas]
+        results = await store.batch_get_metadata(uris)
+
+        assert len(results) == n
+        for i, result in enumerate(results):
+            assert isinstance(result, dict), f"position {i} should be a dict"
+            assert result["version"] == metas[i]["version"], f"version at position {i} should match"
+
+    async def test_metadata_fields_match_put(self, store):
+        meta = await store.put(
+            "batch/fields",
+            b"payload",
+            "binary",
+            user_metadata={"source": "test", "count": 42},
+        )
+
+        results = await store.batch_get_metadata([meta["uri"]])
+
+        got = results[0]
+        assert isinstance(got, dict)
+        assert got["name"] == meta["name"]
+        assert got["version"] == meta["version"]
+        assert got["size"] == meta["size"]
+        assert got["id"] == meta["id"]
+        assert got["content_type"] == meta["content_type"]
+        assert got["user_metadata"] == {"source": "test", "count": 42}
+        assert "uri" in got
+
+    async def test_versioned_uri_pinned(self, store):
+        v1 = await store.put("batch/ver", b"v1", "binary")
+        v2 = await store.put("batch/ver", b"v2", "binary")
+
+        results = await store.batch_get_metadata([v1["uri"], v2["uri"]])
+
+        assert len(results) == 2
+        assert results[0]["version"] == v1["version"]
+        assert results[1]["version"] == v2["version"]
+
+    async def test_empty_batch_returns_empty_list(self, store):
+        results = await store.batch_get_metadata([])
+        assert results == []
+
+    async def test_concurrency_kwarg_accepted(self, store):
+        meta = await store.put("batch/conc", b"data", "binary")
+        results = await store.batch_get_metadata([meta["uri"]], concurrency=5)
+        assert len(results) == 1
+        assert isinstance(results[0], dict)
+
+    async def test_relative_uri_accepted(self, store):
+        meta = await store.put("batch/rel", b"data", "binary")
+        versioned_rel = f"batch/rel?version={meta['version']}"
+
+        results = await store.batch_get_metadata([versioned_rel])
+        assert len(results) == 1
+        assert isinstance(results[0], dict)
+        assert results[0]["version"] == meta["version"]
