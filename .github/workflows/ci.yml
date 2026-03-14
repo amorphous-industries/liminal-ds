@@ -204,10 +204,12 @@ jobs:
 
       - name: Execute notebooks
         run: |
+          tmp=$(mktemp --suffix=.ipynb)
           for f in notebooks/*.py; do
             echo "--- executing $f ---"
-            jupytext --to notebook --execute "$f" --output /dev/null
+            jupytext --to notebook --execute "$f" --output "$tmp"
           done
+          rm -f "$tmp"
 
   # ---------------------------------------------------------------------------
   # Prerelease: publish a dev wheel on each push to main.
