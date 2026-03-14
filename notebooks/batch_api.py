@@ -144,8 +144,8 @@ print("=" * 50)
 # %%
 t0 = time.perf_counter()
 sequential_raw_results = []
-for uri in uris:
-    result = await store.get(uri)
+for m in metas:
+    result = await store.get(m["name"], m["version"])
     sequential_raw_results.append(result)
 sequential_raw_elapsed = time.perf_counter() - t0
 
