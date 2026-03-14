@@ -191,8 +191,9 @@ fn lazy_import<'py>(
 /// Resolve a URI string to `(item_name, version)` against a set of layer roots.
 ///
 /// - **Relative URI**: returns the name and version directly.
-/// - **Absolute URI**: tries each layer root in order via `LdsUri::resolve`.
-///   Returns the bare item name (prefix stripped) for the first matching layer.
+/// - **Absolute URI**: tries layers sorted by descending prefix length so that
+///   more-specific roots (e.g. `s3://bucket/prefix`) are preferred over
+///   less-specific ones (e.g. `s3://bucket`) when both would match.
 ///   Returns `PyKeyError` if no layer matches.
 fn resolve_uri_inner(
     uri_str: &str,
@@ -205,7 +206,14 @@ fn resolve_uri_inner(
         return Ok((uri.name, uri.version));
     }
 
-    for root in layer_roots {
+    // Sort by descending prefix length so the most-specific root wins.
+    let mut roots: Vec<&String> = layer_roots.iter().collect();
+    roots.sort_by_key(|r| {
+        let layer = Layer::new((*r).clone());
+        std::cmp::Reverse(layer.bucket_and_prefix().map_or(0, |(_, p)| p.len()))
+    });
+
+    for root in roots {
         let layer = Layer::new(root.clone());
         let resolved = uri.clone().resolve(&layer);
         if resolved.prefix.is_some() {

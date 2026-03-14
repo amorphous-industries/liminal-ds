@@ -236,6 +236,8 @@ async fn test_get_metadata_fields_match_put() {
     assert_eq!(meta.version, put_meta.version);
     assert_eq!(meta.size, put_meta.size);
     assert_eq!(meta.id, put_meta.id);
+    assert_eq!(meta.content_type, put_meta.content_type);
+    assert_eq!(meta.user_metadata, put_meta.user_metadata);
     assert_eq!(layer_idx, 0);
 }
 

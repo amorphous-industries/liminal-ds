@@ -157,8 +157,9 @@ impl LiminalDS {
     /// Fetch metadata for a single item without downloading the data blob.
     ///
     /// Scans all layers with last-writer-wins semantics (identical to `get()`).
-    /// Returns `(SystemMetadata, layer_idx)`. Makes **1 S3 call** (the
-    /// object-index fetch) vs **2 for `get()`**.
+    /// Returns `(SystemMetadata, layer_idx)`. Saves exactly one S3 GET vs
+    /// `get()` by skipping the data-blob fetch. When `version` is `None` the
+    /// same `ListObjectsV2` calls are still required to find the latest version.
     ///
     /// `get()` delegates to this method and then fetches the data blob.
     pub async fn get_metadata(
@@ -197,55 +198,13 @@ impl LiminalDS {
             let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                let (bucket, key_prefix) = match layer.bucket_and_prefix() {
-                    Some(bp) => bp,
-                    None => continue,
-                };
-                let bucket = bucket.to_string();
-                let key_prefix = key_prefix.to_string();
-                let full_prefix = layer.full_key(&prefix);
-
-                let mut continuation_token: Option<String> = None;
-                loop {
-                    let mut req = self
-                        .client
-                        .list_objects_v2()
-                        .bucket(&bucket)
-                        .prefix(&full_prefix);
-                    if let Some(ref token) = continuation_token {
-                        req = req.continuation_token(token);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| LiminalDsError::S3(e.to_string()))?;
-
-                    for obj in resp.contents() {
-                        if let Some(key) = obj.key() {
-                            // Strip the layer key prefix to get the relative key.
-                            let rel = if key_prefix.is_empty() {
-                                key.to_string()
-                            } else {
-                                key.strip_prefix(&format!("{key_prefix}/"))
-                                    .unwrap_or(key)
-                                    .to_string()
-                            };
-                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                                let ts = match &parsed {
-                                    ParsedObjectKey::Version { version, .. } => *version,
-                                    ParsedObjectKey::Deletion { version, .. } => *version,
-                                };
-                                all_entries.push((ts, layer_idx, parsed));
-                            }
-                        }
-                    }
-
-                    if resp.is_truncated().unwrap_or(false) {
-                        continuation_token =
-                            resp.next_continuation_token().map(|s| s.to_string());
-                    } else {
-                        break;
-                    }
+                let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+                for parsed in parsed_keys {
+                    let ts = match &parsed {
+                        ParsedObjectKey::Version { version, .. } => *version,
+                        ParsedObjectKey::Deletion { version, .. } => *version,
+                    };
+                    all_entries.push((ts, layer_idx, parsed));
                 }
             }
 
@@ -255,9 +214,12 @@ impl LiminalDS {
                 });
             }
 
-            // Last-writer-wins: entry with the highest LdsTimestamp wins.
-            let (_, layer_idx, winning) =
-                all_entries.into_iter().max_by_key(|(ts, _, _)| *ts).unwrap();
+            // Last-writer-wins: highest timestamp wins; ties broken by layer_idx
+            // so the last (highest-index) layer takes precedence.
+            let (_, layer_idx, winning) = all_entries
+                .into_iter()
+                .max_by_key(|(ts, layer_idx, _)| (*ts, *layer_idx))
+                .unwrap();
 
             match winning {
                 ParsedObjectKey::Deletion { .. } => Err(LiminalDsError::ItemNotFound {
