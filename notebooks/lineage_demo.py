@@ -60,13 +60,13 @@ def draw_lineage(graph, stale_uris=None, title="Lineage Graph"):
         for child_uri in node["children"]:
             G.add_edge(uri, child_uri)
 
-    # Assign colours: blue for shared-store roots, green for fresh, red for stale
+    # Assign colours: blue for root nodes (no parents), green for fresh derived, red for stale
     node_colors = []
     for uri in G.nodes():
         if uri in stale_uris:
             node_colors.append("#ff6b6b")  # red — stale
         elif graph[uri]["parents"] == []:
-            node_colors.append("#74b9ff")  # blue — root / shared store
+            node_colors.append("#74b9ff")  # blue — root (no parents)
         else:
             node_colors.append("#55efc4")  # green — fresh derived
 
