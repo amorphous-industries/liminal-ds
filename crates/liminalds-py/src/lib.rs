@@ -216,7 +216,7 @@ fn resolve_uri_inner(
     for root in roots {
         let layer = Layer::new(root.clone());
         let resolved = uri.clone().resolve(&layer);
-        if resolved.prefix.is_some() {
+        if resolved != uri {
             return Ok((resolved.name, resolved.version));
         }
     }
