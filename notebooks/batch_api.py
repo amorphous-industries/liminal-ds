@@ -14,6 +14,8 @@
 # %% [markdown]
 # # Batch API Benchmark
 #
+# **Install:** `pip install liminalds[arrow]` (the `[arrow]` extra pulls in pyarrow)
+#
 # This notebook benchmarks the `batch_get_metadata` API against sequential
 # single-item calls, showing how concurrency reduces wall-clock time for
 # multi-item reads.

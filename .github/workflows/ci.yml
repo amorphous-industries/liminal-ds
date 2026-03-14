@@ -156,7 +156,7 @@ jobs:
           path: target/wheels/
 
       - name: Install wheel and test deps
-        run: pip install --find-links target/wheels liminalds pytest pytest-asyncio pyarrow pandas
+        run: pip install --find-links target/wheels 'liminalds[arrow]' pytest pytest-asyncio pandas
 
       - name: Python integration tests
         working-directory: crates/liminalds-py
@@ -198,8 +198,8 @@ jobs:
 
       - name: Install wheel and notebook deps
         run: |
-          pip install --find-links target/wheels liminalds \
-            jupytext nbconvert ipykernel pyarrow pandas matplotlib networkx
+          pip install --find-links target/wheels 'liminalds[arrow]' \
+            jupytext nbconvert ipykernel pandas matplotlib networkx
           python -m ipykernel install --user --name python3 --display-name "Python 3"
 
       - name: Execute notebooks
