@@ -552,6 +552,57 @@ impl LiminalDS {
             .collect()
     }
 
+    /// Fetch raw bytes for multiple items concurrently.
+    ///
+    /// Each element of `items` is `(name, version)`. Results are returned in
+    /// the same order as the input slice. One failed item does not abort the
+    /// batch — its slot holds an `Err`.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// 64. Must be >= 1.
+    pub async fn batch_get_raw(
+        &self,
+        items: &[(&str, Option<LdsTimestamp>)],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
+        let concurrency = concurrency.unwrap_or(64).max(1);
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let store = Arc::new(self.clone());
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (i, (name, version)) in items.iter().enumerate() {
+            let sem = semaphore.clone();
+            let store = store.clone();
+            let name = name.to_string();
+            let version = *version;
+
+            join_set.spawn(async move {
+                let _permit = sem.acquire().await.unwrap();
+                (i, store.get(&name, version.as_ref()).await)
+            });
+        }
+
+        let mut out: Vec<Option<Result<(Bytes, SystemMetadata, usize), LiminalDsError>>> =
+            (0..items.len()).map(|_| None).collect();
+
+        while let Some(join_result) = join_set.join_next().await {
+            match join_result {
+                Ok((i, result)) => out[i] = Some(result),
+                Err(e) => {
+                    let msg = e.to_string();
+                    for slot in out.iter_mut().filter(|s| s.is_none()) {
+                        *slot = Some(Err(LiminalDsError::S3(format!("batch task failed: {msg}"))));
+                    }
+                }
+            }
+        }
+
+        out.into_iter()
+            .map(|slot| slot.expect("all result slots filled"))
+            .collect()
+    }
+
     // -- Layer accessors ------------------------------------------------------
 
     /// Returns a reference to the write layer (last layer).

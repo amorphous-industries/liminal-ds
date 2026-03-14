@@ -124,3 +124,79 @@ print(f"  Sequential:  {sequential_elapsed:.3f}s  ({sequential_elapsed/N_ITEMS*1
 print(f"  Batch:       {batch_elapsed:.3f}s  ({batch_elapsed/N_ITEMS*1000:.1f} ms/item)")
 print(f"  Speedup:     {speedup:.1f}x")
 print("=" * 50)
+
+# %% [markdown]
+# ## Section 2a — Raw Fetch Benchmark
+#
+# `batch_get_raw` downloads both the `objects/` index key **and** the `data/`
+# blob for each item (2 S3 GETs per item), returning `(bytes, metadata_dict)`
+# pairs.  All fetches run concurrently inside Rust/tokio.
+#
+# **Benchmark setup:**
+# - Reuse the N=50 binary items written in Section 1
+# - Time sequential `get` (one call per item, no concurrency)
+# - Time `batch_get_raw` (all items, default concurrency)
+# - Report wall-clock speedup and verify data correctness
+
+# %% [markdown]
+# ### Sequential baseline: N individual `get` calls
+
+# %%
+t0 = time.perf_counter()
+sequential_raw_results = []
+for uri in uris:
+    result = await store.get(uri)
+    sequential_raw_results.append(result)
+sequential_raw_elapsed = time.perf_counter() - t0
+
+print(f"Sequential get ({N_ITEMS} calls): {sequential_raw_elapsed:.3f}s")
+
+# %% [markdown]
+# ### Batch: single `batch_get_raw` call
+
+# %%
+t0 = time.perf_counter()
+batch_raw_results = await store.batch_get_raw(uris)
+batch_raw_elapsed = time.perf_counter() - t0
+
+print(f"Batch get_raw ({N_ITEMS} items):  {batch_raw_elapsed:.3f}s")
+
+# %% [markdown]
+# ### Speedup
+
+# %%
+raw_speedup = sequential_raw_elapsed / batch_raw_elapsed
+print(f"Speedup: {raw_speedup:.1f}x")
+
+# %% [markdown]
+# ### Verify correctness
+#
+# Every batch result should be a `(bytes, dict)` tuple matching the
+# sequentially-fetched data.
+
+# %%
+raw_errors = [r for r in batch_raw_results if isinstance(r, Exception)]
+assert raw_errors == [], f"Expected no errors, got: {raw_errors}"
+
+for i, ((seq_data, seq_meta), batch_r) in enumerate(
+    zip(sequential_raw_results, batch_raw_results)
+):
+    batch_data, batch_meta = batch_r
+    assert seq_data == batch_data, f"Data mismatch at position {i}"
+    assert seq_meta["version"] == batch_meta["version"], (
+        f"Version mismatch at position {i}: {seq_meta['version']} != {batch_meta['version']}"
+    )
+
+print(f"All {N_ITEMS} results match. Data and metadata fields verified.")
+
+# %% [markdown]
+# ### Summary
+
+# %%
+print()
+print("=" * 50)
+print(f"  Items:       {N_ITEMS}")
+print(f"  Sequential:  {sequential_raw_elapsed:.3f}s  ({sequential_raw_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(f"  Batch:       {batch_raw_elapsed:.3f}s  ({batch_raw_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(f"  Speedup:     {raw_speedup:.1f}x")
+print("=" * 50)
