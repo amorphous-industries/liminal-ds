@@ -26,6 +26,9 @@ fn map_err(e: LiminalDsError) -> PyErr {
         LiminalDsError::InvalidLdsTimestamp { value, reason } => {
             PyValueError::new_err(format!("Invalid LDS timestamp '{value}': {reason}"))
         }
+        LiminalDsError::UnsupportedContentType { content_type } => {
+            PyValueError::new_err(format!("Unsupported content type: '{content_type}'"))
+        }
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }
@@ -333,6 +336,105 @@ fn recordbatch_to_py<'py>(
         .call_method0("combine_chunks")?
         .call_method0("to_batches")?
         .call_method1("__getitem__", (0i64,))
+}
+
+// ---------------------------------------------------------------------------
+// Batch URI resolution helpers
+// ---------------------------------------------------------------------------
+
+/// A resolved URI slot for the batch API.
+///
+/// - `Fetch` — the URI was resolved to a `(name, version)` pair; ready to fetch.
+/// - `LayerMismatch` — the URI was absolute but matched no configured layer;
+///   stored as a preformatted message to surface as a per-item `KeyError`.
+enum BatchSlot {
+    Fetch(String, Option<LdsTimestamp>),
+    LayerMismatch(String),
+}
+
+/// Resolve each URI string into a `BatchSlot`.
+///
+/// Aborts the entire batch (returns `Err`) for malformed URIs.  Layer-mismatch
+/// errors are recorded per-slot so callers can surface them as per-item errors.
+fn resolve_batch_uris(
+    py: Python<'_>,
+    uris: &[String],
+    layer_roots: &[String],
+) -> PyResult<Vec<BatchSlot>> {
+    let mut slots = Vec::with_capacity(uris.len());
+    for uri_str in uris {
+        match resolve_uri_inner(uri_str, layer_roots) {
+            Ok((name, version)) => slots.push(BatchSlot::Fetch(name, version)),
+            Err(e) if e.is_instance_of::<PyKeyError>(py) => {
+                // Extract the bare message string — `e.to_string()` would
+                // include the "KeyError: " type prefix, doubling it when the
+                // slot is later re-wrapped in PyKeyError::new_err.
+                let msg = e
+                    .value(py)
+                    .str()
+                    .ok()
+                    .and_then(|s| s.to_str().ok().map(str::to_string))
+                    .unwrap_or_else(|| "URI does not match any configured layer".to_string());
+                slots.push(BatchSlot::LayerMismatch(msg));
+            }
+            Err(e) => return Err(e), // malformed URI → abort entire batch
+        }
+    }
+    Ok(slots)
+}
+
+/// Collect the `(name, version)` pairs from Fetch slots, in order.
+///
+/// The returned `Vec` has exactly as many elements as there are `Fetch` slots
+/// in `slots`.  The `refs` slice built from it can be passed directly to the
+/// Rust core batch methods.
+fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsTimestamp>)> {
+    slots
+        .iter()
+        .filter_map(|s| {
+            if let BatchSlot::Fetch(name, ver) = s {
+                Some((name.clone(), *ver))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Stitch per-slot results into a Python list.
+///
+/// `results` must contain exactly as many elements as there are `Fetch` slots
+/// in `slots` (in the same order).  For each slot:
+/// - `Fetch` → pop the next result from `results`; on `Ok`, call `to_py` to
+///   produce the Python object; on `Err`, convert via `map_err` and append the
+///   exception object.
+/// - `LayerMismatch` → append a `KeyError` with the stored message.
+fn assemble_batch_list<T, F>(
+    py: Python<'_>,
+    slots: &[BatchSlot],
+    results: Vec<Result<T, LiminalDsError>>,
+    to_py: F,
+) -> PyResult<Py<PyAny>>
+where
+    F: Fn(Python<'_>, T) -> PyResult<Bound<'_, PyAny>>,
+{
+    let list = PyList::empty(py);
+    let mut fetch_iter = results.into_iter();
+
+    for slot in slots {
+        match slot {
+            BatchSlot::Fetch(_, _) => {
+                match fetch_iter.next().expect("fetch count matches Fetch slots") {
+                    Ok(item) => list.append(to_py(py, item)?)?,
+                    Err(e) => list.append(map_err(e).into_value(py).into_any())?,
+                }
+            }
+            BatchSlot::LayerMismatch(msg) => {
+                list.append(PyKeyError::new_err(msg.clone()).into_value(py).into_any())?;
+            }
+        }
+    }
+    Ok(list.into_any().unbind())
 }
 
 // ---------------------------------------------------------------------------
@@ -982,68 +1084,20 @@ impl PyLiminalDS {
         let layer_roots: Vec<String> =
             inner.layer_roots().iter().map(|s| s.to_string()).collect();
 
-        // Classify each URI up-front:
-        //   - Malformed URI (parse error) → abort the whole batch immediately.
-        //   - No matching layer (KeyError)  → per-item error stored as a message.
-        //   - Resolved successfully         → queued for S3 fetch.
-        enum Slot {
-            Fetch(String, Option<LdsTimestamp>),
-            LayerMismatch(String),
-        }
-
-        let mut slots: Vec<Slot> = Vec::with_capacity(uris.len());
-        for uri_str in &uris {
-            match resolve_uri_inner(uri_str, &layer_roots) {
-                Ok((name, version)) => slots.push(Slot::Fetch(name, version)),
-                Err(e) if e.is_instance_of::<PyKeyError>(py) => {
-                    slots.push(Slot::LayerMismatch(e.to_string()));
-                }
-                Err(e) => return Err(e), // malformed URI → abort batch
-            }
-        }
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Build the fetch slice from only the Fetch slots, preserving order.
-            let fetch_items: Vec<(String, Option<LdsTimestamp>)> = slots
-                .iter()
-                .filter_map(|s| {
-                    if let Slot::Fetch(name, ver) = s {
-                        Some((name.clone(), *ver))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let fetch_items = fetch_items_from_slots(&slots);
             let refs: Vec<(&str, Option<LdsTimestamp>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
 
             let fetch_results = inner.batch_get_metadata(&refs, concurrency).await;
 
-            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let list = PyList::empty(py);
-                let mut fetch_iter = fetch_results.into_iter();
-
-                for slot in &slots {
-                    match slot {
-                        Slot::Fetch(_, _) => {
-                            match fetch_iter.next().expect("fetch count matches Fetch slots") {
-                                Ok((meta, layer_idx)) => {
-                                    let layer = get_layer(&inner, layer_idx)?;
-                                    list.append(metadata_to_dict(py, meta, layer)?)?;
-                                }
-                                Err(e) => {
-                                    list.append(map_err(e).into_value(py).into_any())?;
-                                }
-                            }
-                        }
-                        Slot::LayerMismatch(msg) => {
-                            let err_obj =
-                                PyKeyError::new_err(msg.clone()).into_value(py).into_any();
-                            list.append(err_obj)?;
-                        }
-                    }
-                }
-                Ok(list.into_any().unbind())
+            Python::attach(|py| {
+                assemble_batch_list(py, &slots, fetch_results, |py, (meta, layer_idx)| {
+                    let layer = get_layer(&inner, layer_idx)?;
+                    metadata_to_dict(py, meta, layer).map(|d| d.into_bound(py))
+                })
             })
         })
     }
@@ -1084,76 +1138,80 @@ impl PyLiminalDS {
         let layer_roots: Vec<String> =
             inner.layer_roots().iter().map(|s| s.to_string()).collect();
 
-        enum Slot {
-            Fetch(String, Option<LdsTimestamp>),
-            LayerMismatch(String),
-        }
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
+        let fetch_items = fetch_items_from_slots(&slots);
 
-        let mut slots: Vec<Slot> = Vec::with_capacity(uris.len());
-        for uri_str in &uris {
-            match resolve_uri_inner(uri_str, &layer_roots) {
-                Ok((name, version)) => slots.push(Slot::Fetch(name, version)),
-                Err(e) if e.is_instance_of::<PyKeyError>(py) => {
-                    // Extract the message from the exception value to avoid
-                    // "KeyError: " type prefix that `e.to_string()` includes,
-                    // which would produce a doubled prefix when re-wrapped.
-                    let msg = e
-                        .value(py)
-                        .str()
-                        .ok()
-                        .and_then(|s| s.to_str().ok().map(str::to_string))
-                        .unwrap_or_else(|| "URI does not match any configured layer".to_string());
-                    slots.push(Slot::LayerMismatch(msg));
-                }
-                Err(e) => return Err(e),
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
+
+            Python::attach(|py| {
+                assemble_batch_list(py, &slots, fetch_results, |py, (data, meta, layer_idx)| {
+                    let layer = get_layer(&inner, layer_idx)?;
+                    let py_bytes: Bound<'_, PyAny> = PyBytes::new(py, &data).into_any();
+                    let py_meta: Bound<'_, PyAny> =
+                        metadata_to_dict(py, meta, layer)?.into_bound(py);
+                    PyTuple::new(py, [py_bytes, py_meta]).map(|t| t.into_any())
+                })
+            })
+        })
+    }
+
+    /// Fetch Arrow RecordBatches for multiple items concurrently.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// ``(pyarrow.RecordBatch, metadata_dict)`` tuple (on success) or an
+    /// exception object (on per-item failure).  Items whose stored content type
+    /// is not Arrow produce a per-item ``ValueError``.  A failed item does
+    /// **not** abort the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_arrow(uris, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         batch, meta = r
+    ///         print(meta["name"], batch.num_rows, "rows")
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
             }
         }
 
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
+        let fetch_items = fetch_items_from_slots(&slots);
+
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let fetch_items: Vec<(String, Option<LdsTimestamp>)> = slots
-                .iter()
-                .filter_map(|s| {
-                    if let Slot::Fetch(name, ver) = s {
-                        Some((name.clone(), *ver))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
             let refs: Vec<(&str, Option<LdsTimestamp>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let fetch_results = inner.batch_get_arrow(&refs, concurrency).await;
 
-            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
-
-            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let list = PyList::empty(py);
-                let mut fetch_iter = fetch_results.into_iter();
-
-                for slot in &slots {
-                    match slot {
-                        Slot::Fetch(_, _) => {
-                            match fetch_iter.next().expect("fetch count matches Fetch slots") {
-                                Ok((data, meta, layer_idx)) => {
-                                    let layer = get_layer(&inner, layer_idx)?;
-                                    let py_bytes: Bound<'_, PyAny> =
-                                        PyBytes::new(py, &data).into_any();
-                                    let py_meta: Bound<'_, PyAny> =
-                                        metadata_to_dict(py, meta, layer)?.into_bound(py);
-                                    list.append(PyTuple::new(py, [py_bytes, py_meta])?)?;
-                                }
-                                Err(e) => {
-                                    list.append(map_err(e).into_value(py).into_any())?;
-                                }
-                            }
-                        }
-                        Slot::LayerMismatch(msg) => {
-                            let err_obj =
-                                PyKeyError::new_err(msg.clone()).into_value(py).into_any();
-                            list.append(err_obj)?;
-                        }
-                    }
-                }
-                Ok(list.into_any().unbind())
+            Python::attach(|py| {
+                assemble_batch_list(py, &slots, fetch_results, |py, (batch, meta, layer_idx)| {
+                    let layer = get_layer(&inner, layer_idx)?;
+                    let py_batch = recordbatch_to_py(py, batch)?;
+                    let py_meta: Bound<'_, PyAny> =
+                        metadata_to_dict(py, meta, layer)?.into_bound(py);
+                    PyTuple::new(py, [py_batch, py_meta]).map(|t| t.into_any())
+                })
             })
         })
     }
