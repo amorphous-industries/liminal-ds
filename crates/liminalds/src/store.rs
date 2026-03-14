@@ -506,50 +506,43 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = concurrency.unwrap_or(64).max(1); // guard against concurrency=0
+        let concurrency = concurrency.unwrap_or(64);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
+
+        if items.is_empty() {
+            return vec![];
+        }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        // One Arc clone before the loop; each task gets a cheap bump, not a
-        // full Vec<Layer> clone.
+        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // and layers is a small Vec of lightweight Layer structs.
         let store = Arc::new(self.clone());
-        let mut join_set = tokio::task::JoinSet::new();
 
-        for (i, (name, version)) in items.iter().enumerate() {
+        let mut handles = Vec::with_capacity(items.len());
+        for (name, version) in items.iter() {
             let sem = semaphore.clone();
             let store = store.clone();
             let name = name.to_string();
             let version = *version;
 
-            join_set.spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
-                (i, store.get_metadata(&name, version.as_ref()).await)
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_get_metadata semaphore closed unexpectedly");
+                store.get_metadata(&name, version.as_ref()).await
+            }));
+        }
+
+        // Collect results in spawn order; all tasks run concurrently.
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            out.push(match handle.await {
+                Ok(result) => result,
+                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-
-        // Pre-allocate output indexed by position; avoids a sort pass.
-        let mut out: Vec<Option<Result<(SystemMetadata, usize), LiminalDsError>>> =
-            (0..items.len()).map(|_| None).collect();
-
-        while let Some(join_result) = join_set.join_next().await {
-            match join_result {
-                Ok((i, result)) => out[i] = Some(result),
-                Err(e) => {
-                    // A task panicked or was cancelled. We cannot recover which
-                    // index it was, so fill every currently-empty slot with an
-                    // error. Tasks that complete successfully after this will
-                    // overwrite their own slots with real results, so only the
-                    // truly-lost slot keeps the error.
-                    let msg = e.to_string();
-                    for slot in out.iter_mut().filter(|s| s.is_none()) {
-                        *slot = Some(Err(LiminalDsError::S3(format!("batch task failed: {msg}"))));
-                    }
-                }
-            }
-        }
-
-        out.into_iter()
-            .map(|slot| slot.expect("all result slots filled"))
-            .collect()
+        out
     }
 
     /// Fetch Arrow RecordBatches for multiple items concurrently.
@@ -568,11 +561,8 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = match concurrency {
-            Some(0) => panic!("`concurrency` must be >= 1, got 0"),
-            Some(c) => c,
-            None => 64,
-        };
+        let concurrency = concurrency.unwrap_or(64);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
         if items.is_empty() {
             return vec![];
@@ -600,20 +590,14 @@ impl LiminalDS {
         }
 
         // Collect results in spawn order; all tasks run concurrently.
-        // Safety: every handle is awaited exactly once, so every slot is filled.
-        let mut out: Vec<Option<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>>> =
-            (0..items.len()).map(|_| None).collect();
-
-        for (i, handle) in handles.into_iter().enumerate() {
-            out[i] = Some(match handle.await {
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            out.push(match handle.await {
                 Ok(result) => result,
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-
-        out.into_iter()
-            .map(|slot| slot.expect("all result slots filled"))
-            .collect()
+        out
     }
 
     /// Fetch raw bytes for multiple items concurrently.
@@ -629,11 +613,8 @@ impl LiminalDS {
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
-        let concurrency = match concurrency {
-            Some(0) => panic!("`concurrency` must be >= 1, got 0"),
-            Some(c) => c,
-            None => 64,
-        };
+        let concurrency = concurrency.unwrap_or(64);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
         if items.is_empty() {
             return vec![];
@@ -645,9 +626,8 @@ impl LiminalDS {
         let store = Arc::new(self.clone());
 
         // Spawn all tasks upfront. Using Vec<JoinHandle> instead of JoinSet
-        // preserves the task index when a task panics — a JoinError carries no
-        // return value, so the outer Vec position is the only attribution we
-        // have for the panicking slot.
+        // preserves spawn order — awaiting handles sequentially collects results
+        // in input order without index tracking.
         let mut handles = Vec::with_capacity(items.len());
         for (name, version) in items.iter() {
             let sem = semaphore.clone();
@@ -664,23 +644,15 @@ impl LiminalDS {
             }));
         }
 
-        // Collect results in spawn order. All tasks are already running; awaiting
-        // in sequence only affects when we observe the result, not concurrency.
-        // Safety: every handle is awaited exactly once, so every slot is filled —
-        // either from a successful result or from the panic-attribution Err branch.
-        let mut out: Vec<Option<Result<(Bytes, SystemMetadata, usize), LiminalDsError>>> =
-            (0..items.len()).map(|_| None).collect();
-
-        for (i, handle) in handles.into_iter().enumerate() {
-            out[i] = Some(match handle.await {
+        // Collect results in spawn order; all tasks run concurrently.
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            out.push(match handle.await {
                 Ok(result) => result,
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-
-        out.into_iter()
-            .map(|slot| slot.expect("all result slots filled"))
-            .collect()
+        out
     }
 
     // -- Layer accessors ------------------------------------------------------

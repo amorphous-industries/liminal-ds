@@ -283,7 +283,7 @@ for i, ((seq_batch, seq_meta), batch_r) in enumerate(
     zip(sequential_arrow_results, batch_arrow_results)
 ):
     batch_rb, batch_meta = batch_r
-    assert seq_batch.num_rows == batch_rb.num_rows, f"Row count mismatch at position {i}"
+    assert seq_batch.equals(batch_rb), f"Data mismatch at position {i}"
     assert seq_meta["version"] == batch_meta["version"], (
         f"Version mismatch at position {i}"
     )

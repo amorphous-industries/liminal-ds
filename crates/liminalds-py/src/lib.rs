@@ -1167,7 +1167,7 @@ impl PyLiminalDS {
     /// Returns a list of the same length as `uris`.  Each element is either a
     /// ``(pyarrow.RecordBatch, metadata_dict)`` tuple (on success) or an
     /// exception object (on per-item failure).  Items whose stored content type
-    /// is not Arrow produce a per-item ``RuntimeError``.  A failed item does
+    /// is not Arrow produce a per-item ``ValueError``.  A failed item does
     /// **not** abort the batch.
     ///
     /// ```python
