@@ -425,7 +425,10 @@ where
         match slot {
             BatchSlot::Fetch(_, _) => {
                 match fetch_iter.next().expect("fetch count matches Fetch slots") {
-                    Ok(item) => list.append(to_py(py, item)?)?,
+                    Ok(item) => match to_py(py, item) {
+                        Ok(val) => list.append(val)?,
+                        Err(e) => list.append(e.into_value(py).into_any())?,
+                    },
                     Err(e) => list.append(map_err(e).into_value(py).into_any())?,
                 }
             }
