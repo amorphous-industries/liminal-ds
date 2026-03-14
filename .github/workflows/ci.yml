@@ -226,6 +226,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
         with:
@@ -248,11 +250,13 @@ jobs:
 
       - name: Stamp prerelease version
         run: |
-          BASE_VERSION=$(cat VERSION | tr -d '[:space:]')
+          # Derive base version from the latest semver tag (e.g. v0.3.1 → 0.3.1).
+          # This stays accurate automatically after each release — no VERSION file needed.
+          BASE_VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
           # run_number is monotonically increasing and unique per workflow run.
           RUN=${{ github.run_number }}
 
-          # PEP 440 dev version: e.g. 0.2.0.dev42
+          # PEP 440 dev version: e.g. 0.3.1.dev42
           PY_VERSION="${BASE_VERSION}.dev${RUN}"
 
           echo "PY_VERSION=${PY_VERSION}" >> "$GITHUB_ENV"
@@ -331,17 +335,10 @@ jobs:
 
       - name: Stamp release version
         run: |
-          # Extract version from the git tag (e.g. v0.3.0 → 0.3.0)
+          # Extract version from the git tag (e.g. v0.3.1 → 0.3.1)
           VERSION="${GITHUB_REF_NAME#v}"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "Release version: ${VERSION}"
-
-          # Verify tag matches VERSION file
-          FILE_VERSION=$(cat VERSION | tr -d '[:space:]')
-          if [ "${VERSION}" != "${FILE_VERSION}" ]; then
-            echo "::error::Tag version (${VERSION}) does not match VERSION file (${FILE_VERSION})"
-            exit 1
-          fi
 
           # Stamp Cargo.toml files
           sed -i "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
