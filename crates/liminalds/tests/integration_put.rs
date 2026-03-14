@@ -15,7 +15,7 @@ fn test_root() -> String {
 
 /// Fetch raw bytes from S3 using a fresh client (bypasses LiminalDS internals).
 async fn fetch_s3_bytes(bucket: &str, key: &str) -> Bytes {
-    let config = aws_config::from_env().load().await;
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
     let client = aws_sdk_s3::Client::new(&config);
     let resp = client
         .get_object()
@@ -33,7 +33,7 @@ async fn fetch_s3_bytes(bucket: &str, key: &str) -> Bytes {
 
 /// Check that an object exists in S3 (HEAD request).
 async fn s3_object_exists(bucket: &str, key: &str) -> bool {
-    let config = aws_config::from_env().load().await;
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
     let client = aws_sdk_s3::Client::new(&config);
     client
         .head_object()

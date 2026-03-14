@@ -34,7 +34,7 @@ impl LiminalDS {
     ///
     /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let config = aws_config::from_env().load().await;
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
         let client = aws_sdk_s3::Client::new(&config);
         Ok(Self::with_client(client, layers))
     }
