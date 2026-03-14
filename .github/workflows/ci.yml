@@ -269,8 +269,8 @@ jobs:
           # Only stamp pyproject.toml — maturin uses it for the wheel version.
           # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
           # valid semver, and we don't publish the Rust crates).
-          # perl -i is portable across Linux and macOS (sed -i differs).
-          perl -i -pe "s/^version = \"0\.0\.0\".*\$/version = \"${PY_VERSION}\"/" \
+          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
             crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped version ---"
@@ -350,13 +350,13 @@ jobs:
           echo "Release version: ${VERSION}"
 
           # Stamp Cargo.toml files
-          # perl -i is portable across Linux and macOS (sed -i differs).
-          perl -i -pe "s/^version = \"0\.0\.0\".*\$/version = \"${VERSION}\"/" \
+          # sed -i requires a suffix on macOS; use '' which is a no-op on both.
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
             crates/liminalds/Cargo.toml \
             crates/liminalds-py/Cargo.toml
 
           # Stamp pyproject.toml
-          perl -i -pe "s/^version = \"0\.0\.0\".*\$/version = \"${VERSION}\"/" \
+          sed -i'' "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" \
             crates/liminalds-py/pyproject.toml
 
           echo "--- Stamped versions ---"
