@@ -154,16 +154,19 @@ impl LiminalDS {
             .map_err(|e| LiminalDsError::S3(e.to_string()))
     }
 
-    /// Retrieves a specific version of `name`, or the latest version if
-    /// `version` is `None`.
+    /// Fetch metadata for a single item without downloading the data blob.
     ///
-    /// Returns the raw data bytes, the associated `SystemMetadata`, and the
-    /// index of the layer the item was found on.
-    pub async fn get(
+    /// Scans all layers with last-writer-wins semantics (identical to `get()`).
+    /// Returns `(SystemMetadata, layer_idx)`. Saves exactly one S3 GET vs
+    /// `get()` by skipping the data-blob fetch. When `version` is `None` the
+    /// same `ListObjectsV2` calls are still required to find the latest version.
+    ///
+    /// `get()` delegates to this method and then fetches the data blob.
+    pub async fn get_metadata(
         &self,
         name: &str,
         version: Option<&LdsTimestamp>,
-    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+    ) -> Result<(SystemMetadata, usize), LiminalDsError> {
         if let Some(v) = version {
             // Specific version: scan layers from last to first so that the
             // returned layer_idx reflects last-layer-wins semantics.
@@ -180,10 +183,7 @@ impl LiminalDS {
                     Ok(metadata_bytes) => {
                         let metadata: SystemMetadata =
                             serde_json::from_slice(&metadata_bytes)?;
-                        let data_full_key = layer.full_key(&data_key(&metadata.id));
-                        let data =
-                            self.get_object_bytes(&bucket, &data_full_key, name).await?;
-                        return Ok((data, metadata, layer_idx));
+                        return Ok((metadata, layer_idx));
                     }
                     Err(LiminalDsError::ItemNotFound { .. }) => continue,
                     Err(e) => return Err(e),
@@ -198,55 +198,13 @@ impl LiminalDS {
             let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                let (bucket, key_prefix) = match layer.bucket_and_prefix() {
-                    Some(bp) => bp,
-                    None => continue,
-                };
-                let bucket = bucket.to_string();
-                let key_prefix = key_prefix.to_string();
-                let full_prefix = layer.full_key(&prefix);
-
-                let mut continuation_token: Option<String> = None;
-                loop {
-                    let mut req = self
-                        .client
-                        .list_objects_v2()
-                        .bucket(&bucket)
-                        .prefix(&full_prefix);
-                    if let Some(ref token) = continuation_token {
-                        req = req.continuation_token(token);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| LiminalDsError::S3(e.to_string()))?;
-
-                    for obj in resp.contents() {
-                        if let Some(key) = obj.key() {
-                            // Strip the layer key prefix to get the relative key.
-                            let rel = if key_prefix.is_empty() {
-                                key.to_string()
-                            } else {
-                                key.strip_prefix(&format!("{key_prefix}/"))
-                                    .unwrap_or(key)
-                                    .to_string()
-                            };
-                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                                let ts = match &parsed {
-                                    ParsedObjectKey::Version { version, .. } => *version,
-                                    ParsedObjectKey::Deletion { version, .. } => *version,
-                                };
-                                all_entries.push((ts, layer_idx, parsed));
-                            }
-                        }
-                    }
-
-                    if resp.is_truncated().unwrap_or(false) {
-                        continuation_token =
-                            resp.next_continuation_token().map(|s| s.to_string());
-                    } else {
-                        break;
-                    }
+                let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+                for parsed in parsed_keys {
+                    let ts = match &parsed {
+                        ParsedObjectKey::Version { version, .. } => *version,
+                        ParsedObjectKey::Deletion { version, .. } => *version,
+                    };
+                    all_entries.push((ts, layer_idx, parsed));
                 }
             }
 
@@ -256,9 +214,12 @@ impl LiminalDS {
                 });
             }
 
-            // Last-writer-wins: entry with the highest LdsTimestamp wins.
-            let (_, layer_idx, winning) =
-                all_entries.into_iter().max_by_key(|(ts, _, _)| *ts).unwrap();
+            // Last-writer-wins: highest timestamp wins; ties broken by layer_idx
+            // so the last (highest-index) layer takes precedence.
+            let (_, layer_idx, winning) = all_entries
+                .into_iter()
+                .max_by_key(|(ts, layer_idx, _)| (*ts, *layer_idx))
+                .unwrap();
 
             match winning {
                 ParsedObjectKey::Deletion { .. } => Err(LiminalDsError::ItemNotFound {
@@ -274,12 +235,32 @@ impl LiminalDS {
                     let metadata_bytes =
                         self.get_object_bytes(&bucket, &obj_full_key, name).await?;
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
-                    let data_full_key = layer.full_key(&data_key(&metadata.id));
-                    let data = self.get_object_bytes(&bucket, &data_full_key, name).await?;
-                    Ok((data, metadata, layer_idx))
+                    Ok((metadata, layer_idx))
                 }
             }
         }
+    }
+
+    /// Retrieves a specific version of `name`, or the latest version if
+    /// `version` is `None`.
+    ///
+    /// Returns the raw data bytes, the associated `SystemMetadata`, and the
+    /// index of the layer the item was found on.
+    pub async fn get(
+        &self,
+        name: &str,
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+        let (meta, layer_idx) = self.get_metadata(name, version).await?;
+        let layer = &self.layers[layer_idx];
+        let (bucket, _) = layer
+            .bucket_and_prefix()
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
+        let bucket = bucket.to_string();
+        let data = self
+            .get_object_bytes(&bucket, &layer.full_key(&data_key(&meta.id)), name)
+            .await?;
+        Ok((data, meta, layer_idx))
     }
 
     /// Lists all `ParsedObjectKey`s under a given relative key prefix in a single layer.

@@ -188,6 +188,54 @@ fn lazy_import<'py>(
     })
 }
 
+/// Resolve a URI string to `(item_name, version)` against a set of layer roots.
+///
+/// - **Relative URI**: returns the name and version directly.
+/// - **Absolute URI**: tries layers sorted by descending prefix length so that
+///   more-specific roots (e.g. `s3://bucket/prefix`) are preferred over
+///   less-specific ones (e.g. `s3://bucket`) when both would match.
+///   Returns `PyKeyError` if no layer matches.
+fn resolve_uri_inner(
+    uri_str: &str,
+    layer_roots: &[String],
+) -> PyResult<(String, Option<LdsTimestamp>)> {
+    let uri = LdsUri::parse(uri_str)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    if !uri.is_absolute() {
+        return Ok((uri.name, uri.version));
+    }
+
+    // Sort by descending prefix length so the most-specific root wins.
+    let mut roots: Vec<&String> = layer_roots.iter().collect();
+    roots.sort_by_key(|r| {
+        let layer = Layer::new((*r).clone());
+        std::cmp::Reverse(layer.bucket_and_prefix().map_or(0, |(_, p)| p.len()))
+    });
+
+    for root in roots {
+        let layer = Layer::new(root.clone());
+        let resolved = uri.clone().resolve(&layer);
+        if resolved != uri {
+            return Ok((resolved.name, resolved.version));
+        }
+    }
+
+    Err(PyKeyError::new_err(format!(
+        "URI '{uri_str}' does not match any configured layer"
+    )))
+}
+
+/// Resolve a URI string to ``(item_name, version_str_or_None)`` against a list
+/// of S3 layer root URLs.  Exposed for unit-testing URI resolution logic.
+///
+/// Raises ``KeyError`` if an absolute URI does not match any layer root.
+#[pyfunction]
+fn _resolve_uri(uri_str: &str, layer_roots: Vec<String>) -> PyResult<(String, Option<String>)> {
+    let (name, version) = resolve_uri_inner(uri_str, &layer_roots)?;
+    Ok((name, version.map(|v| v.to_string())))
+}
+
 /// Parse a Python string into an `ArrowCompression` value.
 fn parse_compression(s: &str) -> PyResult<ArrowCompression> {
     s.parse::<ArrowCompression>()
@@ -874,6 +922,31 @@ impl PyLiminalDS {
         })
     }
 
+    /// Fetch metadata for `uri` without downloading the data blob.
+    ///
+    /// `uri` may be a relative URI (``"name"`` or ``"name?version=..."``) or an
+    /// absolute ``lds://`` URI.  Absolute URIs are resolved against the store's
+    /// configured layers to strip the layer prefix.
+    ///
+    /// Returns a metadata dict identical in shape to the one returned by
+    /// :meth:`get`.  Raises ``KeyError`` if the item is not found.
+    fn get_metadata<'py>(&self, py: Python<'py>, uri: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        let (name, version_ts) = resolve_uri_inner(&uri, &layer_roots)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (meta, layer_idx) = inner
+                .get_metadata(&name, version_ts.as_ref())
+                .await
+                .map_err(map_err)?;
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| metadata_to_dict(py, meta, layer))
+        })
+    }
+
     /// Retrieve `name` as a pyarrow RecordBatch.
     /// Returns `(RecordBatch, metadata_dict)`.
     ///
@@ -1345,5 +1418,6 @@ fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBinaryAccessor>()?;
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
+    m.add_function(wrap_pyfunction!(_resolve_uri, m)?)?;
     Ok(())
 }
