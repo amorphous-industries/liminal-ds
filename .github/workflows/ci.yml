@@ -258,11 +258,14 @@ jobs:
           # Derive base version from the latest semver tag (e.g. v0.3.1 → 0.3.1).
           # This stays accurate automatically after each release — no VERSION file needed.
           BASE_VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
+          # Increment patch so dev wheels sort after the latest release (PEP 440).
+          # e.g. latest tag v0.3.1 → next patch 0.3.2 → 0.3.2.dev42
+          NEXT_PATCH=$(echo "$BASE_VERSION" | awk -F. '{print $1"."$2"."$3+1}')
           # run_number is monotonically increasing and unique per workflow run.
           RUN=${{ github.run_number }}
 
-          # PEP 440 dev version: e.g. 0.3.1.dev42
-          PY_VERSION="${BASE_VERSION}.dev${RUN}"
+          # PEP 440 dev version: e.g. 0.3.2.dev42
+          PY_VERSION="${NEXT_PATCH}.dev${RUN}"
 
           echo "PY_VERSION=${PY_VERSION}" >> "$GITHUB_ENV"
           echo "Prerelease version: ${PY_VERSION}"
