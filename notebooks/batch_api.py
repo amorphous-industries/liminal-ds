@@ -128,9 +128,16 @@ print("=" * 50)
 # %% [markdown]
 # ## Section 2a — Raw Fetch Benchmark
 #
-# `batch_get_raw` downloads both the `objects/` index key **and** the `data/`
-# blob for each item (2 S3 GETs per item), returning `(bytes, metadata_dict)`
-# pairs.  All fetches run concurrently inside Rust/tokio.
+# `batch_get_raw` returns `(bytes, metadata_dict)` pairs with all S3 fetches
+# running concurrently inside Rust/tokio.  The number of S3 calls per item
+# depends on whether the URI is version-pinned:
+#
+# - **Version-pinned URI**: 2 S3 GETs (objects index key + data blob)
+# - **Latest-version URI**: 1+ `ListObjectsV2` requests (to resolve the latest
+#   version) plus 2 S3 GETs — same as a single `get()` call
+#
+# The benchmark below uses version-pinned URIs (from the `metas` written in
+# Section 1), so each item costs exactly 2 GETs.
 #
 # **Benchmark setup:**
 # - Reuse the N=50 binary items written in Section 1

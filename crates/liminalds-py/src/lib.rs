@@ -1094,7 +1094,16 @@ impl PyLiminalDS {
             match resolve_uri_inner(uri_str, &layer_roots) {
                 Ok((name, version)) => slots.push(Slot::Fetch(name, version)),
                 Err(e) if e.is_instance_of::<PyKeyError>(py) => {
-                    slots.push(Slot::LayerMismatch(e.to_string()));
+                    // Extract the message from the exception value to avoid
+                    // "KeyError: " type prefix that `e.to_string()` includes,
+                    // which would produce a doubled prefix when re-wrapped.
+                    let msg = e
+                        .value(py)
+                        .str()
+                        .ok()
+                        .and_then(|s| s.to_str().ok().map(str::to_string))
+                        .unwrap_or_else(|| "URI does not match any configured layer".to_string());
+                    slots.push(Slot::LayerMismatch(msg));
                 }
                 Err(e) => return Err(e),
             }

@@ -846,3 +846,109 @@ class TestBatchGetMetadata:
         assert len(results) == 1
         assert isinstance(results[0], dict)
         assert results[0]["version"] == meta["version"]
+
+# ---------------------------------------------------------------------------
+# batch_get_raw
+# ---------------------------------------------------------------------------
+
+class TestBatchGetRaw:
+    async def test_all_found_returns_tuples(self, store):
+        meta_a = await store.put("raw/a", b"alpha", "binary")
+        meta_b = await store.put("raw/b", b"beta", "json")
+
+        results = await store.batch_get_raw([meta_a["uri"], meta_b["uri"]])
+
+        assert len(results) == 2
+        data_a, dict_a = results[0]
+        assert isinstance(data_a, bytes)
+        assert data_a == b"alpha"
+        assert dict_a["name"] == "raw/a"
+        assert dict_a["version"] == meta_a["version"]
+
+        data_b, dict_b = results[1]
+        assert data_b == b"beta"
+        assert dict_b["name"] == "raw/b"
+        assert dict_b["version"] == meta_b["version"]
+
+    async def test_partial_failure_returns_exception_object(self, store):
+        meta = await store.put("raw/exists", b"data", "binary")
+
+        results = await store.batch_get_raw([meta["uri"], "raw/missing"])
+
+        assert len(results) == 2
+        data, meta_dict = results[0]
+        assert data == b"data"
+        assert meta_dict["version"] == meta["version"]
+        assert isinstance(results[1], Exception), "missing item should be an exception object"
+
+    async def test_ordering_preserved(self, store):
+        n = 8
+        metas = []
+        for i in range(n):
+            m = await store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary")
+            metas.append(m)
+
+        uris = [m["uri"] for m in metas]
+        results = await store.batch_get_raw(uris)
+
+        assert len(results) == n
+        for i, result in enumerate(results):
+            data, meta_dict = result
+            assert data == f"payload{i}".encode(), f"data at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
+
+    async def test_versioned_uri_pinned(self, store):
+        v1 = await store.put("raw/ver", b"v1", "binary")
+        v2 = await store.put("raw/ver", b"v2", "binary")
+
+        results = await store.batch_get_raw([v1["uri"], v2["uri"]])
+
+        assert len(results) == 2
+        data_v1, dict_v1 = results[0]
+        assert data_v1 == b"v1"
+        assert dict_v1["version"] == v1["version"]
+
+        data_v2, dict_v2 = results[1]
+        assert data_v2 == b"v2"
+        assert dict_v2["version"] == v2["version"]
+
+    async def test_empty_batch_returns_empty_list(self, store):
+        results = await store.batch_get_raw([])
+        assert results == []
+
+    async def test_concurrency_kwarg_accepted(self, store):
+        meta = await store.put("raw/conc", b"data", "binary")
+        results = await store.batch_get_raw([meta["uri"]], concurrency=5)
+        assert len(results) == 1
+        data, _ = results[0]
+        assert data == b"data"
+
+    async def test_relative_uri_accepted(self, store):
+        meta = await store.put("raw/rel", b"hello", "binary")
+        versioned_rel = f"raw/rel?version={meta['version']}"
+
+        results = await store.batch_get_raw([versioned_rel])
+        assert len(results) == 1
+        data, meta_dict = results[0]
+        assert data == b"hello"
+        assert meta_dict["version"] == meta["version"]
+
+    async def test_metadata_fields_present(self, store):
+        meta = await store.put(
+            "raw/fields",
+            b"payload",
+            "binary",
+            user_metadata={"src": "test"},
+        )
+
+        results = await store.batch_get_raw([meta["uri"]])
+
+        data, got = results[0]
+        assert data == b"payload"
+        assert got["name"] == meta["name"]
+        assert got["version"] == meta["version"]
+        assert got["size"] == meta["size"]
+        assert got["id"] == meta["id"]
+        assert got["content_type"] == meta["content_type"]
+        assert got["user_metadata"] == {"src": "test"}
+        assert "uri" in got

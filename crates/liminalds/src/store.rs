@@ -559,7 +559,7 @@ impl LiminalDS {
     /// batch — its slot holds an `Err`.
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64. Must be >= 1.
+    /// 64. Values of `Some(0)` are silently clamped to 1.
     pub async fn batch_get_raw(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
@@ -578,7 +578,10 @@ impl LiminalDS {
             let version = *version;
 
             join_set.spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_get_raw semaphore closed unexpectedly");
                 (i, store.get(&name, version.as_ref()).await)
             });
         }
