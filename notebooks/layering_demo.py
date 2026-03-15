@@ -272,81 +272,147 @@ print("✓ Merged list view reflects layered state")
 #
 # Layers enable a clean **experiment-overlay** pattern:
 #
-# 1. Production data lives in the base layer
-# 2. An experiment overrides a subset of items in the overlay
-# 3. Production is unaffected — it reads from the base layer only
-# 4. To discard the experiment, simply drop the overlay layer
+# 1. Production data lives in the base layer — a trained model with its coefficients
+# 2. An experiment overrides the model in the overlay — new coefficients, different curve
+# 3. Production is unaffected — it still sees the original model
+# 4. To discard the experiment, simply drop the overlay layer — the original model is restored
 #
-# ```
-#  Production view            Experiment view
-#  (base layer only)          (base + overlay)
-#  ┌──────────────┐           ┌──────────────────────────┐
-#  │ model   (v1) │           │ model   (v1)  ← base     │
-#  │ params  (p1) │           │ params  (p2)  ← overlay  │
-#  │ dataset (d1) │           │ dataset       ← DELETED  │
-#  └──────────────┘           │ experiment/notes ← new   │
-#                             └──────────────────────────┘
-# ```
+# We'll store polynomial regression coefficients and plot the fitted curves
+# so the difference between production and experiment is immediately visible.
 
 # %%
-# Production view: single-layer store (base only)
-prod_store = await liminalds.LiminalDS.create([base_root])
-
-# Experiment view: two-layer store (base + overlay)
-exp_store = await liminalds.LiminalDS.create([base_root, overlay_root])
+import numpy as np
+import matplotlib.pyplot as plt
 
 # %%
-# Production still sees the original params
-prod_params, _ = await prod_store.get_json("params")
-print(f"Production params: {prod_params}")
-assert prod_params == {"learning_rate": 0.01, "epochs": 100}
+# --- Fresh layer roots for the experiment workflow ----------------------------
+exp_run_id = uuid.uuid4()
+exp_base_root = f"s3://test-liminal-ds/layering-demo/{exp_run_id}/production"
+exp_overlay_root = f"s3://test-liminal-ds/layering-demo/{exp_run_id}/experiment"
 
-# Experiment sees the overridden params
-exp_params, _ = await exp_store.get_json("params")
-print(f"Experiment params: {exp_params}")
-assert exp_params == {"learning_rate": 0.001, "epochs": 200}
-
-print("\n✓ Production and experiment views are independent")
 
 # %%
-# Override the model in the experiment
-await exp_store.put_json("model", {"name": "gradient-boost", "version": 2})
+def plot_model(ax, x, y, coeffs, title, color, label):
+    """Plot data points and a polynomial fit curve."""
+    x_smooth = np.linspace(x.min(), x.max(), 200)
+    y_smooth = np.polyval(coeffs, x_smooth)
+    ax.scatter(x, y, alpha=0.4, s=20, color="gray", zorder=2)
+    ax.plot(x_smooth, y_smooth, color=color, linewidth=2.5, label=label, zorder=3)
+    ax.set_title(title, fontsize=13, fontweight="bold")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.legend(loc="upper left")
+    ax.grid(True, alpha=0.3)
 
-# Production model is unchanged
-prod_model, _ = await prod_store.get_json("model")
-exp_model, _ = await exp_store.get_json("model")
-
-print(f"Production model: {prod_model}")
-print(f"Experiment model: {exp_model}")
-
-assert prod_model == {"name": "linear-regression", "version": 1}
-assert exp_model == {"name": "gradient-boost", "version": 2}
-print("✓ Experiment override does not affect production")
 
 # %% [markdown]
-# ### Discarding the experiment
+# ### Step 1 — Production model in the base layer
 #
-# To throw away the experiment, simply create a new store without the overlay
-# layer. The overlay's S3 prefix can be cleaned up independently. No data in
-# the base layer was modified.
+# Fit a **quadratic** (degree-2) polynomial to noisy data and store the
+# coefficients in the base layer.
 
 # %%
-# "Discard" the experiment by reading through a base-only store
-clean_store = await liminalds.LiminalDS.create([base_root])
+rng = np.random.default_rng(42)
+x_data = np.linspace(-3, 3, 80)
+y_data = 0.5 * x_data**2 - 0.3 * x_data + 1.0 + rng.normal(0, 0.5, len(x_data))
 
-clean_model, _ = await clean_store.get_json("model")
-clean_params, _ = await clean_store.get_json("params")
-clean_dataset, _ = await clean_store.get_json("dataset")
+# Fit production model: degree-2 polynomial
+prod_coeffs = list(np.polyfit(x_data, y_data, deg=2))
 
-print(f"model:   {clean_model}")
-print(f"params:  {clean_params}")
-print(f"dataset: {clean_dataset}")
+# Store in the base layer
+prod_store = await liminalds.LiminalDS.create([exp_base_root])
+await prod_store.put_json("training/data", {"x": x_data.tolist(), "y": y_data.tolist()})
+await prod_store.put_json("model/coefficients", {
+    "degree": 2,
+    "coeffs": prod_coeffs,
+    "description": "Quadratic fit (production)",
+})
 
-assert clean_model == {"name": "linear-regression", "version": 1}
-assert clean_params == {"learning_rate": 0.01, "epochs": 100}
-assert clean_dataset["rows"] == 10_000
+print(f"Production model: degree=2, coeffs={[f'{c:.3f}' for c in prod_coeffs]}")
 
-print("\n✓ All production data intact — experiment fully discarded")
+# %% [markdown]
+# ### Step 2 — Experiment: override with a higher-degree model
+#
+# The experiment tries a **degree-5** polynomial — a much wigglier fit.
+# The override is written to the overlay layer; production is untouched.
+
+# %%
+# Create experiment view (base + overlay)
+exp_store = await liminalds.LiminalDS.create([exp_base_root, exp_overlay_root])
+
+# Fit experiment model: degree-5 polynomial (intentionally overfit)
+exp_coeffs = list(np.polyfit(x_data, y_data, deg=5))
+
+# Write to the overlay via the layered store
+await exp_store.put_json("model/coefficients", {
+    "degree": 5,
+    "coeffs": exp_coeffs,
+    "description": "Degree-5 fit (experiment — overfit)",
+})
+
+print(f"Experiment model: degree=5, coeffs={[f'{c:.3f}' for c in exp_coeffs]}")
+
+# %% [markdown]
+# ### Step 3 — Visualize: production vs experiment
+#
+# Side-by-side plots show the smooth production quadratic vs the wiggly
+# experiment curve. Both read from the **same base data** — only the model
+# coefficients differ.
+
+# %%
+# Read models from each view
+prod_view = await liminalds.LiminalDS.create([exp_base_root])
+exp_view = await liminalds.LiminalDS.create([exp_base_root, exp_overlay_root])
+
+prod_model, _ = await prod_view.get_json("model/coefficients")
+exp_model, _ = await exp_view.get_json("model/coefficients")
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5), sharey=True)
+
+plot_model(ax1, x_data, y_data, prod_model["coeffs"],
+           "Production (base layer)", "#2196F3", f"degree {prod_model['degree']}")
+plot_model(ax2, x_data, y_data, exp_model["coeffs"],
+           "Experiment (overlay)", "#FF5722", f"degree {exp_model['degree']}")
+
+fig.suptitle("Layer Views — Same Data, Different Models", fontsize=15, fontweight="bold", y=1.02)
+plt.tight_layout()
+plt.show()
+
+# %%
+# Verify the two views return different models
+assert prod_model["degree"] == 2
+assert exp_model["degree"] == 5
+assert prod_model["coeffs"] != exp_model["coeffs"]
+print("✓ Production and experiment views return different models")
+
+# %% [markdown]
+# ### Step 4 — Discard the experiment
+#
+# To throw away the experiment, simply create a store without the overlay.
+# No data in the base layer was modified — the production model is restored.
+
+# %%
+# "Discard" the experiment — read through a base-only store
+restored_store = await liminalds.LiminalDS.create([exp_base_root])
+restored_model, _ = await restored_store.get_json("model/coefficients")
+
+fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16, 4.5), sharey=True)
+
+plot_model(ax1, x_data, y_data, prod_model["coeffs"],
+           "1. Production", "#2196F3", f"degree {prod_model['degree']}")
+plot_model(ax2, x_data, y_data, exp_model["coeffs"],
+           "2. Experiment (overlay)", "#FF5722", f"degree {exp_model['degree']}")
+plot_model(ax3, x_data, y_data, restored_model["coeffs"],
+           "3. After Discard", "#4CAF50", f"degree {restored_model['degree']}")
+
+fig.suptitle("Experiment Lifecycle — Override → Discard → Restore",
+             fontsize=15, fontweight="bold", y=1.02)
+plt.tight_layout()
+plt.show()
+
+# %%
+assert restored_model == prod_model
+print("✓ Model fully restored — experiment discarded without touching production")
 
 # %% [markdown]
 # ## Summary
