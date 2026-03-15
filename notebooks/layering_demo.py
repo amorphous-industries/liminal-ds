@@ -293,8 +293,8 @@ print("✓ Merged list view reflects layered state")
 # ```
 
 # %%
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 
 # %%
 # --- Fresh layer roots for the experiment workflow ----------------------------
