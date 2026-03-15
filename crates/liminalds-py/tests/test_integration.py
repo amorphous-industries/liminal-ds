@@ -534,6 +534,43 @@ class TestMetadataUri:
 
 
 # ---------------------------------------------------------------------------
+# URI validation
+# ---------------------------------------------------------------------------
+
+class TestUriValidation:
+    async def test_put_json_with_absolute_uri(self, store):
+        """put_json should accept an absolute lds:// URI matching the write layer."""
+        meta = await store.put_json("uri_test/abs_write", {"v": 1})
+        uri = meta["uri"]
+        # Strip the version query param to get an unversioned absolute URI.
+        abs_uri = uri.split("?")[0]
+
+        meta2 = await store.put_json(abs_uri, {"v": 2})
+        assert meta2["name"] == "uri_test/abs_write"
+
+    async def test_get_json_with_absolute_uri(self, store):
+        """get_json should accept an absolute lds:// URI."""
+        meta = await store.put_json("uri_test/abs_read", {"v": 1})
+        abs_uri = meta["uri"].split("?")[0]
+
+        data, got_meta = await store.get_json(abs_uri)
+        assert data == {"v": 1}
+
+    async def test_put_json_versioned_uri_raises(self, store):
+        """put_json with a versioned URI should raise ValueError."""
+        with pytest.raises(ValueError, match="[Vv]ersioned"):
+            await store.put_json(
+                "uri_test/no_version?version=LDS20260308.143022.518734Z",
+                {"v": 1},
+            )
+
+    async def test_put_json_wrong_scheme_raises(self, store):
+        """put_json with a non-lds:// scheme should raise ValueError."""
+        with pytest.raises(ValueError, match="lds://"):
+            await store.put_json("s3://bucket/prefix/name", {"v": 1})
+
+
+# ---------------------------------------------------------------------------
 # Lineage helpers
 # ---------------------------------------------------------------------------
 
