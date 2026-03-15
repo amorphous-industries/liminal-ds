@@ -355,30 +355,30 @@ def fit_and_plot(ax, store_data, title, color):
 # %% [markdown]
 # ### Step 3 — Same code, different results
 #
-# Both panels run **exactly the same** `polyfit` call. The only difference
-# is which store they read `training/data` from — and therefore which layer
-# provides the data.
+# The loop below is the punch line. **The only thing that changes between
+# iterations is the layer list** passed to `LiminalDS.create()`. The model
+# code (`fit_and_plot`) is called identically each time — yet the results
+# are visibly different because each store resolves `training/data` from
+# different layers.
 
 # %%
-prod_view = await liminalds.LiminalDS.create([exp_base_root])
-exp_view = await liminalds.LiminalDS.create([exp_base_root, exp_overlay_root])
+views = [
+    ("Production (base only)", [exp_base_root], "#2196F3"),
+    ("Experiment (base + overlay)", [exp_base_root, exp_overlay_root], "#FF5722"),
+]
 
-prod_data, _ = await prod_view.get_json("training/data")
-exp_data, _ = await exp_view.get_json("training/data")
+fig, axes = plt.subplots(1, len(views), figsize=(12, 4.5))
 
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
-
-fit_and_plot(ax1, prod_data, "Production (base layer)", "#2196F3")
-fit_and_plot(ax2, exp_data, "Experiment (base + overlay)", "#FF5722")
+for ax, (title, layer_roots, color) in zip(axes, views):
+    # Only this line differs: which layers back the store
+    store = await liminalds.LiminalDS.create(layer_roots)
+    data, _ = await store.get_json("training/data")
+    fit_and_plot(ax, data, title, color)
 
 fig.suptitle("Same Model Code, Different Data Layers",
              fontsize=15, fontweight="bold", y=1.02)
 plt.tight_layout()
 plt.show()
-
-# %%
-assert prod_data["y"] != exp_data["y"]
-print("✓ Same model code, visibly different results from different layers")
 
 # %% [markdown]
 # ### Step 4 — Discard the experiment
@@ -386,16 +386,24 @@ print("✓ Same model code, visibly different results from different layers")
 # Drop the overlay by creating a base-only store. The production data — and
 # therefore the production curve — is fully restored. No base-layer data
 # was ever modified.
+#
+# Same loop, three layer configurations:
 
 # %%
-restored_view = await liminalds.LiminalDS.create([exp_base_root])
-restored_data, _ = await restored_view.get_json("training/data")
+lifecycle = [
+    ("1. Production", [exp_base_root], "#2196F3"),
+    ("2. Experiment (overlay)", [exp_base_root, exp_overlay_root], "#FF5722"),
+    ("3. After Discard", [exp_base_root], "#4CAF50"),
+]
 
-fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(17, 4.5))
+fig, axes = plt.subplots(1, len(lifecycle), figsize=(17, 4.5))
+store_data = []
 
-fit_and_plot(ax1, prod_data, "1. Production", "#2196F3")
-fit_and_plot(ax2, exp_data, "2. Experiment (overlay)", "#FF5722")
-fit_and_plot(ax3, restored_data, "3. After Discard", "#4CAF50")
+for ax, (title, layer_roots, color) in zip(axes, lifecycle):
+    store = await liminalds.LiminalDS.create(layer_roots)
+    data, _ = await store.get_json("training/data")
+    fit_and_plot(ax, data, title, color)
+    store_data.append(data)
 
 fig.suptitle("Experiment Lifecycle — Override Data → Discard → Restore",
              fontsize=15, fontweight="bold", y=1.02)
@@ -403,8 +411,9 @@ plt.tight_layout()
 plt.show()
 
 # %%
-assert restored_data == prod_data
-print("✓ Data fully restored — experiment discarded without touching production")
+assert store_data[0] == store_data[2]
+assert store_data[0] != store_data[1]
+print("✓ Panels 1 and 3 are identical — experiment discarded without touching production")
 
 # %% [markdown]
 # ## Summary
