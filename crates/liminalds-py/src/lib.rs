@@ -1278,9 +1278,9 @@ impl PyLiminalDS {
                         }
                     }
 
-                    let value: serde_json::Value = serde_json::from_slice(&data)
-                        .map_err(|e| PyValueError::new_err(format!("JSON decode error: {e}")))?;
-                    let py_obj = json_to_py(py, &value)?;
+                    let py_bytes = PyBytes::new(py, &data);
+                    let json_mod = py.import("json")?;
+                    let py_obj = json_mod.call_method1("loads", (py_bytes,))?;
 
                     let layer = get_layer(&inner, layer_idx)?;
                     let py_meta: Bound<'_, PyAny> =

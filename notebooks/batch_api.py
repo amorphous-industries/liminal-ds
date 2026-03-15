@@ -308,9 +308,9 @@ print("=" * 50)
 # ## Section 2c — JSON Fetch Benchmark
 #
 # `batch_get_json` fetches items concurrently via `batch_get_raw` and
-# deserializes each one from JSON on the Rust side before returning a Python
-# object.  Like `batch_get_raw`, S3 costs depend on whether URIs are
-# version-pinned:
+# deserializes each one from JSON via Python's `json.loads` (a single parse,
+# no double encoding).  Like `batch_get_raw`, S3 costs depend on whether
+# URIs are version-pinned:
 #
 # - **Version-pinned URI**: 2 S3 GETs (objects index key + data blob)
 # - **Latest-version URI**: 1+ `ListObjectsV2` + 2 S3 GETs
