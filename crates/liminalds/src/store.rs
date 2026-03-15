@@ -393,13 +393,13 @@ impl LiminalDS {
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        let (name, effective_version) = resolve_read_target(name, None, &self.layers)?;
+        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
-            return Err(LiminalDsError::InvalidLdsUri {
-                value: name,
-                reason: "list_versions does not accept a versioned URI".to_string(),
+            return Err(LiminalDsError::VersionedUriNotAccepted {
+                uri: name.to_string(),
             });
         }
+        let name = resolved_name;
         let prefix = objects_prefix(&name);
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
