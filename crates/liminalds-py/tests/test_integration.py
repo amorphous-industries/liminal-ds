@@ -222,28 +222,28 @@ class TestFeather:
         batch = pa.record_batch(
             {"x": [1, 2, 3], "name": ["alice", "bob", "carol"]},
         )
-        meta = await store.put_feather("arrow/data", batch, compression="lz4")
+        meta = await store.put_feather("feather/data", batch, compression="lz4")
         assert meta["content_type"]["type"] == "feather"
         assert meta["content_type"]["compression"] == "lz4"
 
-        result, got_meta = await store.get_feather("arrow/data")
+        result, got_meta = await store.get_feather("feather/data")
         assert result.equals(batch)
         assert got_meta["version"] == meta["version"]
 
     async def test_put_get_feather_zstd(self, store):
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await store.put_feather("arrow/zstd", batch, compression="zstd")
+        meta = await store.put_feather("feather/zstd", batch, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
 
-        result, _ = await store.get_feather("arrow/zstd")
+        result, _ = await store.get_feather("feather/zstd")
         assert result.equals(batch)
 
     async def test_put_get_feather_no_compression(self, store):
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await store.put_feather("arrow/none", batch, compression="none")
+        meta = await store.put_feather("feather/none", batch, compression="none")
         assert meta["content_type"]["compression"] == "none"
 
-        result, _ = await store.get_feather("arrow/none")
+        result, _ = await store.get_feather("feather/none")
         assert result.equals(batch)
 
     async def test_get_feather_on_non_feather_raises(self, store):
@@ -992,8 +992,8 @@ class TestBatchGetFeather:
     async def test_all_found_returns_tuples(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         meta_a, meta_b = await asyncio.gather(
-            store.put_feather("arrow/a", batch),
-            store.put_feather("arrow/b", batch),
+            store.put_feather("feather/a", batch),
+            store.put_feather("feather/b", batch),
         )
 
         results = await store.batch_get_feather([meta_a["uri"], meta_b["uri"]])
@@ -1003,19 +1003,19 @@ class TestBatchGetFeather:
         got_a, dict_a = results[0]
         assert isinstance(got_a, pa.RecordBatch)
         assert got_a.equals(batch)
-        assert dict_a["name"] == "arrow/a"
+        assert dict_a["name"] == "feather/a"
         assert dict_a["version"] == meta_a["version"]
 
         got_b, dict_b = results[1]
         assert got_b.equals(batch)
-        assert dict_b["name"] == "arrow/b"
+        assert dict_b["name"] == "feather/b"
         assert dict_b["version"] == meta_b["version"]
 
     async def test_partial_failure_returns_exception_object(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_feather("arrow/exists", batch)
+        meta = await store.put_feather("feather/exists", batch)
 
-        results = await store.batch_get_feather([meta["uri"], "arrow/missing"])
+        results = await store.batch_get_feather([meta["uri"], "feather/missing"])
 
         assert len(results) == 2
         got, meta_dict = results[0]
@@ -1027,7 +1027,7 @@ class TestBatchGetFeather:
         batch = pa.record_batch({"col": [1, 2, 3]})
         n = 5
         metas = await asyncio.gather(*(
-            store.put_feather(f"arrow/order{i:02d}", batch)
+            store.put_feather(f"feather/order{i:02d}", batch)
             for i in range(n)
         ))
 
@@ -1039,13 +1039,13 @@ class TestBatchGetFeather:
             got, meta_dict = result
             assert isinstance(got, pa.RecordBatch), f"position {i} should be a RecordBatch"
             assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
-            assert meta_dict["name"] == f"arrow/order{i:02d}", f"name at position {i} should match"
+            assert meta_dict["name"] == f"feather/order{i:02d}", f"name at position {i} should match"
 
     async def test_versioned_uri_pinned(self, store):
         batch_v1 = pa.record_batch({"col": [1]})
         batch_v2 = pa.record_batch({"col": [2]})
-        v1 = await store.put_feather("arrow/ver", batch_v1)
-        v2 = await store.put_feather("arrow/ver", batch_v2)
+        v1 = await store.put_feather("feather/ver", batch_v1)
+        v2 = await store.put_feather("feather/ver", batch_v2)
 
         results = await store.batch_get_feather([v1["uri"], v2["uri"]])
 
@@ -1064,7 +1064,7 @@ class TestBatchGetFeather:
 
     async def test_concurrency_kwarg_accepted(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_feather("arrow/conc", batch)
+        meta = await store.put_feather("feather/conc", batch)
         results = await store.batch_get_feather([meta["uri"]], concurrency=5)
         assert len(results) == 1
         got, _ = results[0]
@@ -1072,8 +1072,8 @@ class TestBatchGetFeather:
 
     async def test_relative_uri_accepted(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_feather("arrow/rel", batch)
-        versioned_rel = f"arrow/rel?version={meta['version']}"
+        meta = await store.put_feather("feather/rel", batch)
+        versioned_rel = f"feather/rel?version={meta['version']}"
 
         results = await store.batch_get_feather([versioned_rel])
         assert len(results) == 1
@@ -1082,9 +1082,9 @@ class TestBatchGetFeather:
         assert meta_dict["version"] == meta["version"]
 
     async def test_wrong_content_type_returns_exception(self, store):
-        await store.put("arrow/binary-item", b"not arrow data", "binary")
+        await store.put("feather/binary-item", b"not arrow data", "binary")
 
-        results = await store.batch_get_feather(["arrow/binary-item"])
+        results = await store.batch_get_feather(["feather/binary-item"])
 
         assert len(results) == 1
         assert isinstance(results[0], Exception), (

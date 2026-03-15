@@ -450,7 +450,7 @@ fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsTimesta
 /// parsed outside the GIL, ready for conversion to a Python object.
 enum ParsedItem {
     Json(serde_json::Value),
-    Arrow(RecordBatch),
+    Feather(RecordBatch),
     Binary(Bytes),
 }
 
@@ -988,7 +988,7 @@ impl PyLiminalDS {
                                 }
                                 ContentType::Feather { .. } => {
                                     let batch = liminalds_core::feather::decode(&data)?;
-                                    ParsedItem::Arrow(batch)
+                                    ParsedItem::Feather(batch)
                                 }
                                 ContentType::Binary { .. } => ParsedItem::Binary(data),
                                 ContentType::Deleted => {
@@ -1010,7 +1010,7 @@ impl PyLiminalDS {
                     |py, (parsed, meta, layer_idx)| {
                         let py_obj = match parsed {
                             ParsedItem::Json(value) => serde_value_to_py(py, value)?,
-                            ParsedItem::Arrow(batch) => recordbatch_to_py(py, batch)?,
+                            ParsedItem::Feather(batch) => recordbatch_to_py(py, batch)?,
                             ParsedItem::Binary(data) => {
                                 PyBytes::new(py, &data).into_any()
                             }
