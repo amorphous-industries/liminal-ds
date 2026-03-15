@@ -396,3 +396,70 @@ print(f"  Sequential:  {sequential_json_elapsed:.3f}s  ({sequential_json_elapsed
 print(f"  Batch:       {batch_json_elapsed:.3f}s  ({batch_json_elapsed/N_ITEMS*1000:.1f} ms/item)")
 print(f"  Speedup:     {json_speedup:.1f}x")
 print("=" * 50)
+
+# %% [markdown]
+# ## Section 3 — Mixed-Type Batch Demo
+#
+# `batch_get_auto` fetches items concurrently and deserializes each one
+# based on its stored `content_type`:
+#
+# | `content_type` | Python type |
+# |---|---|
+# | `json` | `dict`, `list`, etc. |
+# | `arrow` | `pyarrow.RecordBatch` |
+# | `binary` | `bytes` |
+#
+# This is useful when a batch spans multiple content types (e.g. fetching
+# all items from a lineage graph where nodes may be Arrow tables, JSON
+# configs, or binary blobs).
+#
+# **Demo setup:**
+# - Reuse the JSON items from Section 2c and Arrow items from Section 2b
+# - Interleave their URIs into a single mixed-type batch
+# - Verify each result has the correct Python type
+
+# %%
+# Build a mixed-type URI list: alternate JSON and Arrow URIs.
+# Both lists have N_ITEMS elements (written in Sections 2b and 2c).
+assert len(json_uris) == len(arrow_uris) == N_ITEMS, (
+    f"expected {N_ITEMS} URIs each, got json={len(json_uris)} arrow={len(arrow_uris)}"
+)
+mixed_uris = []
+mixed_expected_types = []
+for j_uri, a_uri in zip(json_uris, arrow_uris):
+    mixed_uris.append(j_uri)
+    mixed_expected_types.append(dict)
+    mixed_uris.append(a_uri)
+    mixed_expected_types.append(pa.RecordBatch)
+
+n_json = sum(1 for t in mixed_expected_types if t is dict)
+n_arrow = sum(1 for t in mixed_expected_types if t is pa.RecordBatch)
+print(f"Mixed batch: {len(mixed_uris)} items ({n_json} JSON + {n_arrow} Arrow)")
+
+# %% [markdown]
+# ### Fetch with `batch_get_auto`
+
+# %%
+t0 = time.perf_counter()
+mixed_results = await store.batch_get_auto(mixed_uris)
+mixed_elapsed = time.perf_counter() - t0
+
+print(f"batch_get_auto ({len(mixed_uris)} items): {mixed_elapsed:.3f}s")
+
+# %% [markdown]
+# ### Verify types and correctness
+
+# %%
+mixed_errors = [r for r in mixed_results if isinstance(r, Exception)]
+assert mixed_errors == [], f"Expected no errors, got: {mixed_errors}"
+
+for i, (result, expected_type) in enumerate(zip(mixed_results, mixed_expected_types)):
+    obj, meta = result
+    assert isinstance(obj, expected_type), (
+        f"Position {i}: expected {expected_type.__name__}, got {type(obj).__name__}"
+    )
+
+json_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is dict)
+arrow_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is pa.RecordBatch)
+print(f"All {len(mixed_results)} results verified: {json_count} JSON + {arrow_count} Arrow")
+print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed/len(mixed_uris)*1000:.1f} ms/item)")

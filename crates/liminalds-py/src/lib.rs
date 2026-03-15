@@ -440,6 +440,14 @@ fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsTimesta
         .collect()
 }
 
+/// Intermediate type for `batch_get_auto` — holds a deserialized item
+/// parsed outside the GIL, ready for conversion to a Python object.
+enum ParsedItem {
+    Json(serde_json::Value),
+    Arrow(RecordBatch),
+    Binary(Bytes),
+}
+
 /// Stitch per-slot results into a Python list.
 ///
 /// `results` must contain exactly as many elements as there are `Fetch` slots
@@ -1332,6 +1340,108 @@ impl PyLiminalDS {
                     parsed_results,
                     |py, (value, meta, layer_idx)| {
                         let py_obj = serde_value_to_py(py, value)?;
+                        let layer = get_layer(&inner, layer_idx)?;
+                        let py_meta: Bound<'_, PyAny> =
+                            metadata_to_dict(py, meta, layer)?.into_bound(py);
+                        PyTuple::new(py, [py_obj, py_meta]).map(|t| t.into_any())
+                    },
+                )
+            })
+        })
+    }
+
+    /// Fetch multiple items concurrently with automatic type-based deserialization.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// ``(object, metadata_dict)`` tuple (on success) or an exception object
+    /// (on per-item failure).  The ``object`` type depends on the item's
+    /// stored ``content_type``:
+    ///
+    /// - ``json`` → deserialized Python object (``dict``, ``list``, etc.)
+    /// - ``arrow`` → ``pyarrow.RecordBatch``
+    /// - ``binary`` → ``bytes``
+    ///
+    /// A failed item does **not** abort the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_auto(uris)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         data, meta = r
+    ///         print(meta["name"], type(data).__name__)
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_auto<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
+        let fetch_items = fetch_items_from_slots(&slots);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
+
+            // Deserialize outside the GIL based on content_type.
+            let parsed_results: Vec<Result<(ParsedItem, SystemMetadata, usize), _>> =
+                fetch_results
+                    .into_iter()
+                    .map(|r| {
+                        r.and_then(|(data, meta, layer_idx)| {
+                            let parsed = match &meta.content_type {
+                                ContentType::Json => {
+                                    let value: serde_json::Value =
+                                        serde_json::from_slice(&data)?;
+                                    ParsedItem::Json(value)
+                                }
+                                ContentType::Arrow { .. } => {
+                                    let batch = liminalds_core::arrow::decode(&data)?;
+                                    ParsedItem::Arrow(batch)
+                                }
+                                ContentType::Binary { .. } => ParsedItem::Binary(data),
+                                ContentType::Deleted => {
+                                    return Err(LiminalDsError::UnsupportedContentType {
+                                        content_type: "deleted".to_string(),
+                                    });
+                                }
+                            };
+                            Ok((parsed, meta, layer_idx))
+                        })
+                    })
+                    .collect();
+
+            Python::attach(|py| {
+                assemble_batch_list(
+                    py,
+                    &slots,
+                    parsed_results,
+                    |py, (parsed, meta, layer_idx)| {
+                        let py_obj = match parsed {
+                            ParsedItem::Json(value) => serde_value_to_py(py, value)?,
+                            ParsedItem::Arrow(batch) => recordbatch_to_py(py, batch)?,
+                            ParsedItem::Binary(data) => {
+                                PyBytes::new(py, &data).into_any()
+                            }
+                        };
                         let layer = get_layer(&inner, layer_idx)?;
                         let py_meta: Bound<'_, PyAny> =
                             metadata_to_dict(py, meta, layer)?.into_bound(py);

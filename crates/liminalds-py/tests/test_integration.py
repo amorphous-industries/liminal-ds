@@ -1162,3 +1162,123 @@ class TestBatchGetJson:
         assert isinstance(results[0], Exception), (
             "binary item fetched via batch_get_json should return an exception"
         )
+
+
+# ---------------------------------------------------------------------------
+# batch_get_auto
+# ---------------------------------------------------------------------------
+
+class TestBatchGetAuto:
+    async def test_json_item_returns_deserialized(self, store):
+        js = store.json("auto/json_item")
+        meta = await js.put({"key": "value"})
+
+        results = await store.batch_get_auto([meta["uri"]])
+
+        assert len(results) == 1
+        obj, meta_dict = results[0]
+        assert obj == {"key": "value"}
+        assert meta_dict["name"] == "auto/json_item"
+
+    async def test_binary_item_returns_bytes(self, store):
+        meta = await store.put("auto/bin_item", b"raw bytes", "binary")
+
+        results = await store.batch_get_auto([meta["uri"]])
+
+        assert len(results) == 1
+        data, meta_dict = results[0]
+        assert isinstance(data, bytes)
+        assert data == b"raw bytes"
+        assert meta_dict["name"] == "auto/bin_item"
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+    async def test_arrow_item_returns_recordbatch(self, store):
+        batch = pa.record_batch({"col": [1, 2, 3]})
+        meta = await store.put_arrow("auto/arrow_item", batch)
+
+        results = await store.batch_get_auto([meta["uri"]])
+
+        assert len(results) == 1
+        got, meta_dict = results[0]
+        assert isinstance(got, pa.RecordBatch)
+        assert got.equals(batch)
+        assert meta_dict["name"] == "auto/arrow_item"
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+    async def test_mixed_types_in_single_batch(self, store):
+        js = store.json("auto/mixed_json")
+        meta_json = await js.put({"x": 1})
+        meta_bin = await store.put("auto/mixed_bin", b"hello", "binary")
+        batch = pa.record_batch({"v": [10, 20]})
+        meta_arrow = await store.put_arrow("auto/mixed_arrow", batch)
+
+        results = await store.batch_get_auto([
+            meta_json["uri"], meta_bin["uri"], meta_arrow["uri"],
+        ])
+
+        assert len(results) == 3
+
+        obj_json, dict_json = results[0]
+        assert obj_json == {"x": 1}
+        assert dict_json["content_type"]["type"] == "json"
+
+        obj_bin, dict_bin = results[1]
+        assert isinstance(obj_bin, bytes)
+        assert obj_bin == b"hello"
+        assert dict_bin["content_type"]["type"] == "binary"
+
+        obj_arrow, dict_arrow = results[2]
+        assert isinstance(obj_arrow, pa.RecordBatch)
+        assert obj_arrow.equals(batch)
+        assert dict_arrow["content_type"]["type"] == "arrow"
+
+    async def test_partial_failure_returns_exception_object(self, store):
+        js = store.json("auto/exists")
+        meta = await js.put({"ok": True})
+
+        results = await store.batch_get_auto([meta["uri"], "auto/missing"])
+
+        assert len(results) == 2
+        obj, _ = results[0]
+        assert obj == {"ok": True}
+        assert isinstance(results[1], Exception), "missing item should be an exception object"
+
+    async def test_ordering_preserved(self, store):
+        n = 6
+        metas = []
+        for i in range(n):
+            js = store.json(f"auto/order{i:02d}")
+            m = await js.put({"i": i})
+            metas.append(m)
+
+        uris = [m["uri"] for m in metas]
+        results = await store.batch_get_auto(uris)
+
+        assert len(results) == n
+        for i, result in enumerate(results):
+            obj, meta_dict = result
+            assert obj == {"i": i}, f"data at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"]
+
+    async def test_empty_batch_returns_empty_list(self, store):
+        results = await store.batch_get_auto([])
+        assert results == []
+
+    async def test_concurrency_kwarg_accepted(self, store):
+        js = store.json("auto/conc")
+        meta = await js.put({"c": True})
+        results = await store.batch_get_auto([meta["uri"]], concurrency=5)
+        assert len(results) == 1
+        obj, _ = results[0]
+        assert obj == {"c": True}
+
+    async def test_relative_uri_accepted(self, store):
+        js = store.json("auto/rel")
+        meta = await js.put({"rel": True})
+        versioned_rel = f"auto/rel?version={meta['version']}"
+
+        results = await store.batch_get_auto([versioned_rel])
+        assert len(results) == 1
+        obj, meta_dict = results[0]
+        assert obj == {"rel": True}
+        assert meta_dict["version"] == meta["version"]
