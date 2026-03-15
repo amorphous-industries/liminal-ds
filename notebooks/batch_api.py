@@ -303,3 +303,96 @@ print(f"  Sequential:  {sequential_arrow_elapsed:.3f}s  ({sequential_arrow_elaps
 print(f"  Batch:       {batch_arrow_elapsed:.3f}s  ({batch_arrow_elapsed/N_ITEMS*1000:.1f} ms/item)")
 print(f"  Speedup:     {arrow_speedup:.1f}x")
 print("=" * 50)
+
+# %% [markdown]
+# ## Section 2c — JSON Fetch Benchmark
+#
+# `batch_get_json` fetches items concurrently via `batch_get_raw` and
+# deserializes each one from JSON on the Rust side (outside the GIL),
+# then converts the parsed values directly into Python objects.
+# Like `batch_get_raw`, S3 costs depend on whether URIs are version-pinned:
+#
+# - **Version-pinned URI**: 2 S3 GETs (objects index key + data blob)
+# - **Latest-version URI**: 1+ `ListObjectsV2` + 2 S3 GETs
+#
+# **Benchmark setup:**
+# - Write N=50 JSON items to a fresh S3 prefix
+# - Time sequential `get` + manual JSON decode (one call per item)
+# - Time `batch_get_json` (all items, default concurrency)
+# - Report wall-clock speedup and verify correctness
+
+# %%
+import json
+
+# %%
+# --- Write N JSON items -----------------------------------------------------
+print(f"Writing {N_ITEMS} JSON items ...")
+json_metas = []
+for i in range(N_ITEMS):
+    js = store.json(f"json/item{i:03d}")
+    m = await js.put({"idx": i, "value": float(i) * 1.5})
+    json_metas.append(m)
+
+json_uris = [m["uri"] for m in json_metas]
+print(f"Done. Example URI: {json_uris[0]}")
+
+# %% [markdown]
+# ### Sequential baseline: N individual `get` calls + JSON decode
+
+# %%
+t0 = time.perf_counter()
+sequential_json_results = []
+for m in json_metas:
+    data, meta = await store.get(m["name"], m["version"])
+    obj = json.loads(data)
+    sequential_json_results.append((obj, meta))
+sequential_json_elapsed = time.perf_counter() - t0
+
+print(f"Sequential get+decode ({N_ITEMS} calls): {sequential_json_elapsed:.3f}s")
+
+# %% [markdown]
+# ### Batch: single `batch_get_json` call
+
+# %%
+t0 = time.perf_counter()
+batch_json_results = await store.batch_get_json(json_uris)
+batch_json_elapsed = time.perf_counter() - t0
+
+print(f"Batch get_json ({N_ITEMS} items):        {batch_json_elapsed:.3f}s")
+
+# %% [markdown]
+# ### Speedup
+
+# %%
+json_speedup = sequential_json_elapsed / batch_json_elapsed
+print(f"Speedup: {json_speedup:.1f}x")
+
+# %% [markdown]
+# ### Verify correctness
+
+# %%
+json_errors = [r for r in batch_json_results if isinstance(r, Exception)]
+assert json_errors == [], f"Expected no errors, got: {json_errors}"
+
+for i, ((seq_obj, seq_meta), batch_r) in enumerate(
+    zip(sequential_json_results, batch_json_results)
+):
+    batch_obj, batch_meta = batch_r
+    assert seq_obj == batch_obj, f"Data mismatch at position {i}"
+    assert seq_meta["version"] == batch_meta["version"], (
+        f"Version mismatch at position {i}"
+    )
+
+print(f"All {N_ITEMS} results match. JSON objects and versions verified.")
+
+# %% [markdown]
+# ### Summary
+
+# %%
+print()
+print("=" * 50)
+print(f"  Items:       {N_ITEMS}")
+print(f"  Sequential:  {sequential_json_elapsed:.3f}s  ({sequential_json_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(f"  Batch:       {batch_json_elapsed:.3f}s  ({batch_json_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(f"  Speedup:     {json_speedup:.1f}x")
+print("=" * 50)

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use chrono::{Datelike, Timelike};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDateTime, PyDict, PyList, PyTuple, PyTzInfo};
+use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
 use liminalds_core::{
     ArrowCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError,
@@ -52,6 +52,45 @@ fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound
         serde_json::to_string(value).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let json_mod = py.import("json")?;
     json_mod.call_method1("loads", (json_str,))
+}
+
+/// Convert `serde_json::Value` directly into Python objects without
+/// round-tripping through JSON text.  This is used by `batch_get_json`
+/// where the parse happens outside the GIL for parallelism.
+fn serde_value_to_py<'py>(
+    py: Python<'py>,
+    value: serde_json::Value,
+) -> PyResult<Bound<'py, PyAny>> {
+    match value {
+        serde_json::Value::Null => Ok(PyNone::get(py).to_owned().into_any()),
+        serde_json::Value::Bool(b) => Ok(PyBool::new(py, b).to_owned().into_any()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any().into_any())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)?.into_any().into_any())
+            } else if let Some(f) = n.as_f64() {
+                Ok(PyFloat::new(py, f).into_any())
+            } else {
+                Err(PyValueError::new_err("unsupported JSON number"))
+            }
+        }
+        serde_json::Value::String(s) => Ok(PyString::new(py, &s).into_any()),
+        serde_json::Value::Array(arr) => {
+            let list = PyList::empty(py);
+            for v in arr {
+                list.append(serde_value_to_py(py, v)?)?;
+            }
+            Ok(list.into_any())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, serde_value_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any())
+        }
+    }
 }
 
 /// Convert `ContentType` to a Python `dict`.
@@ -425,7 +464,10 @@ where
         match slot {
             BatchSlot::Fetch(_, _) => {
                 match fetch_iter.next().expect("fetch count matches Fetch slots") {
-                    Ok(item) => list.append(to_py(py, item)?)?,
+                    Ok(item) => match to_py(py, item) {
+                        Ok(val) => list.append(val)?,
+                        Err(e) => list.append(e.into_value(py).into_any())?,
+                    },
                     Err(e) => list.append(map_err(e).into_value(py).into_any())?,
                 }
             }
@@ -1212,6 +1254,90 @@ impl PyLiminalDS {
                         metadata_to_dict(py, meta, layer)?.into_bound(py);
                     PyTuple::new(py, [py_batch, py_meta]).map(|t| t.into_any())
                 })
+            })
+        })
+    }
+
+    /// Fetch and deserialize JSON items concurrently.
+    ///
+    /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
+    /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
+    /// against the store's layers.
+    ///
+    /// Returns a list of the same length as `uris`.  Each element is either a
+    /// ``(object, metadata_dict)`` tuple (on success) or an exception object
+    /// (on per-item failure).  Items whose stored content type is not JSON
+    /// produce a per-item ``ValueError``.  A failed item does **not** abort
+    /// the batch.
+    ///
+    /// ```python
+    /// results = await store.batch_get_json(uris, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         obj, meta = r
+    ///         print(meta["name"], obj)
+    /// ```
+    #[pyo3(signature = (uris, *, concurrency=None))]
+    fn batch_get_json<'py>(
+        &self,
+        py: Python<'py>,
+        uris: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let inner = self.inner.clone();
+        let layer_roots: Vec<String> =
+            inner.layer_roots().iter().map(|s| s.to_string()).collect();
+
+        let slots = resolve_batch_uris(py, &uris, &layer_roots)?;
+        let fetch_items = fetch_items_from_slots(&slots);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+                fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
+
+            // Parse JSON outside the GIL so deserialization is parallel.
+            let parsed_results: Vec<Result<(serde_json::Value, SystemMetadata, usize), _>> =
+                fetch_results
+                    .into_iter()
+                    .map(|r| {
+                        r.and_then(|(data, meta, layer_idx)| {
+                            match &meta.content_type {
+                                ContentType::Json => {}
+                                other => {
+                                    return Err(LiminalDsError::UnsupportedContentType {
+                                        content_type: format!("{:?}", other),
+                                    });
+                                }
+                            }
+                            let value: serde_json::Value =
+                                serde_json::from_slice(&data)?;
+                            Ok((value, meta, layer_idx))
+                        })
+                    })
+                    .collect();
+
+            Python::attach(|py| {
+                assemble_batch_list(
+                    py,
+                    &slots,
+                    parsed_results,
+                    |py, (value, meta, layer_idx)| {
+                        let py_obj = serde_value_to_py(py, value)?;
+                        let layer = get_layer(&inner, layer_idx)?;
+                        let py_meta: Bound<'_, PyAny> =
+                            metadata_to_dict(py, meta, layer)?.into_bound(py);
+                        PyTuple::new(py, [py_obj, py_meta]).map(|t| t.into_any())
+                    },
+                )
             })
         })
     }

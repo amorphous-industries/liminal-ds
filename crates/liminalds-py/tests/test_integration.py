@@ -1059,3 +1059,106 @@ class TestBatchGetArrow:
         assert isinstance(results[0], Exception), (
             "binary item fetched via batch_get_arrow should return an exception"
         )
+
+
+# ---------------------------------------------------------------------------
+# batch_get_json
+# ---------------------------------------------------------------------------
+
+class TestBatchGetJson:
+    async def test_all_found_returns_tuples(self, store):
+        js_a = store.json("json_batch/a")
+        js_b = store.json("json_batch/b")
+        meta_a = await js_a.put({"x": 1})
+        meta_b = await js_b.put({"y": 2})
+
+        results = await store.batch_get_json([meta_a["uri"], meta_b["uri"]])
+
+        assert len(results) == 2
+        obj_a, dict_a = results[0]
+        assert obj_a == {"x": 1}
+        assert dict_a["name"] == "json_batch/a"
+        assert dict_a["version"] == meta_a["version"]
+
+        obj_b, dict_b = results[1]
+        assert obj_b == {"y": 2}
+        assert dict_b["name"] == "json_batch/b"
+        assert dict_b["version"] == meta_b["version"]
+
+    async def test_partial_failure_returns_exception_object(self, store):
+        js = store.json("json_batch/exists")
+        meta = await js.put({"ok": True})
+
+        results = await store.batch_get_json([meta["uri"], "json_batch/missing"])
+
+        assert len(results) == 2
+        obj, meta_dict = results[0]
+        assert obj == {"ok": True}
+        assert meta_dict["version"] == meta["version"]
+        assert isinstance(results[1], Exception), "missing item should be an exception object"
+
+    async def test_ordering_preserved(self, store):
+        n = 8
+        metas = []
+        for i in range(n):
+            js = store.json(f"json_batch/order{i:02d}")
+            m = await js.put({"i": i})
+            metas.append(m)
+
+        uris = [m["uri"] for m in metas]
+        results = await store.batch_get_json(uris)
+
+        assert len(results) == n
+        for i, result in enumerate(results):
+            obj, meta_dict = result
+            assert obj == {"i": i}, f"data at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
+
+    async def test_versioned_uri_pinned(self, store):
+        js = store.json("json_batch/ver")
+        v1 = await js.put({"v": 1})
+        v2 = await js.put({"v": 2})
+
+        results = await store.batch_get_json([v1["uri"], v2["uri"]])
+
+        assert len(results) == 2
+        obj_v1, dict_v1 = results[0]
+        assert obj_v1 == {"v": 1}
+        assert dict_v1["version"] == v1["version"]
+
+        obj_v2, dict_v2 = results[1]
+        assert obj_v2 == {"v": 2}
+        assert dict_v2["version"] == v2["version"]
+
+    async def test_empty_batch_returns_empty_list(self, store):
+        results = await store.batch_get_json([])
+        assert results == []
+
+    async def test_concurrency_kwarg_accepted(self, store):
+        js = store.json("json_batch/conc")
+        meta = await js.put({"c": True})
+        results = await store.batch_get_json([meta["uri"]], concurrency=5)
+        assert len(results) == 1
+        obj, _ = results[0]
+        assert obj == {"c": True}
+
+    async def test_relative_uri_accepted(self, store):
+        js = store.json("json_batch/rel")
+        meta = await js.put({"rel": True})
+        versioned_rel = f"json_batch/rel?version={meta['version']}"
+
+        results = await store.batch_get_json([versioned_rel])
+        assert len(results) == 1
+        obj, meta_dict = results[0]
+        assert obj == {"rel": True}
+        assert meta_dict["version"] == meta["version"]
+
+    async def test_wrong_content_type_returns_exception(self, store):
+        await store.put("json_batch/binary-item", b"not json", "binary")
+
+        results = await store.batch_get_json(["json_batch/binary-item"])
+
+        assert len(results) == 1
+        assert isinstance(results[0], Exception), (
+            "binary item fetched via batch_get_json should return an exception"
+        )
