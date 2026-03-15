@@ -217,7 +217,7 @@ class TestDelete:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-class TestArrow:
+class TestFeather:
     async def test_put_get_feather(self, store):
         batch = pa.record_batch(
             {"x": [1, 2, 3], "name": ["alice", "bob", "carol"]},
@@ -248,7 +248,7 @@ class TestArrow:
 
     async def test_get_feather_on_non_feather_raises(self, store):
         await store.put("json/item", b"{}", "json")
-        with pytest.raises(ValueError, match="expected arrow"):
+        with pytest.raises(ValueError, match="expected feather"):
             await store.get_feather("json/item")
 
     async def test_get_feather_not_found_raises(self, store):
@@ -261,7 +261,7 @@ class TestArrow:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
-class TestPandas:
+class TestDataFrame:
     async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
         meta = await store.put_dataframe("pandas/data", df)
@@ -296,7 +296,7 @@ class TestPandas:
 
     async def test_get_dataframe_on_non_feather_raises(self, store):
         await store.put("pandas/json", b"{}", "json")
-        with pytest.raises(ValueError, match="expected arrow"):
+        with pytest.raises(ValueError, match="expected feather"):
             await store.get_dataframe("pandas/json")
 
     async def test_put_dataframe_compression_zstd(self, store):
@@ -363,7 +363,7 @@ class TestJsonMethods:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-class TestArrowMethods:
+class TestFeatherMethods:
     async def test_put_get_round_trip(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
         meta = await store.put_feather("typed/arrow_data", batch)
@@ -384,7 +384,7 @@ class TestArrowMethods:
 
     async def test_get_wrong_type_raises(self, store):
         await store.put("typed/json_for_arrow", b"{}", "json")
-        with pytest.raises(ValueError, match="expected arrow"):
+        with pytest.raises(ValueError, match="expected feather"):
             await store.get_feather("typed/json_for_arrow")
 
     async def test_list_versions_and_delete(self, store):
@@ -401,7 +401,7 @@ class TestArrowMethods:
 
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
-class TestArrowPandasMethods:
+class TestFeatherDataFrameMethods:
     async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
 
@@ -988,7 +988,7 @@ class TestBatchGetRaw:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-class TestBatchGetArrow:
+class TestBatchGetFeather:
     async def test_all_found_returns_tuples(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         meta_a, meta_b = await asyncio.gather(
