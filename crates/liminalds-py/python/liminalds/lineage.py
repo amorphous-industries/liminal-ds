@@ -27,7 +27,7 @@ def parents_from(*metadata_dicts: dict) -> list[str]:
 def _parse_layer_root(layer_root: str) -> tuple[str, str]:
     """Parse an S3 root URL into (bucket, prefix)."""
     if layer_root.startswith("s3://"):
-        rest = layer_root[len("s3://"):]
+        rest = layer_root[len("s3://") :]
     else:
         rest = layer_root
     slash = rest.find("/")
@@ -62,7 +62,7 @@ def _resolve_store(stores: list, uri_str: str):
             if layer_prefix:
                 expected_prefix = f"{layer_prefix}/"
                 if parsed.name.startswith(expected_prefix):
-                    item_name = parsed.name[len(expected_prefix):]
+                    item_name = parsed.name[len(expected_prefix) :]
                     if len(layer_prefix) > best_prefix_len:
                         best_store = store
                         best_item_name = item_name
@@ -77,11 +77,8 @@ def _resolve_store(stores: list, uri_str: str):
     if best_store is not None:
         return best_store, best_item_name
 
-    all_layers = [l for s in stores for l in s.layers]
-    raise ValueError(
-        f"No store found for URI '{uri_str}'. "
-        f"Available layers: {all_layers}"
-    )
+    all_layers = [layer for s in stores for layer in s.layers]
+    raise ValueError(f"No store found for URI '{uri_str}'. Available layers: {all_layers}")
 
 
 async def lineage_graph(
@@ -214,8 +211,6 @@ async def stale_items(
                 )
 
         if stale_parents:
-            results.append(
-                {"item": node_uri, "stale_parents": stale_parents}
-            )
+            results.append({"item": node_uri, "stale_parents": stale_parents})
 
     return results

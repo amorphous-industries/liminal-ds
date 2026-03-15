@@ -34,7 +34,6 @@
 # - Report wall-clock speedup
 
 # %%
-import asyncio
 import time
 import uuid
 
@@ -122,8 +121,10 @@ print(f"All {N_ITEMS} results match. Metadata fields verified.")
 print()
 print("=" * 50)
 print(f"  Items:       {N_ITEMS}")
-print(f"  Sequential:  {sequential_elapsed:.3f}s  ({sequential_elapsed/N_ITEMS*1000:.1f} ms/item)")
-print(f"  Batch:       {batch_elapsed:.3f}s  ({batch_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(
+    f"  Sequential:  {sequential_elapsed:.3f}s  ({sequential_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
+print(f"  Batch:       {batch_elapsed:.3f}s  ({batch_elapsed / N_ITEMS * 1000:.1f} ms/item)")
 print(f"  Speedup:     {speedup:.1f}x")
 print("=" * 50)
 
@@ -187,9 +188,7 @@ print(f"Speedup: {raw_speedup:.1f}x")
 raw_errors = [r for r in batch_raw_results if isinstance(r, Exception)]
 assert raw_errors == [], f"Expected no errors, got: {raw_errors}"
 
-for i, ((seq_data, seq_meta), batch_r) in enumerate(
-    zip(sequential_raw_results, batch_raw_results)
-):
+for i, ((seq_data, seq_meta), batch_r) in enumerate(zip(sequential_raw_results, batch_raw_results)):
     batch_data, batch_meta = batch_r
     assert seq_data == batch_data, f"Data mismatch at position {i}"
     assert seq_meta["version"] == batch_meta["version"], (
@@ -205,8 +204,12 @@ print(f"All {N_ITEMS} results match. Data and metadata fields verified.")
 print()
 print("=" * 50)
 print(f"  Items:       {N_ITEMS}")
-print(f"  Sequential:  {sequential_raw_elapsed:.3f}s  ({sequential_raw_elapsed/N_ITEMS*1000:.1f} ms/item)")
-print(f"  Batch:       {batch_raw_elapsed:.3f}s  ({batch_raw_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(
+    f"  Sequential:  {sequential_raw_elapsed:.3f}s  ({sequential_raw_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
+print(
+    f"  Batch:       {batch_raw_elapsed:.3f}s  ({batch_raw_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
 print(f"  Speedup:     {raw_speedup:.1f}x")
 print("=" * 50)
 
@@ -286,9 +289,7 @@ for i, ((seq_batch, seq_meta), batch_r) in enumerate(
 ):
     batch_rb, batch_meta = batch_r
     assert seq_batch.equals(batch_rb), f"Data mismatch at position {i}"
-    assert seq_meta["version"] == batch_meta["version"], (
-        f"Version mismatch at position {i}"
-    )
+    assert seq_meta["version"] == batch_meta["version"], f"Version mismatch at position {i}"
 
 print(f"All {N_ITEMS} results match. Row counts and versions verified.")
 
@@ -299,8 +300,12 @@ print(f"All {N_ITEMS} results match. Row counts and versions verified.")
 print()
 print("=" * 50)
 print(f"  Items:       {N_ITEMS}")
-print(f"  Sequential:  {sequential_arrow_elapsed:.3f}s  ({sequential_arrow_elapsed/N_ITEMS*1000:.1f} ms/item)")
-print(f"  Batch:       {batch_arrow_elapsed:.3f}s  ({batch_arrow_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(
+    f"  Sequential:  {sequential_arrow_elapsed:.3f}s  ({sequential_arrow_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
+print(
+    f"  Batch:       {batch_arrow_elapsed:.3f}s  ({batch_arrow_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
 print(f"  Speedup:     {arrow_speedup:.1f}x")
 print("=" * 50)
 
@@ -378,9 +383,7 @@ for i, ((seq_obj, seq_meta), batch_r) in enumerate(
 ):
     batch_obj, batch_meta = batch_r
     assert seq_obj == batch_obj, f"Data mismatch at position {i}"
-    assert seq_meta["version"] == batch_meta["version"], (
-        f"Version mismatch at position {i}"
-    )
+    assert seq_meta["version"] == batch_meta["version"], f"Version mismatch at position {i}"
 
 print(f"All {N_ITEMS} results match. JSON objects and versions verified.")
 
@@ -391,8 +394,12 @@ print(f"All {N_ITEMS} results match. JSON objects and versions verified.")
 print()
 print("=" * 50)
 print(f"  Items:       {N_ITEMS}")
-print(f"  Sequential:  {sequential_json_elapsed:.3f}s  ({sequential_json_elapsed/N_ITEMS*1000:.1f} ms/item)")
-print(f"  Batch:       {batch_json_elapsed:.3f}s  ({batch_json_elapsed/N_ITEMS*1000:.1f} ms/item)")
+print(
+    f"  Sequential:  {sequential_json_elapsed:.3f}s  ({sequential_json_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
+print(
+    f"  Batch:       {batch_json_elapsed:.3f}s  ({batch_json_elapsed / N_ITEMS * 1000:.1f} ms/item)"
+)
 print(f"  Speedup:     {json_speedup:.1f}x")
 print("=" * 50)
 
@@ -461,4 +468,4 @@ for i, (result, expected_type) in enumerate(zip(mixed_results, mixed_expected_ty
 json_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is dict)
 arrow_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is pa.RecordBatch)
 print(f"All {len(mixed_results)} results verified: {json_count} JSON + {arrow_count} Arrow")
-print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed/len(mixed_uris)*1000:.1f} ms/item)")
+print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed / len(mixed_uris) * 1000:.1f} ms/item)")

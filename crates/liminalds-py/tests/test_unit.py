@@ -6,17 +6,18 @@ credentials or a real S3 bucket.
 """
 
 import datetime
+
 import pytest
 
 import liminalds
 from liminalds import LdsUri
-from liminalds.lineage import parents_from, _parse_layer_root, _resolve_store
 from liminalds._liminalds import _resolve_uri
-
+from liminalds.lineage import _parse_layer_root, _resolve_store, parents_from
 
 # ---------------------------------------------------------------------------
 # LdsUri
 # ---------------------------------------------------------------------------
+
 
 class TestLdsUri:
     def test_parse_relative_versioned(self):
@@ -34,7 +35,9 @@ class TestLdsUri:
         assert uri.is_versioned is False
 
     def test_parse_absolute_versioned(self):
-        uri = LdsUri.parse("lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z")
+        uri = LdsUri.parse(
+            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+        )
         assert uri.is_absolute is True
         assert uri.is_versioned is True
         assert uri.bucket == "my-bucket"
@@ -53,8 +56,15 @@ class TestLdsUri:
         assert uri.is_versioned is False
 
     def test_absolute_constructor(self):
-        uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
-        assert str(uri) == "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+        uri = LdsUri.absolute(
+            "s3://my-bucket/relatrix",
+            "features/extraction",
+            "LDS20260308.143022.518734Z",
+        )
+        assert (
+            str(uri)
+            == "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+        )
         assert uri.is_absolute is True
         assert uri.bucket == "my-bucket"
         assert uri.prefix == "relatrix"
@@ -118,6 +128,7 @@ class TestLdsUri:
 # lds_to_datetime
 # ---------------------------------------------------------------------------
 
+
 class TestCdsToDatetime:
     def test_round_trip_fixed_timestamp(self):
         cds = "LDS20260307.191028.123456Z"
@@ -148,6 +159,7 @@ class TestCdsToDatetime:
 # datetime_to_lds
 # ---------------------------------------------------------------------------
 
+
 class TestDatetimeToCds:
     def test_round_trip_utc_datetime(self):
         dt = datetime.datetime(2026, 3, 7, 19, 10, 28, 123456, tzinfo=datetime.timezone.utc)
@@ -171,6 +183,7 @@ class TestDatetimeToCds:
 # lds_to_datetime / datetime_to_lds round-trip
 # ---------------------------------------------------------------------------
 
+
 class TestRoundTrip:
     def test_lds_to_datetime_to_lds(self):
         original = "LDS20260307.191028.123456Z"
@@ -188,6 +201,7 @@ class TestRoundTrip:
 # ---------------------------------------------------------------------------
 # LiminalDS.layers property
 # ---------------------------------------------------------------------------
+
 
 class TestLayers:
     def test_layers_attribute_exists(self):
@@ -212,17 +226,24 @@ class TestLayers:
 
         store = await liminalds.LiminalDS.create(["s3://bucket/prefix"])
         with pytest.raises(AttributeError):
-            store.layers = []
+            store.layers = []  # type: ignore[misc]  # intentionally testing read-only property
 
 
 # ---------------------------------------------------------------------------
 # lineage.parents_from
 # ---------------------------------------------------------------------------
 
+
 class TestParentsFrom:
     def test_extracts_uris(self):
-        meta1 = {"uri": "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z", "name": "item1"}
-        meta2 = {"uri": "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z", "name": "item2"}
+        meta1 = {
+            "uri": "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z",
+            "name": "item1",
+        }
+        meta2 = {
+            "uri": "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+            "name": "item2",
+        }
         result = parents_from(meta1, meta2)
         assert result == [
             "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z",
@@ -241,9 +262,13 @@ class TestParentsFrom:
 # lineage._parse_layer_root
 # ---------------------------------------------------------------------------
 
+
 class TestParseLayerRoot:
     def test_bucket_and_prefix(self):
-        assert _parse_layer_root("s3://my-bucket/my-prefix") == ("my-bucket", "my-prefix")
+        assert _parse_layer_root("s3://my-bucket/my-prefix") == (
+            "my-bucket",
+            "my-prefix",
+        )
 
     def test_deep_prefix(self):
         assert _parse_layer_root("s3://my-bucket/a/b/c") == ("my-bucket", "a/b/c")
@@ -259,8 +284,10 @@ class TestParseLayerRoot:
 # lineage._resolve_store
 # ---------------------------------------------------------------------------
 
+
 class _FakeStore:
     """Minimal mock with a .layers property for testing _resolve_store."""
+
     def __init__(self, layer_roots):
         self._layers = layer_roots
 
@@ -343,6 +370,7 @@ class TestResolveStore:
 # ---------------------------------------------------------------------------
 # _resolve_uri
 # ---------------------------------------------------------------------------
+
 
 class TestResolveUri:
     VERSION = "LDS20260308.143022.518734Z"

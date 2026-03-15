@@ -16,16 +16,18 @@ import pytest
 import pytest_asyncio
 
 import liminalds
-from liminalds.lineage import parents_from, lineage_graph, stale_items
+from liminalds.lineage import lineage_graph, parents_from, stale_items
 
 try:
     import pyarrow as pa
+
     HAS_PYARROW = True
 except ImportError:
     HAS_PYARROW = False
 
 try:
     import pandas as pd
+
     HAS_PANDAS = True
 except ImportError:
     HAS_PANDAS = False
@@ -48,6 +50,7 @@ async def store():
 # Direct (synchronous) instantiation
 # ---------------------------------------------------------------------------
 
+
 class TestDirectInstantiation:
     async def test_sync_constructor_works(self):
         """LiminalDS(layers) should create a working store."""
@@ -62,6 +65,7 @@ class TestDirectInstantiation:
 # ---------------------------------------------------------------------------
 # put / get round-trip
 # ---------------------------------------------------------------------------
+
 
 class TestPutGet:
     async def test_put_and_get_binary(self, store):
@@ -131,6 +135,7 @@ class TestPutGet:
 # list
 # ---------------------------------------------------------------------------
 
+
 class TestList:
     async def test_list_returns_all_items(self, store):
         await store.put("a/item", b"data", "binary")
@@ -168,6 +173,7 @@ class TestList:
 # list_versions
 # ---------------------------------------------------------------------------
 
+
 class TestListVersions:
     async def test_list_versions_ascending_order(self, store):
         await store.put("item", b"v1", "binary")
@@ -193,6 +199,7 @@ class TestListVersions:
 # delete
 # ---------------------------------------------------------------------------
 
+
 class TestDelete:
     async def test_delete_makes_get_raise_key_error(self, store):
         await store.put("item", b"data", "binary")
@@ -215,6 +222,7 @@ class TestDelete:
 # ---------------------------------------------------------------------------
 # put_feather / get_feather
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestFeather:
@@ -259,6 +267,7 @@ class TestFeather:
 # ---------------------------------------------------------------------------
 # put_dataframe / get_dataframe
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
 class TestDataFrame:
@@ -311,6 +320,7 @@ class TestDataFrame:
 # JSON methods: store.put_json() / store.get_json()
 # ---------------------------------------------------------------------------
 
+
 class TestJsonMethods:
     async def test_put_get_round_trip(self, store):
         meta = await store.put_json("config/settings", {"key": "value", "count": 42})
@@ -361,6 +371,7 @@ class TestJsonMethods:
 # ---------------------------------------------------------------------------
 # Feather methods: store.put_feather() / store.get_feather()
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestFeatherMethods:
@@ -434,6 +445,7 @@ class TestFeatherDataFrameMethods:
 # Binary methods: store.put() / store.get() with "binary" content type
 # ---------------------------------------------------------------------------
 
+
 class TestBinaryMethods:
     async def test_put_get_round_trip(self, store):
         meta = await store.put("typed/bin_data", b"hello world", "binary")
@@ -460,13 +472,16 @@ class TestBinaryMethods:
             await store.get("typed/bin_versions")
 
     async def test_user_metadata(self, store):
-        meta = await store.put("typed/bin_meta", b"data", "binary", user_metadata={"source": "test"})
+        meta = await store.put(
+            "typed/bin_meta", b"data", "binary", user_metadata={"source": "test"}
+        )
         assert meta["user_metadata"] == {"source": "test"}
 
 
 # ---------------------------------------------------------------------------
 # Metadata URI injection
 # ---------------------------------------------------------------------------
+
 
 class TestMetadataUri:
     """Verify the 'uri' field in metadata dicts."""
@@ -539,6 +554,7 @@ class TestMetadataUri:
 # URI validation
 # ---------------------------------------------------------------------------
 
+
 class TestUriValidation:
     async def test_put_json_with_absolute_uri(self, store):
         """put_json should accept an absolute lds:// URI matching the write layer."""
@@ -585,6 +601,7 @@ class TestUriValidation:
 # ---------------------------------------------------------------------------
 # Lineage helpers
 # ---------------------------------------------------------------------------
+
 
 class TestLineage:
     async def test_parents_from_with_real_metadata(self, store):
@@ -733,9 +750,7 @@ class TestLineage:
             user_metadata={"parents": parents_from(parent)},
         )
 
-        graph = await lineage_graph(
-            child["uri"], stores=[store_a, store_b]
-        )
+        graph = await lineage_graph(child["uri"], stores=[store_a, store_b])
         assert child["uri"] in graph
         assert parent["uri"] in graph
         assert graph[child["uri"]]["parents"] == [parent["uri"]]
@@ -783,6 +798,7 @@ class TestLineage:
 # batch_get_metadata
 # ---------------------------------------------------------------------------
 
+
 class TestBatchGetMetadata:
     async def test_all_found_returns_dicts(self, store):
         meta_a, meta_b = await asyncio.gather(
@@ -812,10 +828,9 @@ class TestBatchGetMetadata:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = await asyncio.gather(*(
-            store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary")
-            for i in range(n)
-        ))
+        metas = await asyncio.gather(
+            *(store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary") for i in range(n))
+        )
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_metadata(uris)
@@ -874,9 +889,11 @@ class TestBatchGetMetadata:
         assert isinstance(results[0], dict)
         assert results[0]["version"] == meta["version"]
 
+
 # ---------------------------------------------------------------------------
 # batch_get_raw
 # ---------------------------------------------------------------------------
+
 
 class TestBatchGetRaw:
     async def test_all_found_returns_tuples(self, store):
@@ -912,10 +929,9 @@ class TestBatchGetRaw:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = await asyncio.gather(*(
-            store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary")
-            for i in range(n)
-        ))
+        metas = await asyncio.gather(
+            *(store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary") for i in range(n))
+        )
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_raw(uris)
@@ -924,7 +940,9 @@ class TestBatchGetRaw:
         for i, result in enumerate(results):
             data, meta_dict = result
             assert data == f"payload{i}".encode(), f"data at position {i} should match"
-            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"], (
+                f"version at position {i} should match"
+            )
 
     async def test_versioned_uri_pinned(self, store):
         v1 = await store.put("raw/ver", b"v1", "binary")
@@ -987,6 +1005,7 @@ class TestBatchGetRaw:
 # batch_get_feather
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestBatchGetFeather:
     async def test_all_found_returns_tuples(self, store):
@@ -1026,10 +1045,9 @@ class TestBatchGetFeather:
     async def test_ordering_preserved(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         n = 5
-        metas = await asyncio.gather(*(
-            store.put_feather(f"feather/order{i:02d}", batch)
-            for i in range(n)
-        ))
+        metas = await asyncio.gather(
+            *(store.put_feather(f"feather/order{i:02d}", batch) for i in range(n))
+        )
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_feather(uris)
@@ -1038,8 +1056,12 @@ class TestBatchGetFeather:
         for i, result in enumerate(results):
             got, meta_dict = result
             assert isinstance(got, pa.RecordBatch), f"position {i} should be a RecordBatch"
-            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
-            assert meta_dict["name"] == f"feather/order{i:02d}", f"name at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"], (
+                f"version at position {i} should match"
+            )
+            assert meta_dict["name"] == f"feather/order{i:02d}", (
+                f"name at position {i} should match"
+            )
 
     async def test_versioned_uri_pinned(self, store):
         batch_v1 = pa.record_batch({"col": [1]})
@@ -1096,6 +1118,7 @@ class TestBatchGetFeather:
 # batch_get_json
 # ---------------------------------------------------------------------------
 
+
 class TestBatchGetJson:
     async def test_all_found_returns_tuples(self, store):
         meta_a, meta_b = await asyncio.gather(
@@ -1129,10 +1152,9 @@ class TestBatchGetJson:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = await asyncio.gather(*(
-            store.put_json(f"json_batch/order{i:02d}", {"i": i})
-            for i in range(n)
-        ))
+        metas = await asyncio.gather(
+            *(store.put_json(f"json_batch/order{i:02d}", {"i": i}) for i in range(n))
+        )
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_json(uris)
@@ -1141,7 +1163,9 @@ class TestBatchGetJson:
         for i, result in enumerate(results):
             obj, meta_dict = result
             assert obj == {"i": i}, f"data at position {i} should match"
-            assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
+            assert meta_dict["version"] == metas[i]["version"], (
+                f"version at position {i} should match"
+            )
 
     async def test_versioned_uri_pinned(self, store):
         v1 = await store.put_json("json_batch/ver", {"v": 1})
@@ -1194,6 +1218,7 @@ class TestBatchGetJson:
 # batch_get_auto
 # ---------------------------------------------------------------------------
 
+
 class TestBatchGetAuto:
     async def test_json_item_returns_deserialized(self, store):
         meta = await store.put_json("auto/json_item", {"key": "value"})
@@ -1236,9 +1261,13 @@ class TestBatchGetAuto:
         batch = pa.record_batch({"v": [10, 20]})
         meta_arrow = await store.put_feather("auto/mixed_arrow", batch)
 
-        results = await store.batch_get_auto([
-            meta_json["uri"], meta_bin["uri"], meta_arrow["uri"],
-        ])
+        results = await store.batch_get_auto(
+            [
+                meta_json["uri"],
+                meta_bin["uri"],
+                meta_arrow["uri"],
+            ]
+        )
 
         assert len(results) == 3
 
@@ -1268,10 +1297,9 @@ class TestBatchGetAuto:
 
     async def test_ordering_preserved(self, store):
         n = 6
-        metas = await asyncio.gather(*(
-            store.put_json(f"auto/order{i:02d}", {"i": i})
-            for i in range(n)
-        ))
+        metas = await asyncio.gather(
+            *(store.put_json(f"auto/order{i:02d}", {"i": i}) for i in range(n))
+        )
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_auto(uris)
