@@ -43,6 +43,21 @@ async def store():
 
 
 # ---------------------------------------------------------------------------
+# Direct (synchronous) instantiation
+# ---------------------------------------------------------------------------
+
+class TestDirectInstantiation:
+    async def test_sync_constructor_works(self):
+        """LiminalDS(layers) should create a working store."""
+        store = liminalds.LiminalDS([make_test_root()])
+        meta = await store.put("sync/test", b'{"ok": true}', "json")
+        assert meta["name"] == "sync/test"
+        data, meta2 = await store.get("sync/test")
+        assert data == b'{"ok": true}'
+        assert meta2["version"] == meta["version"]
+
+
+# ---------------------------------------------------------------------------
 # put / get round-trip
 # ---------------------------------------------------------------------------
 

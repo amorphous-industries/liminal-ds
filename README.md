@@ -249,6 +249,10 @@ The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin
 import asyncio
 from liminalds import LiminalDS, lds_to_datetime, datetime_to_lds
 
+# Two ways to create a store:
+#   store = LiminalDS(["s3://..."])                # synchronous — blocks until ready
+#   store = await LiminalDS.create(["s3://..."])   # async — preferred inside coroutines
+
 async def main():
     store = await LiminalDS.create(["s3://mybucket/myapp/store"])
 

@@ -283,7 +283,11 @@ class BinaryAccessor:
 class LiminalDS:
     """Async S3-backed append-only data store.
 
-    Construct with the async factory::
+    Construct directly (synchronous)::
+
+        store = LiminalDS(["s3://my-bucket/prefix"])
+
+    Or with the async factory (preferred in async code)::
 
         store = await LiminalDS.create(["s3://my-bucket/prefix"])
 
@@ -291,9 +295,21 @@ class LiminalDS:
     writes go to the last layer.
     """
 
+    def __init__(self, layers: list[str]) -> None:
+        """Create a store synchronously from one or more S3 root URLs.
+
+        Blocks until AWS credentials are loaded. For use inside async
+        code, prefer :meth:`create` instead.
+        """
+        ...
+
     @staticmethod
     async def create(layers: list[str]) -> LiminalDS:
-        """Async factory — creates a store from one or more S3 root URLs."""
+        """Async factory — creates a store from one or more S3 root URLs.
+
+        Non-blocking alternative to direct instantiation — preferred
+        when called from within an async context.
+        """
         ...
 
     @property
