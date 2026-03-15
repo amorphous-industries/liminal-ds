@@ -545,7 +545,8 @@ impl PyLiminalDS {
 
     /// Store `data` under `name`. Returns a metadata dict.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None))]
     fn put<'py>(
         &self,
@@ -585,7 +586,8 @@ impl PyLiminalDS {
 
     /// Store a pyarrow RecordBatch or Table under `name`. Returns a metadata dict.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     ///
     /// ```python
     /// meta = await store.put_feather("my/table", record_batch, compression="lz4")
@@ -1086,7 +1088,8 @@ impl PyLiminalDS {
 
     /// Store a pandas DataFrame under `name`. Returns a metadata dict.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     ///
     /// ```python
     /// meta = await store.put_dataframe("my/data", df, compression="lz4")
@@ -1192,7 +1195,8 @@ impl PyLiminalDS {
 
     /// Store a JSON-serializable Python object under `name`. Returns a metadata dict.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     ///
     /// Serialization (Python → serde_json::Value) happens while holding the
     /// GIL; the S3 write runs GIL-free in Rust/tokio.
@@ -1272,8 +1276,6 @@ impl PyLiminalDS {
     }
 
     /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
-    ///
-    /// `prefix` may be a bare name prefix or an `lds://` URI prefix.
     #[pyo3(signature = (prefix=None))]
     fn list<'py>(&self, py: Python<'py>, prefix: Option<String>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
@@ -1318,7 +1320,8 @@ impl PyLiminalDS {
 
     /// Write a deletion marker for `name`.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     fn delete<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 

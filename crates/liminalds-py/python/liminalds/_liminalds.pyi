@@ -182,7 +182,8 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store raw bytes under *name*. Returns a metadata dict.
 
-        *name* may be a bare item name or an ``lds://`` URI.
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
         """
         ...
 
@@ -195,7 +196,8 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store a pyarrow RecordBatch or Table. Returns a metadata dict.
 
-        *name* may be a bare item name or an ``lds://`` URI.
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
         """
         ...
 
@@ -243,7 +245,8 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store a pandas DataFrame. Returns a metadata dict.
 
-        *name* may be a bare item name or an ``lds://`` URI.
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
         """
         ...
 
@@ -262,10 +265,7 @@ class LiminalDS:
         self,
         prefix: str | None = None,
     ) -> list[MetadataDict]:
-        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts.
-
-        *prefix* may be a bare name prefix or an ``lds://`` URI prefix.
-        """
+        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts."""
         ...
 
     async def list_versions(self, name: str) -> list[MetadataDict]:
@@ -278,7 +278,8 @@ class LiminalDS:
     async def delete(self, name: str) -> None:
         """Write a deletion marker for *name*.
 
-        *name* may be a bare item name or an ``lds://`` URI.
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
         """
         ...
 
