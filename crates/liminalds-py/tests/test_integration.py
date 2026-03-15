@@ -569,6 +569,16 @@ class TestUriValidation:
         with pytest.raises(ValueError, match="lds://"):
             await store.put_json("s3://bucket/prefix/name", {"v": 1})
 
+    async def test_get_json_wrong_layer_uri_raises(self, store):
+        """get_json with an absolute URI that doesn't match any layer should raise ValueError."""
+        with pytest.raises(ValueError, match="does not match"):
+            await store.get_json("lds://nonexistent-bucket/prefix/name")
+
+    async def test_delete_versioned_uri_raises(self, store):
+        """delete with a versioned URI should raise ValueError."""
+        with pytest.raises(ValueError, match="[Vv]ersioned"):
+            await store.delete("uri_test/x?version=LDS20260308.143022.518734Z")
+
 
 # ---------------------------------------------------------------------------
 # Lineage helpers

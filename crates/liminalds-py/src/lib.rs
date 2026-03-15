@@ -1180,6 +1180,9 @@ impl PyLiminalDS {
 
     /// Store a JSON-serializable Python object under `name`. Returns a metadata dict.
     ///
+    /// Serialization (Python → serde_json::Value) happens while holding the
+    /// GIL; the S3 write runs GIL-free in Rust/tokio.
+    ///
     /// ```python
     /// meta = await store.put_json("config/settings", {"key": "value"})
     /// ```
@@ -1194,13 +1197,16 @@ impl PyLiminalDS {
         let inner = self.inner.clone();
         let user_meta = py_user_metadata_to_json(py, user_metadata)?;
 
+        // Convert Python object → serde_json::Value while we hold the GIL.
         let json_mod = py.import("json")?;
         let json_str: String = json_mod.call_method1("dumps", (data,))?.extract()?;
-        let data = Bytes::from(json_str.into_bytes());
+        let value: serde_json::Value = serde_json::from_str(&json_str)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
+        // Delegate to Rust put_json — serializes to bytes GIL-free.
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner
-                .put(&name, data, ContentType::Json, user_meta)
+                .put_json(&name, &value, user_meta)
                 .await
                 .map_err(map_err)?;
             let wl = get_write_layer(&inner)?;
@@ -1210,6 +1216,9 @@ impl PyLiminalDS {
 
     /// Retrieve `name` as a deserialized Python object (dict/list/etc).
     /// Returns `(data, metadata_dict)`.
+    ///
+    /// JSON deserialization (bytes → serde_json::Value) runs GIL-free in
+    /// Rust; the final conversion to Python objects happens under the GIL.
     ///
     /// ```python
     /// data, meta = await store.get_json("config/settings")
@@ -1229,27 +1238,17 @@ impl PyLiminalDS {
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (data, meta, layer_idx) = inner
-                .get(&name, version_ts.as_ref())
+            // Delegate to Rust get_json — fetches, checks content type, and
+            // deserializes JSON to serde_json::Value all GIL-free.
+            let (value, meta, layer_idx) = inner
+                .get_json(&name, version_ts.as_ref())
                 .await
                 .map_err(map_err)?;
 
-            match &meta.content_type {
-                ContentType::Json => {}
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "expected json content type, got {:?}",
-                        other
-                    )));
-                }
-            }
-
             let layer = get_layer(&inner, layer_idx)?;
+            // Convert serde_json::Value → Python objects under the GIL.
             Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let json_mod = py.import("json")?;
-                let json_str =
-                    std::str::from_utf8(&data).map_err(|e| PyValueError::new_err(e.to_string()))?;
-                let py_data = json_mod.call_method1("loads", (json_str,))?;
+                let py_data = serde_value_to_py(py, value)?;
                 let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
                 Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
             })
