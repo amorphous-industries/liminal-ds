@@ -1,4 +1,4 @@
-pub mod arrow;
+pub mod feather;
 pub mod error;
 pub mod layer;
 pub mod metadata;
@@ -9,7 +9,7 @@ pub mod uri;
 
 pub use error::LiminalDsError;
 pub use layer::Layer;
-pub use metadata::{ArrowCompression, ContentType, SystemMetadata};
+pub use metadata::{FeatherCompression, ContentType, SystemMetadata};
 pub use store::LiminalDS;
 pub use timestamp::LdsTimestamp;
 pub use uri::LdsUri;

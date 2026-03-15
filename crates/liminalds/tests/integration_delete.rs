@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS};
+use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -102,7 +102,7 @@ async fn test_delete_invalid_name_rejected() {
 
 #[tokio::test]
 #[ignore]
-async fn test_delete_arrow_item() {
+async fn test_delete_feather_item() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -114,16 +114,16 @@ async fn test_delete_arrow_item() {
     .unwrap();
 
     store
-        .put_arrow("arrow/to/delete", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/to/delete", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow should succeed");
+        .expect("put_feather should succeed");
 
     store
-        .delete("arrow/to/delete")
+        .delete("feather/to/delete")
         .await
         .expect("delete should succeed");
 
-    let result = store.get_arrow("arrow/to/delete", None).await;
+    let result = store.get_feather("feather/to/delete", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound after delete, got: {:?}",

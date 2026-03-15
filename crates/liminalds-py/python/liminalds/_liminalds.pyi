@@ -33,7 +33,7 @@ Compression = Literal["lz4", "zstd", "none"]
 #   name             : str
 #   version          : str  (LDS timestamp)
 #   size             : int  (bytes)
-#   content_type     : dict[str, str]  – {"type": "json"|"arrow"|"binary"|"deleted", ...}
+#   content_type     : dict[str, str]  – {"type": "json"|"feather"|"binary"|"deleted", ...}
 #   written_at       : datetime.datetime  (timezone-aware UTC)
 #   user_metadata    : dict[str, Any] | None
 #   uri              : str  (lds:// URI)
@@ -176,14 +176,14 @@ class LiminalDS:
         self,
         name: str,
         data: bytes,
-        content_type: Literal["json", "arrow", "binary"],
+        content_type: Literal["json", "feather", "binary"],
         user_metadata: UserMetadata | None = None,
         mime_type: str | None = None,
     ) -> MetadataDict:
         """Store raw bytes under *name*. Returns a metadata dict."""
         ...
 
-    async def put_arrow(
+    async def put_feather(
         self,
         name: str,
         data: Any,
@@ -213,7 +213,7 @@ class LiminalDS:
         """
         ...
 
-    async def get_arrow(
+    async def get_feather(
         self,
         name: str,
         version: VersionArg | None = None,
@@ -221,7 +221,7 @@ class LiminalDS:
         """Retrieve *name* as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``."""
         ...
 
-    async def put_pandas(
+    async def put_dataframe(
         self,
         name: str,
         df: Any,
@@ -232,7 +232,7 @@ class LiminalDS:
         """Store a pandas DataFrame. Returns a metadata dict."""
         ...
 
-    async def get_pandas(
+    async def get_dataframe(
         self,
         name: str,
         version: VersionArg | None = None,
@@ -283,13 +283,13 @@ class LiminalDS:
         """
         ...
 
-    async def batch_get_arrow(
+    async def batch_get_feather(
         self,
         uris: list[str],
         *,
         concurrency: int | None = None,
     ) -> list[tuple[Any, MetadataDict] | Exception]:
-        """Fetch and decode Arrow items concurrently.
+        """Fetch and decode Feather items concurrently.
 
         Returns a list of the same length as *uris*.  Each element is either
         a ``(pyarrow.RecordBatch, metadata_dict)`` tuple or an exception object.
@@ -318,7 +318,7 @@ class LiminalDS:
         """Fetch multiple items concurrently with automatic type-based deserialization.
 
         Each item is deserialized according to its stored ``content_type``:
-        ``json`` → Python object, ``arrow`` → ``pyarrow.RecordBatch``,
+        ``json`` → Python object, ``feather`` → ``pyarrow.RecordBatch``,
         ``binary`` → ``bytes``.
 
         Returns a list of the same length as *uris*.  Each element is either

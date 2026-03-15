@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ArrowCompression, ContentType, LiminalDS};
+use liminalds::{FeatherCompression, ContentType, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -149,7 +149,7 @@ async fn test_list_versions_not_found() {
 
 #[tokio::test]
 #[ignore]
-async fn test_list_mixed_arrow_and_json() {
+async fn test_list_mixed_feather_and_json() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -159,7 +159,7 @@ async fn test_list_mixed_arrow_and_json() {
         .await
         .expect("put json");
 
-    // Write an Arrow item
+    // Write a Feather item
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
     let batch = RecordBatch::try_new(
         schema,
@@ -167,17 +167,17 @@ async fn test_list_mixed_arrow_and_json() {
     )
     .unwrap();
     store
-        .put_arrow("data/arrow", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("data/feather", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow");
+        .expect("put_feather");
 
     let results = store.list(Some("data")).await.expect("list should succeed");
     assert_eq!(results.len(), 2, "expected 2 items");
 
-    let (arrow_item, _) = results.iter().find(|(m, _)| m.name == "data/arrow").expect("should find arrow item");
+    let (feather_item, _) = results.iter().find(|(m, _)| m.name == "data/feather").expect("should find feather item");
     assert!(
-        matches!(arrow_item.content_type, ContentType::Arrow { .. }),
-        "expected Arrow content type"
+        matches!(feather_item.content_type, ContentType::Feather { .. }),
+        "expected Feather content type"
     );
 
     let (json_item, _) = results.iter().find(|(m, _)| m.name == "data/json").expect("should find json item");

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS};
+use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -148,28 +148,28 @@ fn sample_batch() -> RecordBatch {
 
 #[tokio::test]
 #[ignore]
-async fn test_get_arrow_round_trip() {
+async fn test_get_feather_round_trip() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let batch = sample_batch();
     store
-        .put_arrow("arrow/data", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/data", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow should succeed");
+        .expect("put_feather should succeed");
 
     let (retrieved, meta, _layer_idx) = store
-        .get_arrow("arrow/data", None)
+        .get_feather("feather/data", None)
         .await
-        .expect("get_arrow should succeed");
+        .expect("get_feather should succeed");
 
     assert_eq!(retrieved, batch, "round-tripped RecordBatch should be identical");
-    assert!(matches!(meta.content_type, ContentType::Arrow { .. }));
+    assert!(matches!(meta.content_type, ContentType::Feather { .. }));
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_get_arrow_on_non_arrow_item() {
+async fn test_get_feather_on_non_feather_item() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -183,7 +183,7 @@ async fn test_get_arrow_on_non_arrow_item() {
         .await
         .expect("put should succeed");
 
-    let result = store.get_arrow("json/item", None).await;
+    let result = store.get_feather("json/item", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::UnsupportedContentType { .. })),
         "expected UnsupportedContentType error, got: {:?}",
@@ -199,13 +199,13 @@ async fn test_get_raw_feather_bytes() {
 
     let batch = sample_batch();
     store
-        .put_arrow("arrow/raw", &batch, ArrowCompression::None, serde_json::Value::Null)
+        .put_feather("feather/raw", &batch, FeatherCompression::None, serde_json::Value::Null)
         .await
-        .expect("put_arrow should succeed");
+        .expect("put_feather should succeed");
 
     // Fetch raw bytes via get() and decode manually
-    let (data, _meta, _layer_idx) = store.get("arrow/raw", None).await.expect("get should succeed");
-    let decoded = liminalds::arrow::decode(&data).expect("manual decode should succeed");
+    let (data, _meta, _layer_idx) = store.get("feather/raw", None).await.expect("get should succeed");
+    let decoded = liminalds::feather::decode(&data).expect("manual decode should succeed");
     assert_eq!(decoded, batch);
 }
 
@@ -620,62 +620,62 @@ async fn test_batch_get_metadata_versioned_uri() {
 }
 
 // ---------------------------------------------------------------------------
-// batch_get_arrow
+// batch_get_feather
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore]
-async fn test_batch_get_arrow_all_found() {
+async fn test_batch_get_feather_all_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let batch = sample_batch();
 
     let meta_a = store
-        .put_arrow("arrow/a", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/a", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow a should succeed");
+        .expect("put_feather a should succeed");
 
     let meta_b = store
-        .put_arrow("arrow/b", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/b", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow b should succeed");
+        .expect("put_feather b should succeed");
 
     let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
-        ("arrow/a", None),
-        ("arrow/b", None),
+        ("feather/a", None),
+        ("feather/b", None),
     ];
-    let results = store.batch_get_arrow(items, None).await;
+    let results = store.batch_get_feather(items, None).await;
 
     assert_eq!(results.len(), 2);
 
-    let (got_a, sys_meta_a, _) = results[0].as_ref().expect("arrow/a should succeed");
-    assert_eq!(*got_a, batch, "arrow/a data should match sample_batch");
+    let (got_a, sys_meta_a, _) = results[0].as_ref().expect("feather/a should succeed");
+    assert_eq!(*got_a, batch, "feather/a data should match sample_batch");
     assert_eq!(sys_meta_a.version, meta_a.version);
 
-    let (got_b, sys_meta_b, _) = results[1].as_ref().expect("arrow/b should succeed");
-    assert_eq!(*got_b, batch, "arrow/b data should match sample_batch");
+    let (got_b, sys_meta_b, _) = results[1].as_ref().expect("feather/b should succeed");
+    assert_eq!(*got_b, batch, "feather/b data should match sample_batch");
     assert_eq!(sys_meta_b.version, meta_b.version);
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_batch_get_arrow_partial_failure() {
+async fn test_batch_get_feather_partial_failure() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let batch = sample_batch();
 
     let meta = store
-        .put_arrow("arrow/exists", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/exists", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow should succeed");
+        .expect("put_feather should succeed");
 
     let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
-        ("arrow/exists", None),
-        ("arrow/missing", None),
+        ("feather/exists", None),
+        ("feather/missing", None),
     ];
-    let results = store.batch_get_arrow(items, None).await;
+    let results = store.batch_get_feather(items, None).await;
 
     assert_eq!(results.len(), 2);
     let (_, sys_meta, _) = results[0].as_ref().expect("existing item should succeed");
@@ -690,7 +690,7 @@ async fn test_batch_get_arrow_partial_failure() {
 
 #[tokio::test]
 #[ignore]
-async fn test_batch_get_arrow_ordering_preserved() {
+async fn test_batch_get_feather_ordering_preserved() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -700,22 +700,22 @@ async fn test_batch_get_arrow_ordering_preserved() {
 
     for i in 0..n {
         let meta = store
-            .put_arrow(
-                &format!("arrow/item{i:02}"),
+            .put_feather(
+                &format!("feather/item{i:02}"),
                 &batch,
-                ArrowCompression::Lz4,
+                FeatherCompression::Lz4,
                 serde_json::Value::Null,
             )
             .await
-            .expect("put_arrow should succeed");
+            .expect("put_feather should succeed");
         expected_versions.push(meta.version);
     }
 
-    let names: Vec<String> = (0..n).map(|i| format!("arrow/item{i:02}")).collect();
+    let names: Vec<String> = (0..n).map(|i| format!("feather/item{i:02}")).collect();
     let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
         names.iter().map(|name| (name.as_str(), None)).collect();
 
-    let results = store.batch_get_arrow(&items, Some(4)).await;
+    let results = store.batch_get_feather(&items, Some(4)).await;
 
     assert_eq!(results.len(), n);
     for (i, result) in results.iter().enumerate() {
@@ -727,14 +727,14 @@ async fn test_batch_get_arrow_ordering_preserved() {
 
 #[tokio::test]
 #[ignore]
-async fn test_batch_get_arrow_wrong_content_type() {
+async fn test_batch_get_feather_wrong_content_type() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
         .put(
-            "arrow/binary-item",
-            Bytes::from_static(b"not arrow data"),
+            "feather/binary-item",
+            Bytes::from_static(b"not feather data"),
             ContentType::Binary { mime_type: "application/octet-stream".into() },
             serde_json::Value::Null,
         )
@@ -742,14 +742,14 @@ async fn test_batch_get_arrow_wrong_content_type() {
         .expect("put should succeed");
 
     let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
-        ("arrow/binary-item", None),
+        ("feather/binary-item", None),
     ];
-    let results = store.batch_get_arrow(items, None).await;
+    let results = store.batch_get_feather(items, None).await;
 
     assert_eq!(results.len(), 1);
     assert!(
         matches!(results[0], Err(LiminalDsError::UnsupportedContentType { .. })),
-        "binary item fetched via batch_get_arrow should return UnsupportedContentType, got: {:?}",
+        "non-feather item fetched via batch_get_feather should return UnsupportedContentType, got: {:?}",
         results[0]
     );
 }

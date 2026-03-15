@@ -213,7 +213,7 @@ print("=" * 50)
 # %% [markdown]
 # ## Section 2b — Arrow Fetch Benchmark
 #
-# `batch_get_arrow` fetches Arrow/Feather items concurrently and deserializes
+# `batch_get_feather` fetches Arrow/Feather items concurrently and deserializes
 # each one inside Rust before returning a `pyarrow.RecordBatch`.  Like
 # `batch_get_raw`, S3 costs depend on whether URIs are version-pinned:
 #
@@ -225,8 +225,8 @@ print("=" * 50)
 #
 # **Benchmark setup:**
 # - Write N=50 Arrow items to a fresh S3 prefix
-# - Time sequential `get_arrow` (one call per item)
-# - Time `batch_get_arrow` (all items, default concurrency)
+# - Time sequential `get_feather` (one call per item)
+# - Time `batch_get_feather` (all items, default concurrency)
 # - Report wall-clock speedup and verify row counts
 
 # %%
@@ -238,34 +238,34 @@ print(f"Writing {N_ITEMS} Arrow items ...")
 arrow_metas = []
 for i in range(N_ITEMS):
     batch = pa.record_batch({"idx": [i], "value": [float(i) * 1.5]})
-    m = await store.put_arrow(f"arrow/item{i:03d}", batch)
+    m = await store.put_feather(f"arrow/item{i:03d}", batch)
     arrow_metas.append(m)
 
 arrow_uris = [m["uri"] for m in arrow_metas]
 print(f"Done. Example URI: {arrow_uris[0]}")
 
 # %% [markdown]
-# ### Sequential baseline: N individual `get_arrow` calls
+# ### Sequential baseline: N individual `get_feather` calls
 
 # %%
 t0 = time.perf_counter()
 sequential_arrow_results = []
 for m in arrow_metas:
-    result = await store.get_arrow(m["name"], m["version"])
+    result = await store.get_feather(m["name"], m["version"])
     sequential_arrow_results.append(result)
 sequential_arrow_elapsed = time.perf_counter() - t0
 
-print(f"Sequential get_arrow ({N_ITEMS} calls): {sequential_arrow_elapsed:.3f}s")
+print(f"Sequential get_feather ({N_ITEMS} calls): {sequential_arrow_elapsed:.3f}s")
 
 # %% [markdown]
-# ### Batch: single `batch_get_arrow` call
+# ### Batch: single `batch_get_feather` call
 
 # %%
 t0 = time.perf_counter()
-batch_arrow_results = await store.batch_get_arrow(arrow_uris)
+batch_arrow_results = await store.batch_get_feather(arrow_uris)
 batch_arrow_elapsed = time.perf_counter() - t0
 
-print(f"Batch get_arrow ({N_ITEMS} items):      {batch_arrow_elapsed:.3f}s")
+print(f"Batch get_feather ({N_ITEMS} items):      {batch_arrow_elapsed:.3f}s")
 
 # %% [markdown]
 # ### Speedup
@@ -405,7 +405,7 @@ print("=" * 50)
 # | `content_type` | Python type |
 # |---|---|
 # | `json` | `dict`, `list`, etc. |
-# | `arrow` | `pyarrow.RecordBatch` |
+# | `feather` | `pyarrow.RecordBatch` |
 # | `binary` | `bytes` |
 #
 # This is useful when a batch spans multiple content types (e.g. fetching
