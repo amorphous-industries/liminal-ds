@@ -120,9 +120,7 @@ print("✓ Base-layer items readable through the layered store")
 # that's the overlay.
 
 # %%
-new_params_meta = await layered_store.put_json(
-    "params", {"learning_rate": 0.001, "epochs": 200}
-)
+new_params_meta = await layered_store.put_json("params", {"learning_rate": 0.001, "epochs": 200})
 
 # The new version was written to the overlay root
 assert new_params_meta["uri"].startswith("lds://")
@@ -375,8 +373,7 @@ for ax, (title, layer_roots, color) in zip(axes, views):
     data, _ = await store.get_json("training/data")
     fit_and_plot(ax, data, title, color)
 
-fig.suptitle("Same Model Code, Different Data Layers",
-             fontsize=15, fontweight="bold", y=1.02)
+fig.suptitle("Same Model Code, Different Data Layers", fontsize=15, fontweight="bold", y=1.02)
 plt.tight_layout()
 plt.show()
 
@@ -405,8 +402,12 @@ for ax, (title, layer_roots, color) in zip(axes, lifecycle):
     fit_and_plot(ax, data, title, color)
     store_data.append(data)
 
-fig.suptitle("Experiment Lifecycle — Override Data → Discard → Restore",
-             fontsize=15, fontweight="bold", y=1.02)
+fig.suptitle(
+    "Experiment Lifecycle — Override Data → Discard → Restore",
+    fontsize=15,
+    fontweight="bold",
+    y=1.02,
+)
 plt.tight_layout()
 plt.show()
 
