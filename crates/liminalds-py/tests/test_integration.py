@@ -4,7 +4,8 @@ These tests exercise the full LiminalDS API against a real S3 bucket.
 They require AWS credentials in the environment and are skipped otherwise.
 
 Run with:
-    pytest tests/test_integration.py -v
+    pytest tests/test_integration.py -v          # sequential
+    pytest tests/test_integration.py -v -n auto   # parallel (requires pytest-xdist)
 """
 
 import asyncio
@@ -811,10 +812,10 @@ class TestBatchGetMetadata:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = list(await asyncio.gather(*(
+        metas = await asyncio.gather(*(
             store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary")
             for i in range(n)
-        )))
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_metadata(uris)
@@ -911,10 +912,10 @@ class TestBatchGetRaw:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = list(await asyncio.gather(*(
+        metas = await asyncio.gather(*(
             store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary")
             for i in range(n)
-        )))
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_raw(uris)
@@ -1025,10 +1026,10 @@ class TestBatchGetArrow:
     async def test_ordering_preserved(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         n = 5
-        metas = list(await asyncio.gather(*(
+        metas = await asyncio.gather(*(
             store.put_arrow(f"arrow/order{i:02d}", batch)
             for i in range(n)
-        )))
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_arrow(uris)
@@ -1128,10 +1129,10 @@ class TestBatchGetJson:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = list(await asyncio.gather(*(
+        metas = await asyncio.gather(*(
             store.put_json(f"json_batch/order{i:02d}", {"i": i})
             for i in range(n)
-        )))
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_json(uris)
@@ -1267,10 +1268,10 @@ class TestBatchGetAuto:
 
     async def test_ordering_preserved(self, store):
         n = 6
-        metas = list(await asyncio.gather(*(
+        metas = await asyncio.gather(*(
             store.put_json(f"auto/order{i:02d}", {"i": i})
             for i in range(n)
-        )))
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_auto(uris)
