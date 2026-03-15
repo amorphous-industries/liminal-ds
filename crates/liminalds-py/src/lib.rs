@@ -970,15 +970,14 @@ impl PyLiminalDS {
     fn new(py: Python<'_>, layers: Vec<String>) -> PyResult<Self> {
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+                .map_err(|e| LiminalDsError::S3(format!("failed to create tokio runtime: {e}")))?;
             rt.block_on(LiminalDS::new(layers))
-                .map_err(|e| e.to_string())
         });
         // Release the GIL while waiting for the spawned thread.
         let result = py.detach(|| handle.join());
         let ds = result
             .map_err(|e| PyRuntimeError::new_err(format!("LiminalDS init panicked: {e:?}")))?
-            .map_err(|e| PyRuntimeError::new_err(e))?;
+            .map_err(map_err)?;
         Ok(Self {
             inner: Arc::new(ds),
         })
