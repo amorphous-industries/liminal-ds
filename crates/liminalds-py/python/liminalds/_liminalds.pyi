@@ -386,6 +386,77 @@ class LiminalDS:
         """Write a deletion marker for *name*."""
         ...
 
+    # -- Batch API ------------------------------------------------------------
+
+    async def batch_get_metadata(
+        self,
+        uris: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[MetadataDict | Exception]:
+        """Fetch metadata for multiple items concurrently.
+
+        Returns a list of the same length as *uris*.  Each element is either
+        a metadata dict (on success) or an exception object (on per-item failure).
+        """
+        ...
+
+    async def batch_get_raw(
+        self,
+        uris: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[tuple[bytes, MetadataDict] | Exception]:
+        """Fetch raw bytes for multiple items concurrently.
+
+        Returns a list of the same length as *uris*.  Each element is either
+        a ``(bytes, metadata_dict)`` tuple or an exception object.
+        """
+        ...
+
+    async def batch_get_arrow(
+        self,
+        uris: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[tuple[Any, MetadataDict] | Exception]:
+        """Fetch and decode Arrow items concurrently.
+
+        Returns a list of the same length as *uris*.  Each element is either
+        a ``(pyarrow.RecordBatch, metadata_dict)`` tuple or an exception object.
+        """
+        ...
+
+    async def batch_get_json(
+        self,
+        uris: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[tuple[Any, MetadataDict] | Exception]:
+        """Fetch and deserialize JSON items concurrently.
+
+        Returns a list of the same length as *uris*.  Each element is either
+        a ``(object, metadata_dict)`` tuple or an exception object.
+        """
+        ...
+
+    async def batch_get_auto(
+        self,
+        uris: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[tuple[Any, MetadataDict] | Exception]:
+        """Fetch multiple items concurrently with automatic type-based deserialization.
+
+        Each item is deserialized according to its stored ``content_type``:
+        ``json`` → Python object, ``arrow`` → ``pyarrow.RecordBatch``,
+        ``binary`` → ``bytes``.
+
+        Returns a list of the same length as *uris*.  Each element is either
+        a ``(data, metadata_dict)`` tuple or an exception object.
+        """
+        ...
+
     # -- Typed accessor factories ---------------------------------------------
 
     def json(self, name: str) -> JsonAccessor:

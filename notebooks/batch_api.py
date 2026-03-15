@@ -419,7 +419,9 @@ print("=" * 50)
 # - Verify each result has the correct Python type
 
 # %%
-# Build a mixed-type URI list: alternate JSON and Arrow URIs
+# Build a mixed-type URI list: alternate JSON and Arrow URIs.
+# Both lists have N_ITEMS elements (written in Sections 2b and 2c).
+assert len(json_uris) == len(arrow_uris) == N_ITEMS
 mixed_uris = []
 mixed_expected_types = []
 for j_uri, a_uri in zip(json_uris, arrow_uris):
@@ -428,7 +430,9 @@ for j_uri, a_uri in zip(json_uris, arrow_uris):
     mixed_uris.append(a_uri)
     mixed_expected_types.append(pa.RecordBatch)
 
-print(f"Mixed batch: {len(mixed_uris)} items ({len(json_uris)} JSON + {len(arrow_uris)} Arrow)")
+n_json = sum(1 for t in mixed_expected_types if t is dict)
+n_arrow = sum(1 for t in mixed_expected_types if t is pa.RecordBatch)
+print(f"Mixed batch: {len(mixed_uris)} items ({n_json} JSON + {n_arrow} Arrow)")
 
 # %% [markdown]
 # ### Fetch with `batch_get_auto`

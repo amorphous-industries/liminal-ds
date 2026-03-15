@@ -1414,8 +1414,7 @@ impl PyLiminalDS {
                                     ParsedItem::Json(value)
                                 }
                                 ContentType::Arrow { .. } => {
-                                    let batch = liminalds_core::arrow::decode(&data)
-                                        .map_err(|e| LiminalDsError::Arrow(e.to_string()))?;
+                                    let batch = liminalds_core::arrow::decode(&data)?;
                                     ParsedItem::Arrow(batch)
                                 }
                                 ContentType::Binary { .. } => ParsedItem::Binary(data),
