@@ -544,6 +544,9 @@ impl PyLiminalDS {
     }
 
     /// Store `data` under `name`. Returns a metadata dict.
+    ///
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None))]
     fn put<'py>(
         &self,
@@ -583,6 +586,9 @@ impl PyLiminalDS {
 
     /// Store a pyarrow RecordBatch or Table under `name`. Returns a metadata dict.
     ///
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
+    ///
     /// ```python
     /// meta = await store.put_feather("my/table", record_batch, compression="lz4")
     /// ```
@@ -618,6 +624,8 @@ impl PyLiminalDS {
 
     /// Retrieve `name`, optionally at a specific `version` (LDS string or datetime).
     /// Returns `(bytes, metadata_dict)`.
+    ///
+    /// `name` may be a bare item name or an `lds://` URI.
     #[pyo3(signature = (name, version=None))]
     fn get<'py>(
         &self,
@@ -1028,6 +1036,8 @@ impl PyLiminalDS {
     /// Retrieve `name` as a pyarrow RecordBatch.
     /// Returns `(RecordBatch, metadata_dict)`.
     ///
+    /// `name` may be a bare item name or an `lds://` URI.
+    ///
     /// ```python
     /// batch, meta = await store.get_feather("my/table")
     /// ```
@@ -1078,6 +1088,9 @@ impl PyLiminalDS {
 
     /// Store a pandas DataFrame under `name`. Returns a metadata dict.
     ///
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
+    ///
     /// ```python
     /// meta = await store.put_dataframe("my/data", df, compression="lz4")
     /// ```
@@ -1122,6 +1135,8 @@ impl PyLiminalDS {
 
     /// Retrieve `name` as a pandas DataFrame.
     /// Returns `(DataFrame, metadata_dict)`.
+    ///
+    /// `name` may be a bare item name or an `lds://` URI.
     ///
     /// ```python
     /// df, meta = await store.get_dataframe("my/data")
@@ -1180,6 +1195,9 @@ impl PyLiminalDS {
 
     /// Store a JSON-serializable Python object under `name`. Returns a metadata dict.
     ///
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
+    ///
     /// Serialization (Python → serde_json::Value) happens while holding the
     /// GIL; the S3 write runs GIL-free in Rust/tokio.
     ///
@@ -1216,6 +1234,8 @@ impl PyLiminalDS {
 
     /// Retrieve `name` as a deserialized Python object (dict/list/etc).
     /// Returns `(data, metadata_dict)`.
+    ///
+    /// `name` may be a bare item name or an `lds://` URI.
     ///
     /// JSON deserialization (bytes → serde_json::Value) runs GIL-free in
     /// Rust; the final conversion to Python objects happens under the GIL.
@@ -1275,6 +1295,8 @@ impl PyLiminalDS {
     }
 
     /// List all versions of `name`. Returns a list of metadata dicts.
+    ///
+    /// `name` may be a bare item name or an `lds://` URI.
     fn list_versions<'py>(
         &self,
         py: Python<'py>,
@@ -1297,6 +1319,9 @@ impl PyLiminalDS {
     }
 
     /// Write a deletion marker for `name`.
+    ///
+    /// `name` may be a bare item name or an unversioned `lds://` URI
+    /// matching the store's write layer.
     fn delete<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 

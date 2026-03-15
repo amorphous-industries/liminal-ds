@@ -180,7 +180,11 @@ class LiminalDS:
         user_metadata: UserMetadata | None = None,
         mime_type: str | None = None,
     ) -> MetadataDict:
-        """Store raw bytes under *name*. Returns a metadata dict."""
+        """Store raw bytes under *name*. Returns a metadata dict.
+
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
+        """
         ...
 
     async def put_feather(
@@ -190,7 +194,11 @@ class LiminalDS:
         compression: Compression = "lz4",
         user_metadata: UserMetadata | None = None,
     ) -> MetadataDict:
-        """Store a pyarrow RecordBatch or Table. Returns a metadata dict."""
+        """Store a pyarrow RecordBatch or Table. Returns a metadata dict.
+
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
+        """
         ...
 
     async def get(
@@ -198,7 +206,10 @@ class LiminalDS:
         name: str,
         version: VersionArg | None = None,
     ) -> tuple[bytes, MetadataDict]:
-        """Retrieve *name* as raw bytes. Returns ``(bytes, metadata_dict)``."""
+        """Retrieve *name* as raw bytes. Returns ``(bytes, metadata_dict)``.
+
+        *name* may be a bare item name or an ``lds://`` URI.
+        """
         ...
 
     async def get_metadata(self, uri: str) -> MetadataDict:
@@ -218,7 +229,10 @@ class LiminalDS:
         name: str,
         version: VersionArg | None = None,
     ) -> tuple[Any, MetadataDict]:
-        """Retrieve *name* as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``."""
+        """Retrieve *name* as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``.
+
+        *name* may be a bare item name or an ``lds://`` URI.
+        """
         ...
 
     async def put_dataframe(
@@ -229,7 +243,11 @@ class LiminalDS:
         preserve_index: bool = False,
         user_metadata: UserMetadata | None = None,
     ) -> MetadataDict:
-        """Store a pandas DataFrame. Returns a metadata dict."""
+        """Store a pandas DataFrame. Returns a metadata dict.
+
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
+        """
         ...
 
     async def get_dataframe(
@@ -237,7 +255,10 @@ class LiminalDS:
         name: str,
         version: VersionArg | None = None,
     ) -> tuple[Any, MetadataDict]:
-        """Retrieve *name* as a pandas DataFrame. Returns ``(DataFrame, metadata_dict)``."""
+        """Retrieve *name* as a pandas DataFrame. Returns ``(DataFrame, metadata_dict)``.
+
+        *name* may be a bare item name or an ``lds://`` URI.
+        """
         ...
 
     async def list(
@@ -248,11 +269,18 @@ class LiminalDS:
         ...
 
     async def list_versions(self, name: str) -> list[MetadataDict]:
-        """List all versions of *name*. Returns a list of metadata dicts."""
+        """List all versions of *name*. Returns a list of metadata dicts.
+
+        *name* may be a bare item name or an ``lds://`` URI.
+        """
         ...
 
     async def delete(self, name: str) -> None:
-        """Write a deletion marker for *name*."""
+        """Write a deletion marker for *name*.
+
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
+        """
         ...
 
     # -- Batch API ------------------------------------------------------------
@@ -334,7 +362,11 @@ class LiminalDS:
         data: Any,
         user_metadata: UserMetadata | None = None,
     ) -> MetadataDict:
-        """Store a JSON-serializable Python object. Returns a metadata dict."""
+        """Store a JSON-serializable Python object. Returns a metadata dict.
+
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
+        """
         ...
 
     async def get_json(
@@ -342,7 +374,10 @@ class LiminalDS:
         name: str,
         version: VersionArg | None = None,
     ) -> tuple[Any, MetadataDict]:
-        """Retrieve *name* as a deserialized Python object. Returns ``(data, metadata_dict)``."""
+        """Retrieve *name* as a deserialized Python object. Returns ``(data, metadata_dict)``.
+
+        *name* may be a bare item name or an ``lds://`` URI.
+        """
         ...
 
 # ---------------------------------------------------------------------------
