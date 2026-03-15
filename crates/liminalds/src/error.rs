@@ -37,6 +37,9 @@ pub enum LiminalDsError {
 
     #[error("Conflicting version: URI '{uri}' contains a version and a version parameter was also provided")]
     ConflictingVersion { uri: String },
+
+    #[error("URI '{uri}' does not match any configured layer")]
+    ReadLayerMismatch { uri: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {

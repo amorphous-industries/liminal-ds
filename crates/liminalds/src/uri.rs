@@ -174,12 +174,25 @@ impl LdsUri {
 
     /// Full path for display: `{prefix}/{name}` (or just `{name}` when prefix
     /// is absent or empty).
-    pub fn full_path(&self) -> String {
+    fn full_path(&self) -> String {
         match &self.prefix {
             Some(p) if !p.is_empty() => format!("{p}/{}", self.name),
             _ => self.name.clone(),
         }
     }
+}
+
+/// Reject non-`lds://` URI schemes. Returns `Ok(())` for bare names (no `://`)
+/// and for `lds://` URIs.
+fn reject_non_lds_scheme(input: &str) -> Result<(), LiminalDsError> {
+    if let Some(pos) = input.find("://") {
+        if &input[..pos] != "lds" {
+            return Err(LiminalDsError::InvalidUriScheme {
+                uri: input.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validate and normalize input for write operations (put, delete).
@@ -194,14 +207,7 @@ pub fn validate_write_target(
     input: &str,
     write_layer: &Layer,
 ) -> Result<String, LiminalDsError> {
-    // Reject non-lds:// URI schemes early.
-    if let Some(pos) = input.find("://") {
-        if &input[..pos] != "lds" {
-            return Err(LiminalDsError::InvalidUriScheme {
-                uri: input.to_string(),
-            });
-        }
-    }
+    reject_non_lds_scheme(input)?;
 
     let name = if input.contains("://") {
         let uri = LdsUri::parse(input)?;
@@ -223,7 +229,8 @@ pub fn validate_write_target(
         }
         resolved.name
     } else {
-        // Bare item name — may still have ?version= query params, so parse it.
+        // Bare names are parsed through LdsUri to catch ?version= query params
+        // that would be invalid on a write target (e.g. "foo?version=...").
         let uri = LdsUri::parse(input)?;
         if uri.is_versioned() {
             return Err(LiminalDsError::VersionedWriteUri {
@@ -242,21 +249,14 @@ pub fn validate_write_target(
 /// Accepts bare item names or absolute `lds://` URIs. Returns `(name, effective_version)`:
 /// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)
 /// - If both the URI and `version` param specify a version, returns `ConflictingVersion`
-/// - Absolute URIs are resolved against the provided layers (tried in order)
+/// - Absolute URIs are resolved against the provided layers; errors if no layer matches
 /// - The effective version is whichever of URI version or `version` param is set
 pub fn resolve_read_target(
     input: &str,
     version: Option<&LdsTimestamp>,
     layers: &[Layer],
 ) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
-    // Reject non-lds:// URI schemes early.
-    if let Some(pos) = input.find("://") {
-        if &input[..pos] != "lds" {
-            return Err(LiminalDsError::InvalidUriScheme {
-                uri: input.to_string(),
-            });
-        }
-    }
+    reject_non_lds_scheme(input)?;
 
     let uri = LdsUri::parse(input)?;
 
@@ -279,7 +279,14 @@ pub fn resolve_read_target(
                 break;
             }
         }
-        resolved_name.unwrap_or(uri.name)
+        match resolved_name {
+            Some(name) => name,
+            None => {
+                return Err(LiminalDsError::ReadLayerMismatch {
+                    uri: input.to_string(),
+                });
+            }
+        }
     } else {
         uri.name
     };
@@ -777,15 +784,14 @@ mod tests {
     }
 
     #[test]
-    fn read_target_unmatched_absolute_uri_returns_full_path() {
+    fn read_target_unmatched_absolute_uri_errors() {
         let layers = vec![layer("s3://other-bucket/other-prefix")];
-        let (name, _) = resolve_read_target(
+        let err = resolve_read_target(
             "lds://my-bucket/relatrix/config/settings",
             None,
             &layers,
         )
-        .unwrap();
-        // No layer matched, so the full path is returned as-is.
-        assert_eq!(name, "relatrix/config/settings");
+        .unwrap_err();
+        assert!(matches!(err, LiminalDsError::ReadLayerMismatch { .. }));
     }
 }
