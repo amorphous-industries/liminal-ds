@@ -4,3 +4,4 @@ __pycache__/
 *.dylib
 *.dSYM/
 *.ipynb
+.at_venv_config
