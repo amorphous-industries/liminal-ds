@@ -1,4 +1,4 @@
-.PHONY: help lint fmt typecheck check \
+.PHONY: help lint fmt fmt-fix typecheck check \
        rust-test python-test integration-test notebook-test test \
        dev install clean
 
@@ -6,8 +6,8 @@ PYTHON_DIR := crates/liminalds-py
 NOTEBOOKS  := notebooks
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:[^#]*## ' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":[^#]*## "}; {printf "  %-20s %s\n", $$1, $$2}'
 
 # ---------------------------------------------------------------------------
 # Linting & formatting
@@ -62,7 +62,7 @@ test: rust-test python-test ## Run Rust + Python unit tests
 dev: ## Build and install the extension in dev mode (debug, fast rebuild)
 	cd $(PYTHON_DIR) && maturin develop
 
-install: ## Build and install the release-optimised wheel
+install: ## Build and install the extension in release mode
 	cd $(PYTHON_DIR) && maturin develop --release
 
 clean: ## Remove build artifacts
