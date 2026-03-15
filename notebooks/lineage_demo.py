@@ -41,7 +41,7 @@ import matplotlib.pyplot as plt
 import networkx as nx
 
 import liminalds
-from liminalds.lineage import parents_from, lineage_graph, stale_items
+from liminalds.lineage import lineage_graph, parents_from, stale_items
 
 
 # %%
@@ -73,7 +73,9 @@ def draw_lineage(graph, stale_uris=None, title="Lineage Graph"):
     fig, ax = plt.subplots(figsize=(10, 5))
     pos = nx.shell_layout(G)
     nx.draw(
-        G, pos, ax=ax,
+        G,
+        pos,
+        ax=ax,
         labels=labels,
         with_labels=True,
         node_color=node_colors,
@@ -87,6 +89,7 @@ def draw_lineage(graph, stale_uris=None, title="Lineage Graph"):
     ax.set_title(title, fontsize=14)
     plt.tight_layout()
     plt.show()
+
 
 # %% [markdown]
 # ## 1. Create stores
@@ -214,7 +217,9 @@ print(f"✓ Fan-out: raw/corpus has {len(corpus_node['children'])} children")
 
 # Fan-in: training/dataset should have 2 parents
 training_node = graph[training_meta["uri"]]
-assert len(training_node["parents"]) == 2, f"Expected 2 parents, got {len(training_node['parents'])}"
+assert len(training_node["parents"]) == 2, (
+    f"Expected 2 parents, got {len(training_node['parents'])}"
+)
 assert training_node["children"] == []
 print(f"✓ Fan-in: training/dataset has {len(training_node['parents'])} parents")
 

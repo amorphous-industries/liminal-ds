@@ -30,3 +30,15 @@ include = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["python", "tests", "../../notebooks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Jupytext percent-format notebooks: top-level await and mid-file imports are expected.
+"../../notebooks/*.py" = ["F704", "E402", "E501"]
