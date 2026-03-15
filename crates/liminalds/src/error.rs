@@ -40,6 +40,9 @@ pub enum LiminalDsError {
 
     #[error("URI '{uri}' does not match any configured layer")]
     ReadLayerMismatch { uri: String },
+
+    #[error("Versioned URI '{uri}' not accepted: this operation applies to all versions")]
+    VersionedUriNotAccepted { uri: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {

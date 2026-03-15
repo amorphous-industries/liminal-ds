@@ -12,11 +12,10 @@ use crate::error::LiminalDsError;
 use crate::layer::Layer;
 use crate::metadata::{ArrowCompression, ContentType, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name,
-    ParsedObjectKey,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
-use crate::typed::{ArrowAccessor, BinaryAccessor, JsonAccessor};
+use crate::uri::{resolve_read_target, validate_write_target};
 
 /// An S3-backed append-only distributed data store.
 ///
@@ -56,14 +55,13 @@ impl LiminalDS {
         content_type: ContentType,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
-        validate_item_name(name)?;
-
-        let id = Uuid::new_v4();
-
         let layer = self
             .layers
             .last()
             .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
+
+        let name = validate_write_target(name, layer)?;
+        let id = Uuid::new_v4();
 
         let (bucket, _) = layer
             .bucket_and_prefix()
@@ -75,7 +73,7 @@ impl LiminalDS {
         let metadata = SystemMetadata {
             metadata_version: 1,
             id,
-            name: name.to_string(),
+            name: name.clone(),
             version,
             size: data.len() as u64,
             content_type,
@@ -109,7 +107,7 @@ impl LiminalDS {
         self.client
             .put_object()
             .bucket(&bucket)
-            .key(layer.full_key(&object_key(name, &version)))
+            .key(layer.full_key(&object_key(&name, &version)))
             .body(ByteStream::from(metadata_bytes))
             .send()
             .await
@@ -169,10 +167,13 @@ impl LiminalDS {
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(SystemMetadata, usize), LiminalDsError> {
+        let (name, effective_version) = resolve_read_target(name, version, &self.layers)?;
+        let version = effective_version.as_ref();
+
         if let Some(v) = version {
             // Specific version: scan layers from last to first so that the
             // returned layer_idx reflects last-layer-wins semantics.
-            let rel_key = object_key(name, v);
+            let rel_key = object_key(&name, v);
             for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
                 let (bucket, _) = match layer.bucket_and_prefix() {
                     Some(bp) => bp,
@@ -181,7 +182,7 @@ impl LiminalDS {
                 let bucket = bucket.to_string();
                 let full_key = layer.full_key(&rel_key);
 
-                match self.get_object_bytes(&bucket, &full_key, name).await {
+                match self.get_object_bytes(&bucket, &full_key, &name).await {
                     Ok(metadata_bytes) => {
                         let metadata: SystemMetadata =
                             serde_json::from_slice(&metadata_bytes)?;
@@ -191,12 +192,10 @@ impl LiminalDS {
                     Err(e) => return Err(e),
                 }
             }
-            Err(LiminalDsError::ItemNotFound {
-                name: name.to_string(),
-            })
+            Err(LiminalDsError::ItemNotFound { name })
         } else {
             // Latest version: list all layers, collect all version/deletion keys, apply LWW.
-            let prefix = objects_prefix(name);
+            let prefix = objects_prefix(&name);
             let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -211,9 +210,7 @@ impl LiminalDS {
             }
 
             if all_entries.is_empty() {
-                return Err(LiminalDsError::ItemNotFound {
-                    name: name.to_string(),
-                });
+                return Err(LiminalDsError::ItemNotFound { name });
             }
 
             // Last-writer-wins: highest timestamp wins; ties broken by layer_idx
@@ -224,18 +221,16 @@ impl LiminalDS {
                 .unwrap();
 
             match winning {
-                ParsedObjectKey::Deletion { .. } => Err(LiminalDsError::ItemNotFound {
-                    name: name.to_string(),
-                }),
+                ParsedObjectKey::Deletion { .. } => Err(LiminalDsError::ItemNotFound { name }),
                 ParsedObjectKey::Version { version, .. } => {
                     let layer = &self.layers[layer_idx];
                     let (bucket, _) = layer
                         .bucket_and_prefix()
                         .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
-                    let obj_full_key = layer.full_key(&object_key(name, &version));
+                    let obj_full_key = layer.full_key(&object_key(&name, &version));
                     let metadata_bytes =
-                        self.get_object_bytes(&bucket, &obj_full_key, name).await?;
+                        self.get_object_bytes(&bucket, &obj_full_key, &name).await?;
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
                     Ok((metadata, layer_idx))
                 }
@@ -398,7 +393,14 @@ impl LiminalDS {
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        let prefix = objects_prefix(name);
+        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
+        if effective_version.is_some() {
+            return Err(LiminalDsError::VersionedUriNotAccepted {
+                uri: name.to_string(),
+            });
+        }
+        let name = resolved_name;
+        let prefix = objects_prefix(&name);
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
         let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
@@ -462,12 +464,12 @@ impl LiminalDS {
     /// is a freshly generated LDS timestamp. Subsequent reads and listings will
     /// treat the item as deleted.
     pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
-        validate_item_name(name)?;
-
         let layer = self
             .layers
             .last()
             .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
+
+        let name = validate_write_target(name, layer)?;
 
         let (bucket, _) = layer
             .bucket_and_prefix()
@@ -475,7 +477,7 @@ impl LiminalDS {
         let bucket = bucket.to_string();
 
         let version = LdsTimestamp::now();
-        let del_key = deletion_key(name, &version);
+        let del_key = deletion_key(&name, &version);
         let full_key = layer.full_key(&del_key);
 
         self.client
@@ -676,21 +678,45 @@ impl LiminalDS {
         self.layers.iter().map(|l| l.root.as_str()).collect()
     }
 
-    // -- Typed accessors ------------------------------------------------------
+    // -- Flat typed methods ---------------------------------------------------
 
-    /// Returns a name-bound Arrow accessor with the given compression.
-    pub fn arrow(&self, name: &str, compression: ArrowCompression) -> ArrowAccessor<'_> {
-        ArrowAccessor::new(self, name.to_string(), compression)
+    /// Write a JSON value as a new version of `name`.
+    ///
+    /// Serializes `data` to bytes, stores with `ContentType::Json`.
+    /// Accepts bare item names or absolute `lds://` URIs.
+    pub async fn put_json(
+        &self,
+        name: &str,
+        data: &serde_json::Value,
+        user_metadata: serde_json::Value,
+    ) -> Result<SystemMetadata, LiminalDsError> {
+        let bytes = serde_json::to_vec(data)?;
+        self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
+            .await
     }
 
-    /// Returns a name-bound JSON accessor.
-    pub fn json(&self, name: &str) -> JsonAccessor<'_> {
-        JsonAccessor::new(self, name.to_string())
-    }
-
-    /// Returns a name-bound binary accessor with the given MIME type.
-    pub fn binary(&self, name: &str, mime_type: &str) -> BinaryAccessor<'_> {
-        BinaryAccessor::new(self, name.to_string(), mime_type.to_string())
+    /// Retrieve `name` as a JSON value.
+    ///
+    /// If `version` is `None`, returns the latest version. Errors if the
+    /// stored content type is not JSON.
+    ///
+    /// Returns the deserialized value, metadata, and layer index.
+    pub async fn get_json(
+        &self,
+        name: &str,
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
+        let (data, meta, layer_idx) = self.get(name, version).await?;
+        match &meta.content_type {
+            ContentType::Json => {}
+            other => {
+                return Err(LiminalDsError::UnsupportedContentType {
+                    content_type: format!("expected json, got {:?}", other),
+                })
+            }
+        }
+        let value: serde_json::Value = serde_json::from_slice(&data)?;
+        Ok((value, meta, layer_idx))
     }
 }
 

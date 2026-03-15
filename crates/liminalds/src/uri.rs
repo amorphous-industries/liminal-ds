@@ -270,17 +270,20 @@ pub fn resolve_read_target(
     let effective_version = uri.version.or_else(|| version.copied());
 
     let name = if uri.is_absolute() {
-        // Try resolving against each layer until one matches.
-        let mut resolved_name = None;
+        // Resolve against each layer; prefer the longest-prefix match so that
+        // overlapping/nested prefixes within the same bucket resolve correctly.
+        let mut best: Option<(usize, String)> = None; // (prefix_len, bare_name)
         for layer in layers {
             let resolved = uri.clone().resolve(layer);
-            if resolved.prefix.is_some() {
-                resolved_name = Some(resolved.name);
-                break;
+            if let Some(prefix) = &resolved.prefix {
+                let prefix_len = prefix.len();
+                if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
+                    best = Some((prefix_len, resolved.name));
+                }
             }
         }
-        match resolved_name {
-            Some(name) => name,
+        match best {
+            Some((_, name)) => name,
             None => {
                 return Err(LiminalDsError::ReadLayerMismatch {
                     uri: input.to_string(),
@@ -793,5 +796,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, LiminalDsError::ReadLayerMismatch { .. }));
+    }
+
+    #[test]
+    fn read_target_prefers_longest_prefix_match() {
+        // Two layers in the same bucket with nested prefixes.
+        let layers = vec![
+            layer("s3://my-bucket/app"),
+            layer("s3://my-bucket/app/nested"),
+        ];
+        let (name, _) = resolve_read_target(
+            "lds://my-bucket/app/nested/config/settings",
+            None,
+            &layers,
+        )
+        .unwrap();
+        // Should resolve against the longer prefix "app/nested", not "app".
+        assert_eq!(name, "config/settings");
     }
 }
