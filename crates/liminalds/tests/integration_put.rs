@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{ArrowCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
+use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -224,20 +224,20 @@ fn sample_batch() -> RecordBatch {
 
 #[tokio::test]
 #[ignore]
-async fn test_put_arrow() {
+async fn test_put_feather() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let batch = sample_batch();
     let meta = store
-        .put_arrow("arrow/test", &batch, ArrowCompression::Lz4, serde_json::Value::Null)
+        .put_feather("feather/test", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
-        .expect("put_arrow should succeed");
+        .expect("put_feather should succeed");
 
-    assert_eq!(meta.name, "arrow/test");
+    assert_eq!(meta.name, "feather/test");
     assert!(
-        matches!(meta.content_type, ContentType::Arrow { compression: ArrowCompression::Lz4 }),
-        "expected Arrow content type with Lz4 compression, got: {:?}",
+        matches!(meta.content_type, ContentType::Feather { compression: FeatherCompression::Lz4 }),
+        "expected Feather content type with Lz4 compression, got: {:?}",
         meta.content_type
     );
     assert!(meta.size > 0, "data size should be > 0");

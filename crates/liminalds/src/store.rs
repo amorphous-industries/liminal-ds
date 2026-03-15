@@ -7,10 +7,10 @@ use bytes::Bytes;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::arrow as arrow_codec;
+use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
 use crate::layer::Layer;
-use crate::metadata::{ArrowCompression, ContentType, SystemMetadata};
+use crate::metadata::{FeatherCompression, ContentType, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
 };
@@ -421,40 +421,40 @@ impl LiminalDS {
     ///
     /// The batch is serialized to Feather v2 (Arrow IPC file format) with the
     /// given compression, then stored via the normal put path.
-    pub async fn put_arrow(
+    pub async fn put_feather(
         &self,
         name: &str,
         batch: &RecordBatch,
-        compression: ArrowCompression,
+        compression: FeatherCompression,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
-        let data = arrow_codec::encode(batch, compression)?;
-        let ct = ContentType::Arrow { compression };
+        let data = feather_codec::encode(batch, compression)?;
+        let ct = ContentType::Feather { compression };
         self.put(name, data, ct, user_metadata).await
     }
 
     /// Retrieve `name` as an Arrow RecordBatch.
     ///
     /// If `version` is `None`, returns the latest version. Errors if the
-    /// stored content type is not Arrow.
+    /// stored content type is not Feather.
     ///
     /// Returns the RecordBatch, metadata, and the index of the layer the item
     /// was found on.
-    pub async fn get_arrow(
+    pub async fn get_feather(
         &self,
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
         let (data, meta, layer_idx) = self.get(name, version).await?;
         match &meta.content_type {
-            ContentType::Arrow { .. } => {}
+            ContentType::Feather { .. } => {}
             other => {
                 return Err(LiminalDsError::UnsupportedContentType {
-                    content_type: format!("expected arrow, got {:?}", other),
+                    content_type: format!("expected feather, got {:?}", other),
                 })
             }
         }
-        let batch = arrow_codec::decode(&data)?;
+        let batch = feather_codec::decode(&data)?;
         Ok((batch, meta, layer_idx))
     }
 
@@ -547,18 +547,18 @@ impl LiminalDS {
         out
     }
 
-    /// Fetch Arrow RecordBatches for multiple items concurrently.
+    /// Fetch Feather RecordBatches for multiple items concurrently.
     ///
     /// Each element of `items` is `(name, version)`. Results are returned in
     /// the same order as the input slice. One failed item does not abort the
     /// batch — its slot holds an `Err`.
     ///
     /// Returns `UnsupportedContentType` for any item whose stored content type
-    /// is not Arrow.
+    /// is not Feather.
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
     /// 64. Panics if `concurrency` is `Some(0)`.
-    pub async fn batch_get_arrow(
+    pub async fn batch_get_feather(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
@@ -586,8 +586,8 @@ impl LiminalDS {
                 let _permit = sem
                     .acquire()
                     .await
-                    .expect("batch_get_arrow semaphore closed unexpectedly");
-                store.get_arrow(&name, version.as_ref()).await
+                    .expect("batch_get_feather semaphore closed unexpectedly");
+                store.get_feather(&name, version.as_ref()).await
             }));
         }
 

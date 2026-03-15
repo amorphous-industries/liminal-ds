@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
 use liminalds_core::{
-    ArrowCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError,
+    FeatherCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError,
     SystemMetadata,
 };
 
@@ -110,8 +110,8 @@ fn content_type_to_py<'py>(py: Python<'py>, ct: &ContentType) -> PyResult<Bound<
         ContentType::Json => {
             dict.set_item("type", "json")?;
         }
-        ContentType::Arrow { compression } => {
-            dict.set_item("type", "arrow")?;
+        ContentType::Feather { compression } => {
+            dict.set_item("type", "feather")?;
             dict.set_item("compression", compression.to_string())?;
         }
         ContentType::Deleted => {
@@ -284,9 +284,9 @@ fn _resolve_uri(uri_str: &str, layer_roots: Vec<String>) -> PyResult<(String, Op
     Ok((name, version.map(|v| v.to_string())))
 }
 
-/// Parse a Python string into an `ArrowCompression` value.
-fn parse_compression(s: &str) -> PyResult<ArrowCompression> {
-    s.parse::<ArrowCompression>()
+/// Parse a Python string into a `FeatherCompression` value.
+fn parse_compression(s: &str) -> PyResult<FeatherCompression> {
+    s.parse::<FeatherCompression>()
         .map_err(|e| PyValueError::new_err(e))
 }
 
@@ -309,7 +309,7 @@ fn py_user_metadata_to_json(
 fn py_arrow_to_feather_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    compression: ArrowCompression,
+    compression: FeatherCompression,
 ) -> PyResult<Vec<u8>> {
     let pa = lazy_import(py, "pyarrow", "Arrow support")?;
     let ipc = pa.getattr("ipc")?;
@@ -319,9 +319,9 @@ fn py_arrow_to_feather_bytes(
 
     // Map compression to pyarrow's expected string (None for uncompressed)
     let py_compression: Py<PyAny> = match compression {
-        ArrowCompression::Lz4 => "lz4".into_pyobject(py)?.into_any().unbind(),
-        ArrowCompression::Zstd => "zstd".into_pyobject(py)?.into_any().unbind(),
-        ArrowCompression::None => py.None(),
+        FeatherCompression::Lz4 => "lz4".into_pyobject(py)?.into_any().unbind(),
+        FeatherCompression::Zstd => "zstd".into_pyobject(py)?.into_any().unbind(),
+        FeatherCompression::None => py.None(),
     };
 
     // If it's a Table, combine chunks into a single RecordBatch
@@ -561,8 +561,8 @@ impl PyLiminalDS {
                 mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
             },
             "json" => ContentType::Json,
-            "arrow" => ContentType::Arrow {
-                compression: ArrowCompression::default(),
+            "feather" => ContentType::Feather {
+                compression: FeatherCompression::default(),
             },
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -584,10 +584,10 @@ impl PyLiminalDS {
     /// Store a pyarrow RecordBatch or Table under `name`. Returns a metadata dict.
     ///
     /// ```python
-    /// meta = await store.put_arrow("my/table", record_batch, compression="lz4")
+    /// meta = await store.put_feather("my/table", record_batch, compression="lz4")
     /// ```
     #[pyo3(signature = (name, data, compression="lz4", user_metadata=None))]
-    fn put_arrow<'py>(
+    fn put_feather<'py>(
         &self,
         py: Python<'py>,
         name: String,
@@ -604,7 +604,7 @@ impl PyLiminalDS {
         let feather_bytes = py_arrow_to_feather_bytes(py, data, comp)?;
         let data = Bytes::from(feather_bytes);
 
-        let ct = ContentType::Arrow { compression: comp };
+        let ct = ContentType::Feather { compression: comp };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner
@@ -781,7 +781,7 @@ impl PyLiminalDS {
         })
     }
 
-    /// Fetch Arrow RecordBatches for multiple items concurrently.
+    /// Fetch Feather RecordBatches for multiple items concurrently.
     ///
     /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
     /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
@@ -790,11 +790,11 @@ impl PyLiminalDS {
     /// Returns a list of the same length as `uris`.  Each element is either a
     /// ``(pyarrow.RecordBatch, metadata_dict)`` tuple (on success) or an
     /// exception object (on per-item failure).  Items whose stored content type
-    /// is not Arrow produce a per-item ``ValueError``.  A failed item does
+    /// is not Feather produce a per-item ``ValueError``.  A failed item does
     /// **not** abort the batch.
     ///
     /// ```python
-    /// results = await store.batch_get_arrow(uris, concurrency=20)
+    /// results = await store.batch_get_feather(uris, concurrency=20)
     /// for r in results:
     ///     if isinstance(r, Exception):
     ///         print("error:", r)
@@ -803,7 +803,7 @@ impl PyLiminalDS {
     ///         print(meta["name"], batch.num_rows, "rows")
     /// ```
     #[pyo3(signature = (uris, *, concurrency=None))]
-    fn batch_get_arrow<'py>(
+    fn batch_get_feather<'py>(
         &self,
         py: Python<'py>,
         uris: Vec<String>,
@@ -825,7 +825,7 @@ impl PyLiminalDS {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let refs: Vec<(&str, Option<LdsTimestamp>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-            let fetch_results = inner.batch_get_arrow(&refs, concurrency).await;
+            let fetch_results = inner.batch_get_feather(&refs, concurrency).await;
 
             Python::attach(|py| {
                 assemble_batch_list(py, &slots, fetch_results, |py, (batch, meta, layer_idx)| {
@@ -935,7 +935,7 @@ impl PyLiminalDS {
     /// stored ``content_type``:
     ///
     /// - ``json`` → deserialized Python object (``dict``, ``list``, etc.)
-    /// - ``arrow`` → ``pyarrow.RecordBatch``
+    /// - ``feather`` → ``pyarrow.RecordBatch``
     /// - ``binary`` → ``bytes``
     ///
     /// A failed item does **not** abort the batch.
@@ -986,8 +986,8 @@ impl PyLiminalDS {
                                         serde_json::from_slice(&data)?;
                                     ParsedItem::Json(value)
                                 }
-                                ContentType::Arrow { .. } => {
-                                    let batch = liminalds_core::arrow::decode(&data)?;
+                                ContentType::Feather { .. } => {
+                                    let batch = liminalds_core::feather::decode(&data)?;
                                     ParsedItem::Arrow(batch)
                                 }
                                 ContentType::Binary { .. } => ParsedItem::Binary(data),
@@ -1029,10 +1029,10 @@ impl PyLiminalDS {
     /// Returns `(RecordBatch, metadata_dict)`.
     ///
     /// ```python
-    /// batch, meta = await store.get_arrow("my/table")
+    /// batch, meta = await store.get_feather("my/table")
     /// ```
     #[pyo3(signature = (name, version=None))]
-    fn get_arrow<'py>(
+    fn get_feather<'py>(
         &self,
         py: Python<'py>,
         name: String,
@@ -1051,19 +1051,19 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
-            // Verify content type is Arrow
+            // Verify content type is Feather
             match &meta.content_type {
-                ContentType::Arrow { .. } => {}
+                ContentType::Feather { .. } => {}
                 other => {
                     return Err(PyValueError::new_err(format!(
-                        "expected arrow content type, got {:?}",
+                        "expected feather content type, got {:?}",
                         other
                     )));
                 }
             }
 
             // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
-            let batch = liminalds_core::arrow::decode(&data)
+            let batch = liminalds_core::feather::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
             let layer = get_layer(&inner, layer_idx)?;
@@ -1079,10 +1079,10 @@ impl PyLiminalDS {
     /// Store a pandas DataFrame under `name`. Returns a metadata dict.
     ///
     /// ```python
-    /// meta = await store.put_pandas("my/data", df, compression="lz4")
+    /// meta = await store.put_dataframe("my/data", df, compression="lz4")
     /// ```
     #[pyo3(signature = (name, df, compression="lz4", preserve_index=false, user_metadata=None))]
-    fn put_pandas<'py>(
+    fn put_dataframe<'py>(
         &self,
         py: Python<'py>,
         name: String,
@@ -1095,8 +1095,8 @@ impl PyLiminalDS {
         let comp = parse_compression(compression)?;
         let user_meta = py_user_metadata_to_json(py, user_metadata)?;
 
-        lazy_import(py, "pandas", "put_pandas")?;
-        let pa = lazy_import(py, "pyarrow", "put_pandas")?;
+        lazy_import(py, "pandas", "put_dataframe")?;
+        let pa = lazy_import(py, "pyarrow", "put_dataframe")?;
 
         // Convert DataFrame → pyarrow.Table
         let kwargs = PyDict::new(py);
@@ -1108,7 +1108,7 @@ impl PyLiminalDS {
         // Serialize Table → Feather bytes (reuses existing helper)
         let feather_bytes = py_arrow_to_feather_bytes(py, &table, comp)?;
         let data = Bytes::from(feather_bytes);
-        let ct = ContentType::Arrow { compression: comp };
+        let ct = ContentType::Feather { compression: comp };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner
@@ -1124,10 +1124,10 @@ impl PyLiminalDS {
     /// Returns `(DataFrame, metadata_dict)`.
     ///
     /// ```python
-    /// df, meta = await store.get_pandas("my/data")
+    /// df, meta = await store.get_dataframe("my/data")
     /// ```
     #[pyo3(signature = (name, version=None))]
-    fn get_pandas<'py>(
+    fn get_dataframe<'py>(
         &self,
         py: Python<'py>,
         name: String,
@@ -1146,25 +1146,25 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
-            // Verify content type is Arrow
+            // Verify content type is Feather
             match &meta.content_type {
-                ContentType::Arrow { .. } => {}
+                ContentType::Feather { .. } => {}
                 other => {
                     return Err(PyValueError::new_err(format!(
-                        "expected arrow content type, got {:?}",
+                        "expected feather content type, got {:?}",
                         other
                     )));
                 }
             }
 
             // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
-            let batch = liminalds_core::arrow::decode(&data)
+            let batch = liminalds_core::feather::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
             let layer = get_layer(&inner, layer_idx)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
-                lazy_import(py, "pandas", "get_pandas")?;
-                lazy_import(py, "pyarrow", "get_pandas")?;
+                lazy_import(py, "pandas", "get_dataframe")?;
+                lazy_import(py, "pyarrow", "get_dataframe")?;
 
                 // Export Arrow → pyarrow via FFI (cheap pointer handoff)
                 let py_batch = recordbatch_to_py(py, batch)?;

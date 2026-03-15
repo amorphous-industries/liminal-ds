@@ -213,97 +213,97 @@ class TestDelete:
 
 
 # ---------------------------------------------------------------------------
-# put_arrow / get_arrow
+# put_feather / get_feather
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestArrow:
-    async def test_put_get_arrow_round_trip(self, store):
+    async def test_put_get_feather(self, store):
         batch = pa.record_batch(
             {"x": [1, 2, 3], "name": ["alice", "bob", "carol"]},
         )
-        meta = await store.put_arrow("arrow/data", batch, compression="lz4")
-        assert meta["content_type"]["type"] == "arrow"
+        meta = await store.put_feather("arrow/data", batch, compression="lz4")
+        assert meta["content_type"]["type"] == "feather"
         assert meta["content_type"]["compression"] == "lz4"
 
-        result, got_meta = await store.get_arrow("arrow/data")
+        result, got_meta = await store.get_feather("arrow/data")
         assert result.equals(batch)
         assert got_meta["version"] == meta["version"]
 
-    async def test_put_get_arrow_zstd(self, store):
+    async def test_put_get_feather_zstd(self, store):
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await store.put_arrow("arrow/zstd", batch, compression="zstd")
+        meta = await store.put_feather("arrow/zstd", batch, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
 
-        result, _ = await store.get_arrow("arrow/zstd")
+        result, _ = await store.get_feather("arrow/zstd")
         assert result.equals(batch)
 
-    async def test_put_get_arrow_no_compression(self, store):
+    async def test_put_get_feather_no_compression(self, store):
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await store.put_arrow("arrow/none", batch, compression="none")
+        meta = await store.put_feather("arrow/none", batch, compression="none")
         assert meta["content_type"]["compression"] == "none"
 
-        result, _ = await store.get_arrow("arrow/none")
+        result, _ = await store.get_feather("arrow/none")
         assert result.equals(batch)
 
-    async def test_get_arrow_on_non_arrow_raises(self, store):
+    async def test_get_feather_on_non_feather_raises(self, store):
         await store.put("json/item", b"{}", "json")
         with pytest.raises(ValueError, match="expected arrow"):
-            await store.get_arrow("json/item")
+            await store.get_feather("json/item")
 
-    async def test_get_arrow_not_found_raises(self, store):
+    async def test_get_feather_not_found_raises(self, store):
         with pytest.raises(KeyError):
-            await store.get_arrow("nonexistent/arrow")
+            await store.get_feather("nonexistent/arrow")
 
 
 # ---------------------------------------------------------------------------
-# put_pandas / get_pandas
+# put_dataframe / get_dataframe
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
 class TestPandas:
-    async def test_put_get_pandas_round_trip(self, store):
+    async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
-        meta = await store.put_pandas("pandas/data", df)
-        assert meta["content_type"]["type"] == "arrow"
+        meta = await store.put_dataframe("pandas/data", df)
+        assert meta["content_type"]["type"] == "feather"
         assert meta["content_type"]["compression"] == "lz4"
 
-        result, got_meta = await store.get_pandas("pandas/data")
+        result, got_meta = await store.get_dataframe("pandas/data")
         pd.testing.assert_frame_equal(result, df)
         assert got_meta["version"] == meta["version"]
 
-    async def test_put_pandas_preserve_index(self, store):
+    async def test_put_dataframe_preserve_index(self, store):
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
-        await store.put_pandas("pandas/indexed", df, preserve_index=True)
-        result, _ = await store.get_pandas("pandas/indexed")
+        await store.put_dataframe("pandas/indexed", df, preserve_index=True)
+        result, _ = await store.get_dataframe("pandas/indexed")
         # pyarrow preserves the index via Arrow metadata and restores it
         assert result.index.name == "id"
         assert list(result.index) == [10, 20]
 
-    async def test_put_pandas_no_preserve_index(self, store):
+    async def test_put_dataframe_no_preserve_index(self, store):
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
-        await store.put_pandas("pandas/no_idx", df, preserve_index=False)
-        result, _ = await store.get_pandas("pandas/no_idx")
+        await store.put_dataframe("pandas/no_idx", df, preserve_index=False)
+        result, _ = await store.get_dataframe("pandas/no_idx")
         assert "id" not in result.columns
 
-    async def test_get_pandas_reads_arrow_data(self, store):
-        """Data written via put_arrow should be readable via get_pandas."""
+    async def test_get_dataframe_reads_feather_data(self, store):
+        """Data written via put_feather should be readable via get_dataframe."""
         batch = pa.record_batch({"a": [1, 2], "b": [3.0, 4.0]})
-        await store.put_arrow("pandas/from_arrow", batch)
-        df, _ = await store.get_pandas("pandas/from_arrow")
+        await store.put_feather("pandas/from_arrow", batch)
+        df, _ = await store.get_dataframe("pandas/from_arrow")
         assert list(df.columns) == ["a", "b"]
         assert len(df) == 2
 
-    async def test_get_pandas_on_non_arrow_raises(self, store):
+    async def test_get_dataframe_on_non_feather_raises(self, store):
         await store.put("pandas/json", b"{}", "json")
         with pytest.raises(ValueError, match="expected arrow"):
-            await store.get_pandas("pandas/json")
+            await store.get_dataframe("pandas/json")
 
-    async def test_put_pandas_compression_zstd(self, store):
+    async def test_put_dataframe_compression_zstd(self, store):
         df = pd.DataFrame({"x": range(100)})
-        meta = await store.put_pandas("pandas/zstd", df, compression="zstd")
+        meta = await store.put_dataframe("pandas/zstd", df, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
-        result, _ = await store.get_pandas("pandas/zstd")
+        result, _ = await store.get_dataframe("pandas/zstd")
         pd.testing.assert_frame_equal(result, df)
 
 
@@ -359,73 +359,73 @@ class TestJsonMethods:
 
 
 # ---------------------------------------------------------------------------
-# Arrow methods: store.put_arrow() / store.get_arrow()
+# Feather methods: store.put_feather() / store.get_feather()
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestArrowMethods:
     async def test_put_get_round_trip(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
-        meta = await store.put_arrow("typed/arrow_data", batch)
-        assert meta["content_type"]["type"] == "arrow"
+        meta = await store.put_feather("typed/arrow_data", batch)
+        assert meta["content_type"]["type"] == "feather"
         assert meta["content_type"]["compression"] == "lz4"
 
-        result, got_meta = await store.get_arrow("typed/arrow_data")
+        result, got_meta = await store.get_feather("typed/arrow_data")
         assert result.equals(batch)
         assert got_meta["version"] == meta["version"]
 
     async def test_custom_compression(self, store):
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await store.put_arrow("typed/arrow_zstd", batch, compression="zstd")
+        meta = await store.put_feather("typed/arrow_zstd", batch, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
 
-        result, _ = await store.get_arrow("typed/arrow_zstd")
+        result, _ = await store.get_feather("typed/arrow_zstd")
         assert result.equals(batch)
 
     async def test_get_wrong_type_raises(self, store):
         await store.put("typed/json_for_arrow", b"{}", "json")
         with pytest.raises(ValueError, match="expected arrow"):
-            await store.get_arrow("typed/json_for_arrow")
+            await store.get_feather("typed/json_for_arrow")
 
     async def test_list_versions_and_delete(self, store):
         batch = pa.record_batch({"x": [1]})
-        await store.put_arrow("typed/arrow_versions", batch)
-        await store.put_arrow("typed/arrow_versions", batch)
+        await store.put_feather("typed/arrow_versions", batch)
+        await store.put_feather("typed/arrow_versions", batch)
 
         versions = await store.list_versions("typed/arrow_versions")
         assert len(versions) == 2
 
         await store.delete("typed/arrow_versions")
         with pytest.raises(KeyError):
-            await store.get_arrow("typed/arrow_versions")
+            await store.get_feather("typed/arrow_versions")
 
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
 class TestArrowPandasMethods:
-    async def test_put_get_pandas_round_trip(self, store):
+    async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
 
-        meta = await store.put_pandas("typed/pandas_data", df)
-        assert meta["content_type"]["type"] == "arrow"
+        meta = await store.put_dataframe("typed/pandas_data", df)
+        assert meta["content_type"]["type"] == "feather"
 
-        result, got_meta = await store.get_pandas("typed/pandas_data")
+        result, got_meta = await store.get_dataframe("typed/pandas_data")
         pd.testing.assert_frame_equal(result, df)
         assert got_meta["version"] == meta["version"]
 
     async def test_preserve_index(self, store):
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
 
-        await store.put_pandas("typed/pandas_idx", df, preserve_index=True)
-        result, _ = await store.get_pandas("typed/pandas_idx")
+        await store.put_dataframe("typed/pandas_idx", df, preserve_index=True)
+        result, _ = await store.get_dataframe("typed/pandas_idx")
         assert result.index.name == "id"
         assert list(result.index) == [10, 20]
 
-    async def test_interop_with_arrow(self, store):
-        """Data written via put_arrow() should be readable via get_pandas()."""
+    async def test_interop_feather_dataframe(self, store):
+        """Data written via put_feather() should be readable via get_dataframe()."""
         batch = pa.record_batch({"a": [1, 2], "b": [3.0, 4.0]})
-        await store.put_arrow("typed/arrow_to_pandas", batch)
+        await store.put_feather("typed/arrow_to_pandas", batch)
 
-        df, _ = await store.get_pandas("typed/arrow_to_pandas")
+        df, _ = await store.get_dataframe("typed/arrow_to_pandas")
         assert list(df.columns) == ["a", "b"]
         assert len(df) == 2
 
@@ -524,13 +524,13 @@ class TestMetadataUri:
         assert got_meta["uri"] == meta["uri"]
 
     @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-    async def test_put_arrow_returns_uri(self, store):
+    async def test_put_feather_returns_uri(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
-        meta = await store.put_arrow("items/a", batch)
+        meta = await store.put_feather("items/a", batch)
         assert "uri" in meta
         assert meta["uri"].startswith("lds://")
 
-        result, got_meta = await store.get_arrow("items/a")
+        result, got_meta = await store.get_feather("items/a")
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
 
@@ -984,7 +984,7 @@ class TestBatchGetRaw:
 
 
 # ---------------------------------------------------------------------------
-# batch_get_arrow
+# batch_get_feather
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
@@ -992,11 +992,11 @@ class TestBatchGetArrow:
     async def test_all_found_returns_tuples(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         meta_a, meta_b = await asyncio.gather(
-            store.put_arrow("arrow/a", batch),
-            store.put_arrow("arrow/b", batch),
+            store.put_feather("arrow/a", batch),
+            store.put_feather("arrow/b", batch),
         )
 
-        results = await store.batch_get_arrow([meta_a["uri"], meta_b["uri"]])
+        results = await store.batch_get_feather([meta_a["uri"], meta_b["uri"]])
 
         assert len(results) == 2
 
@@ -1013,9 +1013,9 @@ class TestBatchGetArrow:
 
     async def test_partial_failure_returns_exception_object(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_arrow("arrow/exists", batch)
+        meta = await store.put_feather("arrow/exists", batch)
 
-        results = await store.batch_get_arrow([meta["uri"], "arrow/missing"])
+        results = await store.batch_get_feather([meta["uri"], "arrow/missing"])
 
         assert len(results) == 2
         got, meta_dict = results[0]
@@ -1027,12 +1027,12 @@ class TestBatchGetArrow:
         batch = pa.record_batch({"col": [1, 2, 3]})
         n = 5
         metas = await asyncio.gather(*(
-            store.put_arrow(f"arrow/order{i:02d}", batch)
+            store.put_feather(f"arrow/order{i:02d}", batch)
             for i in range(n)
         ))
 
         uris = [m["uri"] for m in metas]
-        results = await store.batch_get_arrow(uris)
+        results = await store.batch_get_feather(uris)
 
         assert len(results) == n
         for i, result in enumerate(results):
@@ -1044,10 +1044,10 @@ class TestBatchGetArrow:
     async def test_versioned_uri_pinned(self, store):
         batch_v1 = pa.record_batch({"col": [1]})
         batch_v2 = pa.record_batch({"col": [2]})
-        v1 = await store.put_arrow("arrow/ver", batch_v1)
-        v2 = await store.put_arrow("arrow/ver", batch_v2)
+        v1 = await store.put_feather("arrow/ver", batch_v1)
+        v2 = await store.put_feather("arrow/ver", batch_v2)
 
-        results = await store.batch_get_arrow([v1["uri"], v2["uri"]])
+        results = await store.batch_get_feather([v1["uri"], v2["uri"]])
 
         assert len(results) == 2
         got_v1, dict_v1 = results[0]
@@ -1059,23 +1059,23 @@ class TestBatchGetArrow:
         assert dict_v2["version"] == v2["version"]
 
     async def test_empty_batch_returns_empty_list(self, store):
-        results = await store.batch_get_arrow([])
+        results = await store.batch_get_feather([])
         assert results == []
 
     async def test_concurrency_kwarg_accepted(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_arrow("arrow/conc", batch)
-        results = await store.batch_get_arrow([meta["uri"]], concurrency=5)
+        meta = await store.put_feather("arrow/conc", batch)
+        results = await store.batch_get_feather([meta["uri"]], concurrency=5)
         assert len(results) == 1
         got, _ = results[0]
         assert got.equals(batch)
 
     async def test_relative_uri_accepted(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_arrow("arrow/rel", batch)
+        meta = await store.put_feather("arrow/rel", batch)
         versioned_rel = f"arrow/rel?version={meta['version']}"
 
-        results = await store.batch_get_arrow([versioned_rel])
+        results = await store.batch_get_feather([versioned_rel])
         assert len(results) == 1
         got, meta_dict = results[0]
         assert got.equals(batch)
@@ -1084,11 +1084,11 @@ class TestBatchGetArrow:
     async def test_wrong_content_type_returns_exception(self, store):
         await store.put("arrow/binary-item", b"not arrow data", "binary")
 
-        results = await store.batch_get_arrow(["arrow/binary-item"])
+        results = await store.batch_get_feather(["arrow/binary-item"])
 
         assert len(results) == 1
         assert isinstance(results[0], Exception), (
-            "binary item fetched via batch_get_arrow should return an exception"
+            "binary item fetched via batch_get_feather should return an exception"
         )
 
 
@@ -1219,7 +1219,7 @@ class TestBatchGetAuto:
     @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_arrow_item_returns_recordbatch(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta = await store.put_arrow("auto/arrow_item", batch)
+        meta = await store.put_feather("auto/arrow_item", batch)
 
         results = await store.batch_get_auto([meta["uri"]])
 
@@ -1234,7 +1234,7 @@ class TestBatchGetAuto:
         meta_json = await store.put_json("auto/mixed_json", {"x": 1})
         meta_bin = await store.put("auto/mixed_bin", b"hello", "binary")
         batch = pa.record_batch({"v": [10, 20]})
-        meta_arrow = await store.put_arrow("auto/mixed_arrow", batch)
+        meta_arrow = await store.put_feather("auto/mixed_arrow", batch)
 
         results = await store.batch_get_auto([
             meta_json["uri"], meta_bin["uri"], meta_arrow["uri"],
@@ -1254,7 +1254,7 @@ class TestBatchGetAuto:
         obj_arrow, dict_arrow = results[2]
         assert isinstance(obj_arrow, pa.RecordBatch)
         assert obj_arrow.equals(batch)
-        assert dict_arrow["content_type"]["type"] == "arrow"
+        assert dict_arrow["content_type"]["type"] == "feather"
 
     async def test_partial_failure_returns_exception_object(self, store):
         meta = await store.put_json("auto/exists", {"ok": True})

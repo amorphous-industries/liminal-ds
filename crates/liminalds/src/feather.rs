@@ -7,21 +7,21 @@ use arrow::ipc::CompressionType;
 use bytes::Bytes;
 
 use crate::error::LiminalDsError;
-use crate::metadata::ArrowCompression;
+use crate::metadata::FeatherCompression;
 
-impl ArrowCompression {
+impl FeatherCompression {
     /// Map to `arrow::ipc::CompressionType`.
     fn to_ipc(self) -> Option<CompressionType> {
         match self {
-            ArrowCompression::Lz4 => Some(CompressionType::LZ4_FRAME),
-            ArrowCompression::Zstd => Some(CompressionType::ZSTD),
-            ArrowCompression::None => None,
+            FeatherCompression::Lz4 => Some(CompressionType::LZ4_FRAME),
+            FeatherCompression::Zstd => Some(CompressionType::ZSTD),
+            FeatherCompression::None => None,
         }
     }
 }
 
 /// Serialize a RecordBatch to Feather v2 (Arrow IPC file format) bytes.
-pub fn encode(batch: &RecordBatch, compression: ArrowCompression) -> Result<Bytes, LiminalDsError> {
+pub fn encode(batch: &RecordBatch, compression: FeatherCompression) -> Result<Bytes, LiminalDsError> {
     let mut buf = Vec::new();
     let options = match compression.to_ipc() {
         Some(codec) => IpcWriteOptions::default()
@@ -97,7 +97,7 @@ mod tests {
     fn encode_decode_round_trip() {
         let batch = sample_batch();
         // Use default compression (Lz4) for the general round-trip test.
-        let bytes = encode(&batch, ArrowCompression::default()).expect("encode");
+        let bytes = encode(&batch, FeatherCompression::default()).expect("encode");
         let decoded = decode(&bytes).expect("decode");
         assert_eq!(batch, decoded);
     }
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn encode_decode_lz4() {
         let batch = sample_batch();
-        let bytes = encode(&batch, ArrowCompression::Lz4).expect("encode lz4");
+        let bytes = encode(&batch, FeatherCompression::Lz4).expect("encode lz4");
         let decoded = decode(&bytes).expect("decode lz4");
         assert_eq!(batch, decoded);
     }
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn encode_decode_zstd() {
         let batch = sample_batch();
-        let bytes = encode(&batch, ArrowCompression::Zstd).expect("encode zstd");
+        let bytes = encode(&batch, FeatherCompression::Zstd).expect("encode zstd");
         let decoded = decode(&bytes).expect("decode zstd");
         assert_eq!(batch, decoded);
     }
@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn encode_decode_none() {
         let batch = sample_batch();
-        let bytes = encode(&batch, ArrowCompression::None).expect("encode none");
+        let bytes = encode(&batch, FeatherCompression::None).expect("encode none");
         let decoded = decode(&bytes).expect("decode none");
         assert_eq!(batch, decoded);
     }
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn decode_empty_batch() {
         let batch = empty_batch();
-        let bytes = encode(&batch, ArrowCompression::None).expect("encode empty");
+        let bytes = encode(&batch, FeatherCompression::None).expect("encode empty");
         let decoded = decode(&bytes).expect("decode empty");
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(decoded.num_rows(), 0);

@@ -10,14 +10,14 @@ crates/
   liminalds/                # Core Rust library
     src/
       lib.rs                # Public API re-exports
-      store.rs              # LiminalDS store (put/get/list/delete/put_arrow/get_arrow)
+      store.rs              # LiminalDS store (put/get/list/delete/put_feather/get_feather)
       # typed.rs removed — flat methods on LiminalDS replace accessor structs
       layer.rs              # Multi-layer merge logic
       metadata.rs           # Metadata document types & serialization
       object_key.rs         # Object key parsing (name.version split)
       timestamp.rs          # LDS timestamp format (LDS{YYYYMMDD}.{HHmmss}.{µs}Z)
       error.rs              # Error types
-      arrow.rs              # Arrow/Feather v2 encode+decode helpers
+      feather.rs            # Feather v2 (Arrow IPC) encode+decode helpers
     tests/
       integration_*.rs      # Integration tests (require S3 bucket)
   liminalds-py/             # Python bindings via PyO3/Maturin
@@ -68,10 +68,10 @@ All methods live directly on `LiminalDS`. All accept bare item names or `lds://`
 
 - `put_json(name, data, user_metadata)` → metadata
 - `get_json(name, version?)` → (data, metadata)
-- `put_arrow(name, batch, compression, user_metadata)` → metadata
-- `get_arrow(name, version?)` → (RecordBatch, metadata)
-- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
-- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only
+- `put_feather(name, batch, compression, user_metadata)` → metadata
+- `get_feather(name, version?)` → (RecordBatch, metadata)
+- `put_dataframe(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
+- `get_dataframe(name, version?)` → (DataFrame, metadata) — Python only
 
 ### Raw API
 

@@ -9,32 +9,32 @@ use crate::timestamp::LdsTimestamp;
 
 /// Compression codec used for Arrow IPC (Feather v2) data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ArrowCompression {
+pub enum FeatherCompression {
     #[default]
     Lz4,
     Zstd,
     None,
 }
 
-impl fmt::Display for ArrowCompression {
+impl fmt::Display for FeatherCompression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ArrowCompression::Lz4 => write!(f, "lz4"),
-            ArrowCompression::Zstd => write!(f, "zstd"),
-            ArrowCompression::None => write!(f, "none"),
+            FeatherCompression::Lz4 => write!(f, "lz4"),
+            FeatherCompression::Zstd => write!(f, "zstd"),
+            FeatherCompression::None => write!(f, "none"),
         }
     }
 }
 
-impl FromStr for ArrowCompression {
+impl FromStr for FeatherCompression {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "lz4" => Ok(ArrowCompression::Lz4),
-            "zstd" => Ok(ArrowCompression::Zstd),
-            "none" => Ok(ArrowCompression::None),
-            other => Err(format!("unknown arrow compression: '{other}'")),
+            "lz4" => Ok(FeatherCompression::Lz4),
+            "zstd" => Ok(FeatherCompression::Zstd),
+            "none" => Ok(FeatherCompression::None),
+            other => Err(format!("unknown feather compression: '{other}'")),
         }
     }
 }
@@ -42,8 +42,8 @@ impl FromStr for ArrowCompression {
 /// Describes the content type and format-specific metadata of a stored item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentType {
-    Arrow {
-        compression: ArrowCompression,
+    Feather {
+        compression: FeatherCompression,
     },
     Json,
     Binary {
@@ -61,9 +61,9 @@ impl Serialize for ContentType {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
-            ContentType::Arrow { compression } => {
+            ContentType::Feather { compression } => {
                 let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("content_type", "arrow")?;
+                map.serialize_entry("content_type", "feather")?;
                 map.serialize_entry("compression", &compression.to_string())?;
                 map.end()
             }
@@ -96,14 +96,14 @@ impl<'de> Deserialize<'de> for ContentType {
             .ok_or_else(|| serde::de::Error::missing_field("content_type"))?;
 
         match ct {
-            "arrow" => {
+            "feather" => {
                 let compression = map
                     .get("compression")
                     .and_then(|v| v.as_str())
                     .unwrap_or("lz4")
-                    .parse::<ArrowCompression>()
+                    .parse::<FeatherCompression>()
                     .map_err(|e| serde::de::Error::custom(e))?;
-                Ok(ContentType::Arrow { compression })
+                Ok(ContentType::Feather { compression })
             }
             "json" => Ok(ContentType::Json),
             "binary" => {
@@ -117,7 +117,7 @@ impl<'de> Deserialize<'de> for ContentType {
             "deleted" => Ok(ContentType::Deleted),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["arrow", "json", "binary", "deleted"],
+                &["feather", "json", "binary", "deleted"],
             )),
         }
     }
@@ -176,9 +176,9 @@ mod tests {
     }
 
     #[test]
-    fn content_type_arrow_round_trip() {
-        let ct = ContentType::Arrow {
-            compression: ArrowCompression::Lz4,
+    fn content_type_feather_round_trip() {
+        let ct = ContentType::Feather {
+            compression: FeatherCompression::Lz4,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
@@ -186,9 +186,9 @@ mod tests {
     }
 
     #[test]
-    fn content_type_arrow_zstd_round_trip() {
-        let ct = ContentType::Arrow {
-            compression: ArrowCompression::Zstd,
+    fn content_type_feather_zstd_round_trip() {
+        let ct = ContentType::Feather {
+            compression: FeatherCompression::Zstd,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
@@ -196,9 +196,9 @@ mod tests {
     }
 
     #[test]
-    fn content_type_arrow_none_round_trip() {
-        let ct = ContentType::Arrow {
-            compression: ArrowCompression::None,
+    fn content_type_feather_none_round_trip() {
+        let ct = ContentType::Feather {
+            compression: FeatherCompression::None,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
@@ -206,36 +206,36 @@ mod tests {
     }
 
     #[test]
-    fn content_type_arrow_flat_json_structure() {
-        let ct = ContentType::Arrow {
-            compression: ArrowCompression::Lz4,
+    fn content_type_feather_flat_json_structure() {
+        let ct = ContentType::Feather {
+            compression: FeatherCompression::Lz4,
         };
         let json = serde_json::to_string(&ct).expect("serialize");
         let v: serde_json::Value = serde_json::from_str(&json).expect("parse json");
-        assert_eq!(v.get("content_type").and_then(|v| v.as_str()), Some("arrow"));
+        assert_eq!(v.get("content_type").and_then(|v| v.as_str()), Some("feather"));
         assert_eq!(v.get("compression").and_then(|v| v.as_str()), Some("lz4"));
         assert!(v.is_object());
         assert_eq!(v.as_object().unwrap().len(), 2);
     }
 
     #[test]
-    fn content_type_arrow_defaults_to_lz4() {
+    fn content_type_feather_defaults_to_lz4() {
         // Deserializing without a compression field should default to lz4.
-        let json = r#"{"content_type":"arrow"}"#;
+        let json = r#"{"content_type":"feather"}"#;
         let parsed: ContentType = serde_json::from_str(json).expect("deserialize");
         assert_eq!(
             parsed,
-            ContentType::Arrow {
-                compression: ArrowCompression::Lz4
+            ContentType::Feather {
+                compression: FeatherCompression::Lz4
             }
         );
     }
 
     #[test]
-    fn arrow_compression_display_parse_round_trip() {
-        for c in [ArrowCompression::Lz4, ArrowCompression::Zstd, ArrowCompression::None] {
+    fn feather_compression_display_parse_round_trip() {
+        for c in [FeatherCompression::Lz4, FeatherCompression::Zstd, FeatherCompression::None] {
             let s = c.to_string();
-            let parsed: ArrowCompression = s.parse().expect("parse");
+            let parsed: FeatherCompression = s.parse().expect("parse");
             assert_eq!(c, parsed);
         }
     }

@@ -149,10 +149,10 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
 }
 ```
 
-**Arrow:**
+**Feather:**
 ```json
 {
-  "content_type": "arrow",
+  "content_type": "feather",
   "compression": "lz4"
 }
 ```
@@ -199,7 +199,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, ArrowCompression, ContentType};
+use liminalds::{LiminalDS, FeatherCompression, ContentType};
 use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
@@ -210,9 +210,9 @@ let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?
 let meta = store.put_json("config/settings", &serde_json::json!({"key": "value"}), serde_json::json!({})).await?;
 let (data, meta, _) = store.get_json("config/settings", None).await?;
 
-// Arrow: put/get Arrow RecordBatches.
-let meta = store.put_arrow("models/embeddings/v1", &record_batch, ArrowCompression::Lz4, serde_json::json!({})).await?;
-let (batch, meta, _) = store.get_arrow("models/embeddings/v1", None).await?;
+// Feather: put/get Arrow RecordBatches as Feather v2.
+let meta = store.put_feather("models/embeddings/v1", &record_batch, FeatherCompression::Lz4, serde_json::json!({})).await?;
+let (batch, meta, _) = store.get_feather("models/embeddings/v1", None).await?;
 
 // -- Raw API ---------------------------------------------------------------
 
@@ -255,17 +255,17 @@ async def main():
     data, meta = await store.get_json("config/settings")
     data, meta = await store.get_json("config/settings", version=meta["version"])
 
-    # Arrow: put/get pyarrow RecordBatches.
+    # Feather: put/get pyarrow RecordBatches as Feather v2.
     import pyarrow as pa
     batch = pa.record_batch({"x": [1, 2, 3]})
-    meta = await store.put_arrow("models/embeddings/v1", batch)
-    batch, meta = await store.get_arrow("models/embeddings/v1")
+    meta = await store.put_feather("models/embeddings/v1", batch)
+    batch, meta = await store.get_feather("models/embeddings/v1")
 
-    # Pandas: convenience wrappers over Arrow.
+    # DataFrame: convenience wrappers over Feather.
     import pandas as pd
     df = pd.DataFrame({"temp": [23.5, 24.1], "humidity": [0.65, 0.70]})
-    meta = await store.put_pandas("models/embeddings/v1", df)
-    df, meta = await store.get_pandas("models/embeddings/v1")
+    meta = await store.put_dataframe("models/embeddings/v1", df)
+    df, meta = await store.get_dataframe("models/embeddings/v1")
 
     # -- Raw API -------------------------------------------------------------
 
