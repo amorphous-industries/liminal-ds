@@ -364,7 +364,8 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store a JSON-serializable Python object. Returns a metadata dict.
 
-        *name* may be a bare item name or an ``lds://`` URI.
+        *name* may be a bare item name or an unversioned ``lds://`` URI
+        matching the store's write layer.
         """
         ...
 
