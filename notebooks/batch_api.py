@@ -329,8 +329,7 @@ import json
 print(f"Writing {N_ITEMS} JSON items ...")
 json_metas = []
 for i in range(N_ITEMS):
-    js = store.json(f"json/item{i:03d}")
-    m = await js.put({"idx": i, "value": float(i) * 1.5})
+    m = await store.put_json(f"json/item{i:03d}", {"idx": i, "value": float(i) * 1.5})
     json_metas.append(m)
 
 json_uris = [m["uri"] for m in json_metas]
