@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use crate::error::LiminalDsError;
 use crate::layer::Layer;
+use crate::object_key::validate_item_name;
 use crate::timestamp::LdsTimestamp;
 
 /// A parsed liminal_ds URI identifying an item (optionally at a specific version).
@@ -173,12 +174,117 @@ impl LdsUri {
 
     /// Full path for display: `{prefix}/{name}` (or just `{name}` when prefix
     /// is absent or empty).
-    fn full_path(&self) -> String {
+    pub fn full_path(&self) -> String {
         match &self.prefix {
             Some(p) if !p.is_empty() => format!("{p}/{}", self.name),
             _ => self.name.clone(),
         }
     }
+}
+
+/// Validate and normalize input for write operations (put, delete).
+///
+/// Accepts bare item names or absolute `lds://` URIs. Returns the bare item
+/// name after validation:
+/// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)
+/// - Versioned URIs are rejected (`VersionedWriteUri`)
+/// - Absolute URIs must match the write layer's bucket/prefix (`WriteLayerMismatch`)
+/// - The resulting item name is validated via `validate_item_name` (no dots)
+pub fn validate_write_target(
+    input: &str,
+    write_layer: &Layer,
+) -> Result<String, LiminalDsError> {
+    // Reject non-lds:// URI schemes early.
+    if let Some(pos) = input.find("://") {
+        if &input[..pos] != "lds" {
+            return Err(LiminalDsError::InvalidUriScheme {
+                uri: input.to_string(),
+            });
+        }
+    }
+
+    let name = if input.contains("://") {
+        let uri = LdsUri::parse(input)?;
+
+        if uri.is_versioned() {
+            return Err(LiminalDsError::VersionedWriteUri {
+                uri: input.to_string(),
+            });
+        }
+
+        // Absolute URI — resolve against write layer and verify match.
+        let resolved = uri.resolve(write_layer);
+        if resolved.prefix.is_none() {
+            // resolve() returns prefix=None when bucket or prefix didn't match.
+            return Err(LiminalDsError::WriteLayerMismatch {
+                uri: input.to_string(),
+                write_layer: write_layer.root.clone(),
+            });
+        }
+        resolved.name
+    } else {
+        // Bare item name — may still have ?version= query params, so parse it.
+        let uri = LdsUri::parse(input)?;
+        if uri.is_versioned() {
+            return Err(LiminalDsError::VersionedWriteUri {
+                uri: input.to_string(),
+            });
+        }
+        uri.name
+    };
+
+    validate_item_name(&name)?;
+    Ok(name)
+}
+
+/// Resolve input for read operations (get, get_metadata, list_versions).
+///
+/// Accepts bare item names or absolute `lds://` URIs. Returns `(name, effective_version)`:
+/// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)
+/// - If both the URI and `version` param specify a version, returns `ConflictingVersion`
+/// - Absolute URIs are resolved against the provided layers (tried in order)
+/// - The effective version is whichever of URI version or `version` param is set
+pub fn resolve_read_target(
+    input: &str,
+    version: Option<&LdsTimestamp>,
+    layers: &[Layer],
+) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+    // Reject non-lds:// URI schemes early.
+    if let Some(pos) = input.find("://") {
+        if &input[..pos] != "lds" {
+            return Err(LiminalDsError::InvalidUriScheme {
+                uri: input.to_string(),
+            });
+        }
+    }
+
+    let uri = LdsUri::parse(input)?;
+
+    // Check for conflicting versions.
+    if uri.is_versioned() && version.is_some() {
+        return Err(LiminalDsError::ConflictingVersion {
+            uri: input.to_string(),
+        });
+    }
+
+    let effective_version = uri.version.or_else(|| version.copied());
+
+    let name = if uri.is_absolute() {
+        // Try resolving against each layer until one matches.
+        let mut resolved_name = None;
+        for layer in layers {
+            let resolved = uri.clone().resolve(layer);
+            if resolved.prefix.is_some() {
+                resolved_name = Some(resolved.name);
+                break;
+            }
+        }
+        resolved_name.unwrap_or(uri.name)
+    } else {
+        uri.name
+    };
+
+    Ok((name, effective_version))
 }
 
 impl fmt::Display for LdsUri {
@@ -516,5 +622,170 @@ mod tests {
         assert!("?version=LDS20260308.143022.518734Z"
             .parse::<LdsUri>()
             .is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // validate_write_target
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn write_target_bare_name() {
+        let l = layer("s3://my-bucket/relatrix");
+        let name = validate_write_target("config/settings", &l).unwrap();
+        assert_eq!(name, "config/settings");
+    }
+
+    #[test]
+    fn write_target_absolute_uri_matching_layer() {
+        let l = layer("s3://my-bucket/relatrix");
+        let name =
+            validate_write_target("lds://my-bucket/relatrix/config/settings", &l).unwrap();
+        assert_eq!(name, "config/settings");
+    }
+
+    #[test]
+    fn write_target_rejects_versioned_uri() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err = validate_write_target(
+            "lds://my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            &l,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LiminalDsError::VersionedWriteUri { .. }));
+    }
+
+    #[test]
+    fn write_target_rejects_versioned_bare_name() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err = validate_write_target(
+            "config/settings?version=LDS20260308.143022.518734Z",
+            &l,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LiminalDsError::VersionedWriteUri { .. }));
+    }
+
+    #[test]
+    fn write_target_rejects_wrong_bucket() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err =
+            validate_write_target("lds://other-bucket/relatrix/config/settings", &l).unwrap_err();
+        assert!(matches!(err, LiminalDsError::WriteLayerMismatch { .. }));
+    }
+
+    #[test]
+    fn write_target_rejects_wrong_prefix() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err =
+            validate_write_target("lds://my-bucket/other-prefix/config/settings", &l).unwrap_err();
+        assert!(matches!(err, LiminalDsError::WriteLayerMismatch { .. }));
+    }
+
+    #[test]
+    fn write_target_rejects_non_lds_scheme() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err = validate_write_target("s3://my-bucket/relatrix/config/settings", &l).unwrap_err();
+        assert!(matches!(err, LiminalDsError::InvalidUriScheme { .. }));
+    }
+
+    #[test]
+    fn write_target_rejects_dots_in_name() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err = validate_write_target("config/settings.json", &l).unwrap_err();
+        assert!(matches!(err, LiminalDsError::InvalidItemName { .. }));
+    }
+
+    #[test]
+    fn write_target_no_prefix_layer() {
+        let l = layer("s3://my-bucket");
+        let name = validate_write_target("lds://my-bucket/config/settings", &l).unwrap();
+        assert_eq!(name, "config/settings");
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_read_target
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn read_target_bare_name_no_version() {
+        let layers = vec![layer("s3://my-bucket/relatrix")];
+        let (name, version) = resolve_read_target("config/settings", None, &layers).unwrap();
+        assert_eq!(name, "config/settings");
+        assert!(version.is_none());
+    }
+
+    #[test]
+    fn read_target_bare_name_with_param_version() {
+        let layers = vec![layer("s3://my-bucket/relatrix")];
+        let v = ts("LDS20260308.143022.518734Z");
+        let (name, version) = resolve_read_target("config/settings", Some(&v), &layers).unwrap();
+        assert_eq!(name, "config/settings");
+        assert_eq!(version.unwrap(), v);
+    }
+
+    #[test]
+    fn read_target_uri_with_version() {
+        let layers = vec![layer("s3://my-bucket/relatrix")];
+        let (name, version) = resolve_read_target(
+            "lds://my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            None,
+            &layers,
+        )
+        .unwrap();
+        assert_eq!(name, "config/settings");
+        assert_eq!(
+            version.unwrap().to_string(),
+            "LDS20260308.143022.518734Z"
+        );
+    }
+
+    #[test]
+    fn read_target_conflicting_version() {
+        let layers = vec![layer("s3://my-bucket/relatrix")];
+        let v = ts("LDS20260308.143022.518734Z");
+        let err = resolve_read_target(
+            "config/settings?version=LDS20260308.143022.518734Z",
+            Some(&v),
+            &layers,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LiminalDsError::ConflictingVersion { .. }));
+    }
+
+    #[test]
+    fn read_target_absolute_uri_resolves_against_layers() {
+        let layers = vec![
+            layer("s3://other-bucket/prefix"),
+            layer("s3://my-bucket/relatrix"),
+        ];
+        let (name, _) = resolve_read_target(
+            "lds://my-bucket/relatrix/config/settings",
+            None,
+            &layers,
+        )
+        .unwrap();
+        assert_eq!(name, "config/settings");
+    }
+
+    #[test]
+    fn read_target_rejects_non_lds_scheme() {
+        let layers = vec![layer("s3://my-bucket/relatrix")];
+        let err =
+            resolve_read_target("s3://my-bucket/relatrix/config/settings", None, &layers)
+                .unwrap_err();
+        assert!(matches!(err, LiminalDsError::InvalidUriScheme { .. }));
+    }
+
+    #[test]
+    fn read_target_unmatched_absolute_uri_returns_full_path() {
+        let layers = vec![layer("s3://other-bucket/other-prefix")];
+        let (name, _) = resolve_read_target(
+            "lds://my-bucket/relatrix/config/settings",
+            None,
+            &layers,
+        )
+        .unwrap();
+        // No layer matched, so the full path is returned as-is.
+        assert_eq!(name, "relatrix/config/settings");
     }
 }

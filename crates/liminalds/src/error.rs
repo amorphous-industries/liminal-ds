@@ -25,6 +25,18 @@ pub enum LiminalDsError {
 
     #[error("Invalid LDS URI '{value}': {reason}")]
     InvalidLdsUri { value: String, reason: String },
+
+    #[error("Cannot write to versioned URI '{uri}': writes always create a new version")]
+    VersionedWriteUri { uri: String },
+
+    #[error("URI '{uri}' does not match write layer '{write_layer}'")]
+    WriteLayerMismatch { uri: String, write_layer: String },
+
+    #[error("Invalid URI scheme in '{uri}': only 'lds://' is supported")]
+    InvalidUriScheme { uri: String },
+
+    #[error("Conflicting version: URI '{uri}' contains a version and a version parameter was also provided")]
+    ConflictingVersion { uri: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {
