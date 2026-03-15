@@ -959,7 +959,35 @@ pub struct PyLiminalDS {
 
 #[pymethods]
 impl PyLiminalDS {
+    /// Construct a store synchronously from one or more S3 root URLs.
+    ///
+    /// Spawns a dedicated thread with its own tokio runtime to perform
+    /// the async AWS credential loading, blocking until complete.
+    /// The GIL is released during the wait.
+    ///
+    /// For use inside async code, prefer :meth:`create` instead.
+    #[new]
+    fn new(py: Python<'_>, layers: Vec<String>) -> PyResult<Self> {
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+            rt.block_on(LiminalDS::new(layers))
+                .map_err(|e| e.to_string())
+        });
+        // Release the GIL while waiting for the spawned thread.
+        let result = py.detach(|| handle.join());
+        let ds = result
+            .map_err(|e| PyRuntimeError::new_err(format!("LiminalDS init panicked: {e:?}")))?
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+        Ok(Self {
+            inner: Arc::new(ds),
+        })
+    }
+
     /// Async factory: `await LiminalDS.create(layers)`.
+    ///
+    /// Non-blocking alternative to direct instantiation — preferred
+    /// when called from within an async context.
     #[staticmethod]
     fn create(py: Python<'_>, layers: Vec<String>) -> PyResult<Bound<'_, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
