@@ -199,36 +199,24 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, ArrowCompression};
+use liminalds::{LiminalDS, ArrowCompression, ContentType};
+use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
 
-// -- Typed accessors (recommended) ------------------------------------------
+// -- Typed methods ---------------------------------------------------------
 
-// JSON accessor: auto-serializes serde_json::Value.
-let js = store.json("config/settings");
-let meta = js.put(&serde_json::json!({"key": "value"}), serde_json::json!({})).await?;
-let (data, meta) = js.get(None).await?;    // data is serde_json::Value
+// JSON: auto-serializes/deserializes serde_json::Value.
+let meta = store.put_json("config/settings", &serde_json::json!({"key": "value"}), serde_json::json!({})).await?;
+let (data, meta, _) = store.get_json("config/settings", None).await?;
 
-// Arrow accessor: put/get Arrow RecordBatches.
-let ar = store.arrow("models/embeddings/v1", ArrowCompression::Lz4);
-let meta = ar.put(&record_batch, serde_json::json!({})).await?;
-let (batch, meta) = ar.get(None).await?;   // batch is RecordBatch
+// Arrow: put/get Arrow RecordBatches.
+let meta = store.put_arrow("models/embeddings/v1", &record_batch, ArrowCompression::Lz4, serde_json::json!({})).await?;
+let (batch, meta, _) = store.get_arrow("models/embeddings/v1", None).await?;
 
-// Binary accessor: pass-through bytes with a fixed MIME type.
-let bin = store.binary("attachments/report", "application/pdf");
-let meta = bin.put(pdf_bytes, serde_json::json!({})).await?;
-let (data, meta) = bin.get(None).await?;   // data is Bytes
+// -- Raw API ---------------------------------------------------------------
 
-// All accessors have list_versions() and delete().
-let versions = js.list_versions().await?;
-js.delete().await?;
-
-// -- Untyped API (escape hatch) ----------------------------------------------
-
-use liminalds::ContentType;
-use bytes::Bytes;
-
+// Raw bytes with content type.
 let meta = store.put(
     "sensors/temperature/station42",
     Bytes::from(b"{\"temp\": 23.5}".to_vec()),
@@ -236,9 +224,13 @@ let meta = store.put(
     serde_json::json!({"source": "iot"}),
 ).await?;
 
-let (data, meta) = store.get("sensors/temperature/station42", None).await?;
+let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 let items = store.list(Some("sensors")).await?;
+let versions = store.list_versions("config/settings").await?;
 store.delete("sensors/temperature/station42").await?;
+
+// All methods accept lds:// URIs in addition to bare item names.
+let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, serde_json::json!({})).await?;
 ```
 
 ### Python
@@ -256,37 +248,26 @@ from liminalds import LiminalDS, lds_to_datetime, datetime_to_lds
 async def main():
     store = await LiminalDS.create(["s3://mybucket/myapp/store"])
 
-    # -- Typed accessors (recommended) ----------------------------------------
+    # -- Typed methods -------------------------------------------------------
 
-    # JSON accessor: auto-serializes/deserializes Python dicts.
-    js = store.json("config/settings")
-    meta = await js.put({"key": "value", "count": 42})
-    data, meta = await js.get()             # data is a dict
-    data, meta = await js.get(version=meta["version"])
+    # JSON: auto-serializes/deserializes Python dicts.
+    meta = await store.put_json("config/settings", {"key": "value", "count": 42})
+    data, meta = await store.get_json("config/settings")
+    data, meta = await store.get_json("config/settings", version=meta["version"])
 
-    # Arrow accessor: put/get pyarrow RecordBatches.
+    # Arrow: put/get pyarrow RecordBatches.
     import pyarrow as pa
-    ar = store.arrow("models/embeddings/v1")
     batch = pa.record_batch({"x": [1, 2, 3]})
-    meta = await ar.put(batch)
-    batch, meta = await ar.get()            # batch is pa.RecordBatch
+    meta = await store.put_arrow("models/embeddings/v1", batch)
+    batch, meta = await store.get_arrow("models/embeddings/v1")
 
-    # Arrow accessor also supports pandas DataFrames.
+    # Pandas: convenience wrappers over Arrow.
     import pandas as pd
     df = pd.DataFrame({"temp": [23.5, 24.1], "humidity": [0.65, 0.70]})
-    meta = await ar.put_pandas(df)
-    df, meta = await ar.get_pandas()
+    meta = await store.put_pandas("models/embeddings/v1", df)
+    df, meta = await store.get_pandas("models/embeddings/v1")
 
-    # Binary accessor: pass-through bytes with a fixed MIME type.
-    bin_ = store.binary("attachments/report", mime_type="application/pdf")
-    meta = await bin_.put(b"%PDF-1.4...")
-    data, meta = await bin_.get()           # data is bytes
-
-    # All accessors have list_versions() and delete().
-    versions = await js.list_versions()
-    await js.delete()
-
-    # -- Untyped API (escape hatch) -------------------------------------------
+    # -- Raw API -------------------------------------------------------------
 
     meta = await store.put(
         "sensors/temperature/station42",
@@ -296,7 +277,11 @@ async def main():
     )
     data, meta = await store.get("sensors/temperature/station42")
     items = await store.list(prefix="sensors")
+    versions = await store.list_versions("config/settings")
     await store.delete("sensors/temperature/station42")
+
+    # All methods accept lds:// URIs in addition to bare item names.
+    meta = await store.put_json("lds://mybucket/myapp/store/config/settings", {"key": "value"})
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")

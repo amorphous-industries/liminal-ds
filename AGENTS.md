@@ -11,7 +11,7 @@ crates/
     src/
       lib.rs                # Public API re-exports
       store.rs              # LiminalDS store (put/get/list/delete/put_arrow/get_arrow)
-      typed.rs              # Typed accessors (ArrowAccessor, JsonAccessor, BinaryAccessor)
+      # typed.rs removed — flat methods on LiminalDS replace accessor structs
       layer.rs              # Multi-layer merge logic
       metadata.rs           # Metadata document types & serialization
       object_key.rs         # Object key parsing (name.version split)
@@ -62,25 +62,24 @@ cd crates/liminalds-py && maturin develop
 
 ## API
 
-### Typed accessors (recommended)
+### Flat typed methods
 
-Name-bound, type-safe wrappers. Each pins a content type and exposes `put`, `get`, `list_versions`, `delete`.
+All methods live directly on `LiminalDS`. All accept bare item names or `lds://` URIs.
 
-- `store.json(name)` → `JsonAccessor` — auto-serializes/deserializes JSON
-- `store.arrow(name, compression)` → `ArrowAccessor` — put/get Arrow RecordBatches; also has `put_pandas`/`get_pandas` (Python). `compression` defaults to `"lz4"` in Python, required in Rust.
-- `store.binary(name, mime_type)` → `BinaryAccessor` — pass-through bytes with a fixed MIME type. `mime_type` defaults to `"application/octet-stream"` in Python, required in Rust.
+- `put_json(name, data, user_metadata)` → metadata
+- `get_json(name, version?)` → (data, metadata)
+- `put_arrow(name, batch, compression, user_metadata)` → metadata
+- `get_arrow(name, version?)` → (RecordBatch, metadata)
+- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
+- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only
 
-### Untyped API (escape hatch)
+### Raw API
 
 - `put(name, data, content_type, user_metadata)` → metadata
 - `get(name, version?)` → (data, metadata) — omit version for latest
 - `list(prefix?)` → all versions including deletion markers
 - `list_versions(name)` → all versions of a single item
 - `delete(name)` → writes a deletion marker
-- `put_arrow(name, &RecordBatch, compression, user_metadata)` → metadata
-- `get_arrow(name, version?)` → (RecordBatch, metadata)
-- `put_pandas(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
-- `get_pandas(name, version?)` → (DataFrame, metadata) — Python only
 
 ## Versioning
 

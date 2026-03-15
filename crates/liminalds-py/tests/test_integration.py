@@ -306,195 +306,159 @@ class TestPandas:
 
 
 # ---------------------------------------------------------------------------
-# Typed accessor: store.json()
+# JSON methods: store.put_json() / store.get_json()
 # ---------------------------------------------------------------------------
 
-class TestJsonAccessor:
+class TestJsonMethods:
     async def test_put_get_round_trip(self, store):
-        js = store.json("config/settings")
-        assert js.name == "config/settings"
-
-        meta = await js.put({"key": "value", "count": 42})
+        meta = await store.put_json("config/settings", {"key": "value", "count": 42})
         assert meta["content_type"]["type"] == "json"
         assert meta["name"] == "config/settings"
 
-        data, got_meta = await js.get()
+        data, got_meta = await store.get_json("config/settings")
         assert data == {"key": "value", "count": 42}
         assert got_meta["version"] == meta["version"]
 
     async def test_get_specific_version(self, store):
-        js = store.json("config/versioned")
-        meta_v1 = await js.put({"v": 1})
-        await js.put({"v": 2})
+        meta_v1 = await store.put_json("config/versioned", {"v": 1})
+        await store.put_json("config/versioned", {"v": 2})
 
-        data, _ = await js.get(version=meta_v1["version"])
+        data, _ = await store.get_json("config/versioned", version=meta_v1["version"])
         assert data == {"v": 1}
 
     async def test_get_not_found_raises(self, store):
-        js = store.json("nonexistent/item")
         with pytest.raises(KeyError):
-            await js.get()
+            await store.get_json("nonexistent/item")
 
     async def test_get_wrong_type_raises(self, store):
         await store.put("typed/binary_item", b"hello", "binary")
-        js = store.json("typed/binary_item")
         with pytest.raises(ValueError, match="expected json"):
-            await js.get()
+            await store.get_json("typed/binary_item")
 
     async def test_list_versions(self, store):
-        js = store.json("config/multi")
-        await js.put({"v": 1})
-        await js.put({"v": 2})
+        await store.put_json("config/multi", {"v": 1})
+        await store.put_json("config/multi", {"v": 2})
 
-        versions = await js.list_versions()
+        versions = await store.list_versions("config/multi")
         assert len(versions) == 2
         v_strs = [v["version"] for v in versions]
         assert v_strs == sorted(v_strs)
 
     async def test_delete(self, store):
-        js = store.json("config/deletable")
-        await js.put({"v": 1})
-        await js.delete()
+        await store.put_json("config/deletable", {"v": 1})
+        await store.delete("config/deletable")
 
         with pytest.raises(KeyError):
-            await js.get()
+            await store.get_json("config/deletable")
 
     async def test_user_metadata(self, store):
-        js = store.json("config/meta")
-        meta = await js.put({"data": True}, user_metadata={"author": "test"})
+        meta = await store.put_json("config/meta", {"data": True}, user_metadata={"author": "test"})
         assert meta["user_metadata"] == {"author": "test"}
 
 
 # ---------------------------------------------------------------------------
-# Typed accessor: store.arrow()
+# Arrow methods: store.put_arrow() / store.get_arrow()
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-class TestArrowAccessor:
+class TestArrowMethods:
     async def test_put_get_round_trip(self, store):
-        ar = store.arrow("typed/arrow_data")
-        assert ar.name == "typed/arrow_data"
-        assert ar.compression == "lz4"
-
         batch = pa.record_batch({"x": [1, 2, 3]})
-        meta = await ar.put(batch)
+        meta = await store.put_arrow("typed/arrow_data", batch)
         assert meta["content_type"]["type"] == "arrow"
         assert meta["content_type"]["compression"] == "lz4"
 
-        result, got_meta = await ar.get()
+        result, got_meta = await store.get_arrow("typed/arrow_data")
         assert result.equals(batch)
         assert got_meta["version"] == meta["version"]
 
     async def test_custom_compression(self, store):
-        ar = store.arrow("typed/arrow_zstd", compression="zstd")
-        assert ar.compression == "zstd"
-
         batch = pa.record_batch({"v": [10, 20]})
-        meta = await ar.put(batch)
+        meta = await store.put_arrow("typed/arrow_zstd", batch, compression="zstd")
         assert meta["content_type"]["compression"] == "zstd"
 
-        result, _ = await ar.get()
+        result, _ = await store.get_arrow("typed/arrow_zstd")
         assert result.equals(batch)
 
     async def test_get_wrong_type_raises(self, store):
         await store.put("typed/json_for_arrow", b"{}", "json")
-        ar = store.arrow("typed/json_for_arrow")
         with pytest.raises(ValueError, match="expected arrow"):
-            await ar.get()
+            await store.get_arrow("typed/json_for_arrow")
 
     async def test_list_versions_and_delete(self, store):
-        ar = store.arrow("typed/arrow_versions")
         batch = pa.record_batch({"x": [1]})
-        await ar.put(batch)
-        await ar.put(batch)
+        await store.put_arrow("typed/arrow_versions", batch)
+        await store.put_arrow("typed/arrow_versions", batch)
 
-        versions = await ar.list_versions()
+        versions = await store.list_versions("typed/arrow_versions")
         assert len(versions) == 2
 
-        await ar.delete()
+        await store.delete("typed/arrow_versions")
         with pytest.raises(KeyError):
-            await ar.get()
+            await store.get_arrow("typed/arrow_versions")
 
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
-class TestArrowAccessorPandas:
+class TestArrowPandasMethods:
     async def test_put_get_pandas_round_trip(self, store):
-        ar = store.arrow("typed/pandas_data")
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
 
-        meta = await ar.put_pandas(df)
+        meta = await store.put_pandas("typed/pandas_data", df)
         assert meta["content_type"]["type"] == "arrow"
 
-        result, got_meta = await ar.get_pandas()
+        result, got_meta = await store.get_pandas("typed/pandas_data")
         pd.testing.assert_frame_equal(result, df)
         assert got_meta["version"] == meta["version"]
 
     async def test_preserve_index(self, store):
-        ar = store.arrow("typed/pandas_idx")
         df = pd.DataFrame({"x": [1, 2]}, index=pd.Index([10, 20], name="id"))
 
-        await ar.put_pandas(df, preserve_index=True)
-        result, _ = await ar.get_pandas()
+        await store.put_pandas("typed/pandas_idx", df, preserve_index=True)
+        result, _ = await store.get_pandas("typed/pandas_idx")
         assert result.index.name == "id"
         assert list(result.index) == [10, 20]
 
     async def test_interop_with_arrow(self, store):
-        """Data written via put() should be readable via get_pandas()."""
-        ar = store.arrow("typed/arrow_to_pandas")
+        """Data written via put_arrow() should be readable via get_pandas()."""
         batch = pa.record_batch({"a": [1, 2], "b": [3.0, 4.0]})
-        await ar.put(batch)
+        await store.put_arrow("typed/arrow_to_pandas", batch)
 
-        df, _ = await ar.get_pandas()
+        df, _ = await store.get_pandas("typed/arrow_to_pandas")
         assert list(df.columns) == ["a", "b"]
         assert len(df) == 2
 
 
 # ---------------------------------------------------------------------------
-# Typed accessor: store.binary()
+# Binary methods: store.put() / store.get() with "binary" content type
 # ---------------------------------------------------------------------------
 
-class TestBinaryAccessor:
+class TestBinaryMethods:
     async def test_put_get_round_trip(self, store):
-        bin_ = store.binary("typed/bin_data")
-        assert bin_.name == "typed/bin_data"
-        assert bin_.mime_type == "application/octet-stream"
-
-        meta = await bin_.put(b"hello world")
+        meta = await store.put("typed/bin_data", b"hello world", "binary")
         assert meta["content_type"]["type"] == "binary"
         assert meta["content_type"]["mime_type"] == "application/octet-stream"
 
-        data, got_meta = await bin_.get()
+        data, got_meta = await store.get("typed/bin_data")
         assert data == b"hello world"
         assert got_meta["version"] == meta["version"]
 
     async def test_custom_mime_type(self, store):
-        bin_ = store.binary("typed/pdf", mime_type="application/pdf")
-        assert bin_.mime_type == "application/pdf"
-
-        meta = await bin_.put(b"%PDF-1.4")
+        meta = await store.put("typed/pdf", b"%PDF-1.4", "binary", mime_type="application/pdf")
         assert meta["content_type"]["mime_type"] == "application/pdf"
 
-    async def test_get_wrong_type_raises(self, store):
-        await store.put("typed/json_for_bin", b"{}", "json")
-        bin_ = store.binary("typed/json_for_bin")
-        with pytest.raises(ValueError, match="expected binary"):
-            await bin_.get()
-
     async def test_list_versions_and_delete(self, store):
-        bin_ = store.binary("typed/bin_versions")
-        await bin_.put(b"v1")
-        await bin_.put(b"v2")
+        await store.put("typed/bin_versions", b"v1", "binary")
+        await store.put("typed/bin_versions", b"v2", "binary")
 
-        versions = await bin_.list_versions()
+        versions = await store.list_versions("typed/bin_versions")
         assert len(versions) == 2
 
-        await bin_.delete()
+        await store.delete("typed/bin_versions")
         with pytest.raises(KeyError):
-            await bin_.get()
+            await store.get("typed/bin_versions")
 
     async def test_user_metadata(self, store):
-        bin_ = store.binary("typed/bin_meta")
-        meta = await bin_.put(b"data", user_metadata={"source": "test"})
+        meta = await store.put("typed/bin_meta", b"data", "binary", user_metadata={"source": "test"})
         assert meta["user_metadata"] == {"source": "test"}
 
 
@@ -539,35 +503,32 @@ class TestMetadataUri:
         assert parsed.is_absolute is True
         assert parsed.is_versioned is True
 
-    async def test_typed_json_accessor_returns_uri(self, store):
-        js = store.json("items/j")
-        meta = await js.put({"key": "val"})
+    async def test_put_json_returns_uri(self, store):
+        meta = await store.put_json("items/j", {"key": "val"})
         assert "uri" in meta
         assert meta["uri"].startswith("lds://")
 
-        data, got_meta = await js.get()
+        data, got_meta = await store.get_json("items/j")
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
 
-    async def test_typed_binary_accessor_returns_uri(self, store):
-        bin_ = store.binary("items/b")
-        meta = await bin_.put(b"data")
+    async def test_put_binary_returns_uri(self, store):
+        meta = await store.put("items/b", b"data", "binary")
         assert "uri" in meta
         assert meta["uri"].startswith("lds://")
 
-        data, got_meta = await bin_.get()
+        data, got_meta = await store.get("items/b")
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
 
     @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
-    async def test_typed_arrow_accessor_returns_uri(self, store):
-        ar = store.arrow("items/a")
+    async def test_put_arrow_returns_uri(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
-        meta = await ar.put(batch)
+        meta = await store.put_arrow("items/a", batch)
         assert "uri" in meta
         assert meta["uri"].startswith("lds://")
 
-        result, got_meta = await ar.get()
+        result, got_meta = await store.get_arrow("items/a")
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
 
@@ -1082,10 +1043,8 @@ class TestBatchGetArrow:
 
 class TestBatchGetJson:
     async def test_all_found_returns_tuples(self, store):
-        js_a = store.json("json_batch/a")
-        js_b = store.json("json_batch/b")
-        meta_a = await js_a.put({"x": 1})
-        meta_b = await js_b.put({"y": 2})
+        meta_a = await store.put_json("json_batch/a", {"x": 1})
+        meta_b = await store.put_json("json_batch/b", {"y": 2})
 
         results = await store.batch_get_json([meta_a["uri"], meta_b["uri"]])
 
@@ -1101,8 +1060,7 @@ class TestBatchGetJson:
         assert dict_b["version"] == meta_b["version"]
 
     async def test_partial_failure_returns_exception_object(self, store):
-        js = store.json("json_batch/exists")
-        meta = await js.put({"ok": True})
+        meta = await store.put_json("json_batch/exists", {"ok": True})
 
         results = await store.batch_get_json([meta["uri"], "json_batch/missing"])
 
@@ -1116,8 +1074,7 @@ class TestBatchGetJson:
         n = 8
         metas = []
         for i in range(n):
-            js = store.json(f"json_batch/order{i:02d}")
-            m = await js.put({"i": i})
+            m = await store.put_json(f"json_batch/order{i:02d}", {"i": i})
             metas.append(m)
 
         uris = [m["uri"] for m in metas]
@@ -1130,9 +1087,8 @@ class TestBatchGetJson:
             assert meta_dict["version"] == metas[i]["version"], f"version at position {i} should match"
 
     async def test_versioned_uri_pinned(self, store):
-        js = store.json("json_batch/ver")
-        v1 = await js.put({"v": 1})
-        v2 = await js.put({"v": 2})
+        v1 = await store.put_json("json_batch/ver", {"v": 1})
+        v2 = await store.put_json("json_batch/ver", {"v": 2})
 
         results = await store.batch_get_json([v1["uri"], v2["uri"]])
 
@@ -1150,16 +1106,14 @@ class TestBatchGetJson:
         assert results == []
 
     async def test_concurrency_kwarg_accepted(self, store):
-        js = store.json("json_batch/conc")
-        meta = await js.put({"c": True})
+        meta = await store.put_json("json_batch/conc", {"c": True})
         results = await store.batch_get_json([meta["uri"]], concurrency=5)
         assert len(results) == 1
         obj, _ = results[0]
         assert obj == {"c": True}
 
     async def test_relative_uri_accepted(self, store):
-        js = store.json("json_batch/rel")
-        meta = await js.put({"rel": True})
+        meta = await store.put_json("json_batch/rel", {"rel": True})
         versioned_rel = f"json_batch/rel?version={meta['version']}"
 
         results = await store.batch_get_json([versioned_rel])
@@ -1185,8 +1139,7 @@ class TestBatchGetJson:
 
 class TestBatchGetAuto:
     async def test_json_item_returns_deserialized(self, store):
-        js = store.json("auto/json_item")
-        meta = await js.put({"key": "value"})
+        meta = await store.put_json("auto/json_item", {"key": "value"})
 
         results = await store.batch_get_auto([meta["uri"]])
 
@@ -1221,8 +1174,7 @@ class TestBatchGetAuto:
 
     @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_mixed_types_in_single_batch(self, store):
-        js = store.json("auto/mixed_json")
-        meta_json = await js.put({"x": 1})
+        meta_json = await store.put_json("auto/mixed_json", {"x": 1})
         meta_bin = await store.put("auto/mixed_bin", b"hello", "binary")
         batch = pa.record_batch({"v": [10, 20]})
         meta_arrow = await store.put_arrow("auto/mixed_arrow", batch)
@@ -1248,8 +1200,7 @@ class TestBatchGetAuto:
         assert dict_arrow["content_type"]["type"] == "arrow"
 
     async def test_partial_failure_returns_exception_object(self, store):
-        js = store.json("auto/exists")
-        meta = await js.put({"ok": True})
+        meta = await store.put_json("auto/exists", {"ok": True})
 
         results = await store.batch_get_auto([meta["uri"], "auto/missing"])
 
@@ -1262,8 +1213,7 @@ class TestBatchGetAuto:
         n = 6
         metas = []
         for i in range(n):
-            js = store.json(f"auto/order{i:02d}")
-            m = await js.put({"i": i})
+            m = await store.put_json(f"auto/order{i:02d}", {"i": i})
             metas.append(m)
 
         uris = [m["uri"] for m in metas]
@@ -1280,16 +1230,14 @@ class TestBatchGetAuto:
         assert results == []
 
     async def test_concurrency_kwarg_accepted(self, store):
-        js = store.json("auto/conc")
-        meta = await js.put({"c": True})
+        meta = await store.put_json("auto/conc", {"c": True})
         results = await store.batch_get_auto([meta["uri"]], concurrency=5)
         assert len(results) == 1
         obj, _ = results[0]
         assert obj == {"c": True}
 
     async def test_relative_uri_accepted(self, store):
-        js = store.json("auto/rel")
-        meta = await js.put({"rel": True})
+        meta = await store.put_json("auto/rel", {"rel": True})
         versioned_rel = f"auto/rel?version={meta['version']}"
 
         results = await store.batch_get_auto([versioned_rel])
