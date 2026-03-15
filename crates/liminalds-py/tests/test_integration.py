@@ -4,9 +4,11 @@ These tests exercise the full LiminalDS API against a real S3 bucket.
 They require AWS credentials in the environment and are skipped otherwise.
 
 Run with:
-    pytest tests/test_integration.py -v
+    pytest tests/test_integration.py -v          # sequential
+    pytest tests/test_integration.py -v -n auto   # parallel (requires pytest-xdist)
 """
 
+import asyncio
 import datetime
 import uuid
 
@@ -783,8 +785,10 @@ class TestLineage:
 
 class TestBatchGetMetadata:
     async def test_all_found_returns_dicts(self, store):
-        meta_a = await store.put("batch/a", b"aaa", "binary")
-        meta_b = await store.put("batch/b", b"{}", "json")
+        meta_a, meta_b = await asyncio.gather(
+            store.put("batch/a", b"aaa", "binary"),
+            store.put("batch/b", b"{}", "json"),
+        )
 
         results = await store.batch_get_metadata([meta_a["uri"], meta_b["uri"]])
 
@@ -808,10 +812,10 @@ class TestBatchGetMetadata:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = []
-        for i in range(n):
-            m = await store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary")
-            metas.append(m)
+        metas = await asyncio.gather(*(
+            store.put(f"batch/order{i:02d}", f"data{i}".encode(), "binary")
+            for i in range(n)
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_metadata(uris)
@@ -876,8 +880,10 @@ class TestBatchGetMetadata:
 
 class TestBatchGetRaw:
     async def test_all_found_returns_tuples(self, store):
-        meta_a = await store.put("raw/a", b"alpha", "binary")
-        meta_b = await store.put("raw/b", b"beta", "json")
+        meta_a, meta_b = await asyncio.gather(
+            store.put("raw/a", b"alpha", "binary"),
+            store.put("raw/b", b"beta", "json"),
+        )
 
         results = await store.batch_get_raw([meta_a["uri"], meta_b["uri"]])
 
@@ -906,10 +912,10 @@ class TestBatchGetRaw:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = []
-        for i in range(n):
-            m = await store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary")
-            metas.append(m)
+        metas = await asyncio.gather(*(
+            store.put(f"raw/order{i:02d}", f"payload{i}".encode(), "binary")
+            for i in range(n)
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_raw(uris)
@@ -985,8 +991,10 @@ class TestBatchGetRaw:
 class TestBatchGetArrow:
     async def test_all_found_returns_tuples(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
-        meta_a = await store.put_arrow("arrow/a", batch)
-        meta_b = await store.put_arrow("arrow/b", batch)
+        meta_a, meta_b = await asyncio.gather(
+            store.put_arrow("arrow/a", batch),
+            store.put_arrow("arrow/b", batch),
+        )
 
         results = await store.batch_get_arrow([meta_a["uri"], meta_b["uri"]])
 
@@ -1018,10 +1026,10 @@ class TestBatchGetArrow:
     async def test_ordering_preserved(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         n = 5
-        metas = []
-        for i in range(n):
-            m = await store.put_arrow(f"arrow/order{i:02d}", batch)
-            metas.append(m)
+        metas = await asyncio.gather(*(
+            store.put_arrow(f"arrow/order{i:02d}", batch)
+            for i in range(n)
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_arrow(uris)
@@ -1090,8 +1098,10 @@ class TestBatchGetArrow:
 
 class TestBatchGetJson:
     async def test_all_found_returns_tuples(self, store):
-        meta_a = await store.put_json("json_batch/a", {"x": 1})
-        meta_b = await store.put_json("json_batch/b", {"y": 2})
+        meta_a, meta_b = await asyncio.gather(
+            store.put_json("json_batch/a", {"x": 1}),
+            store.put_json("json_batch/b", {"y": 2}),
+        )
 
         results = await store.batch_get_json([meta_a["uri"], meta_b["uri"]])
 
@@ -1119,10 +1129,10 @@ class TestBatchGetJson:
 
     async def test_ordering_preserved(self, store):
         n = 8
-        metas = []
-        for i in range(n):
-            m = await store.put_json(f"json_batch/order{i:02d}", {"i": i})
-            metas.append(m)
+        metas = await asyncio.gather(*(
+            store.put_json(f"json_batch/order{i:02d}", {"i": i})
+            for i in range(n)
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_json(uris)
@@ -1258,10 +1268,10 @@ class TestBatchGetAuto:
 
     async def test_ordering_preserved(self, store):
         n = 6
-        metas = []
-        for i in range(n):
-            m = await store.put_json(f"auto/order{i:02d}", {"i": i})
-            metas.append(m)
+        metas = await asyncio.gather(*(
+            store.put_json(f"auto/order{i:02d}", {"i": i})
+            for i in range(n)
+        ))
 
         uris = [m["uri"] for m in metas]
         results = await store.batch_get_auto(uris)

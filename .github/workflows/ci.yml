@@ -156,11 +156,11 @@ jobs:
           path: target/wheels/
 
       - name: Install wheel and test deps
-        run: pip install --find-links target/wheels 'liminalds[arrow]' pytest pytest-asyncio pandas
+        run: pip install --find-links target/wheels 'liminalds[arrow]' pytest pytest-asyncio pytest-xdist pandas
 
       - name: Python integration tests
         working-directory: crates/liminalds-py
-        run: python -m pytest tests/test_integration.py -v
+        run: python -m pytest tests/test_integration.py -v -n auto
 
   # ---------------------------------------------------------------------------
   # Notebook tests: execute .py notebooks via jupytext (same-repo only)
