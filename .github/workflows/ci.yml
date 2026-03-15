@@ -82,17 +82,8 @@ jobs:
       - name: Install tools
         run: pip install ruff pyright
 
-      - name: Ruff check
-        working-directory: crates/liminalds-py
-        run: ruff check python/ tests/ ../../notebooks/
-
-      - name: Ruff format check
-        working-directory: crates/liminalds-py
-        run: ruff format --check python/ tests/ ../../notebooks/
-
-      - name: Pyright
-        working-directory: crates/liminalds-py
-        run: pyright
+      - name: Lint, format, and type-check
+        run: make check
 
   # Rust unit tests run independently — no need to wait for build-wheel.
   rust-unit-tests:
@@ -111,7 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
 
       - name: Rust unit tests
-        run: cargo test -p liminalds --lib
+        run: make rust-test
 
   python-unit-tests:
     runs-on: ubuntu-latest
@@ -138,8 +129,7 @@ jobs:
         run: pip install --find-links target/wheels liminalds pytest pytest-asyncio
 
       - name: Python unit tests
-        working-directory: crates/liminalds-py
-        run: python -m pytest tests/test_unit.py -v
+        run: make python-test
 
   integration-tests:
     runs-on: ubuntu-latest
@@ -169,13 +159,6 @@ jobs:
           role-to-assume: arn:aws:iam::907366600011:role/github-actions-integration-tests
           aws-region: us-west-2
 
-      - name: Integration tests
-        run: |
-          cargo test -p liminalds --test integration_put -- --ignored
-          cargo test -p liminalds --test integration_get -- --ignored
-          cargo test -p liminalds --test integration_list -- --ignored
-          cargo test -p liminalds --test integration_delete -- --ignored
-
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -190,9 +173,8 @@ jobs:
       - name: Install wheel and test deps
         run: pip install --find-links target/wheels 'liminalds[arrow]' pytest pytest-asyncio pytest-xdist pandas
 
-      - name: Python integration tests
-        working-directory: crates/liminalds-py
-        run: python -m pytest tests/test_integration.py -v -n auto
+      - name: Integration tests
+        run: make integration-test
 
   # ---------------------------------------------------------------------------
   # Notebook tests: execute .py notebooks via jupytext (same-repo only)
@@ -235,13 +217,7 @@ jobs:
           python -m ipykernel install --user --name python3 --display-name "Python 3"
 
       - name: Execute notebooks
-        run: |
-          tmp=$(mktemp --suffix=.ipynb)
-          for f in notebooks/*.py; do
-            echo "--- executing $f ---"
-            jupytext --to notebook --execute "$f" --output "$tmp"
-          done
-          rm -f "$tmp"
+        run: make notebook-test
 
   # ---------------------------------------------------------------------------
   # Prerelease: publish a dev wheel on each push to main.
