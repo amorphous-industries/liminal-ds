@@ -130,153 +130,6 @@ class LdsUri:
     def __hash__(self) -> int: ...
 
 # ---------------------------------------------------------------------------
-# Typed accessors
-# ---------------------------------------------------------------------------
-
-class JsonAccessor:
-    """Name-bound accessor for JSON data.
-
-    Obtain via :meth:`LiminalDS.json`::
-
-        js = store.json("config/settings")
-        meta = await js.put({"key": "value"})
-        data, meta = await js.get()
-    """
-
-    @property
-    def name(self) -> str:
-        """The item name this accessor is bound to."""
-        ...
-
-    async def put(
-        self,
-        data: Any,
-        user_metadata: UserMetadata | None = None,
-    ) -> MetadataDict:
-        """Store a JSON-serializable Python object. Returns a metadata dict."""
-        ...
-
-    async def get(
-        self,
-        version: VersionArg | None = None,
-    ) -> tuple[Any, MetadataDict]:
-        """Retrieve and deserialize the item. Returns ``(data, metadata_dict)``."""
-        ...
-
-    async def list_versions(self) -> list[MetadataDict]:
-        """List all versions of this item."""
-        ...
-
-    async def delete(self) -> None:
-        """Write a deletion marker."""
-        ...
-
-
-class ArrowAccessor:
-    """Name-bound accessor for Arrow (Feather v2) data.
-
-    Obtain via :meth:`LiminalDS.arrow`::
-
-        ar = store.arrow("models/embeddings")
-        meta = await ar.put(record_batch)
-        batch, meta = await ar.get()
-        df, meta = await ar.get_pandas()
-    """
-
-    @property
-    def name(self) -> str:
-        """The item name this accessor is bound to."""
-        ...
-
-    @property
-    def compression(self) -> str:
-        """Compression algorithm in use (``"lz4"``, ``"zstd"``, or ``"none"``)."""
-        ...
-
-    async def put(
-        self,
-        data: Any,
-        user_metadata: UserMetadata | None = None,
-    ) -> MetadataDict:
-        """Store a pyarrow RecordBatch or Table. Returns a metadata dict."""
-        ...
-
-    async def get(
-        self,
-        version: VersionArg | None = None,
-    ) -> tuple[Any, MetadataDict]:
-        """Retrieve as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``."""
-        ...
-
-    async def put_pandas(
-        self,
-        df: Any,
-        preserve_index: bool = False,
-        user_metadata: UserMetadata | None = None,
-    ) -> MetadataDict:
-        """Store a pandas DataFrame. Returns a metadata dict."""
-        ...
-
-    async def get_pandas(
-        self,
-        version: VersionArg | None = None,
-    ) -> tuple[Any, MetadataDict]:
-        """Retrieve as a pandas DataFrame. Returns ``(DataFrame, metadata_dict)``."""
-        ...
-
-    async def list_versions(self) -> list[MetadataDict]:
-        """List all versions of this item."""
-        ...
-
-    async def delete(self) -> None:
-        """Write a deletion marker."""
-        ...
-
-
-class BinaryAccessor:
-    """Name-bound accessor for binary data.
-
-    Obtain via :meth:`LiminalDS.binary`::
-
-        bin = store.binary("attachments/report", mime_type="application/pdf")
-        meta = await bin.put(pdf_bytes)
-        data, meta = await bin.get()
-    """
-
-    @property
-    def name(self) -> str:
-        """The item name this accessor is bound to."""
-        ...
-
-    @property
-    def mime_type(self) -> str:
-        """The MIME type this accessor is locked to."""
-        ...
-
-    async def put(
-        self,
-        data: bytes,
-        user_metadata: UserMetadata | None = None,
-    ) -> MetadataDict:
-        """Store binary data. Returns a metadata dict."""
-        ...
-
-    async def get(
-        self,
-        version: VersionArg | None = None,
-    ) -> tuple[bytes, MetadataDict]:
-        """Retrieve the binary payload. Returns ``(bytes, metadata_dict)``."""
-        ...
-
-    async def list_versions(self) -> list[MetadataDict]:
-        """List all versions of this item."""
-        ...
-
-    async def delete(self) -> None:
-        """Write a deletion marker."""
-        ...
-
-# ---------------------------------------------------------------------------
 # LiminalDS
 # ---------------------------------------------------------------------------
 
@@ -473,22 +326,23 @@ class LiminalDS:
         """
         ...
 
-    # -- Typed accessor factories ---------------------------------------------
+    # -- Typed methods --------------------------------------------------------
 
-    def json(self, name: str) -> JsonAccessor:
-        """Return a name-bound JSON accessor."""
-        ...
-
-    def arrow(self, name: str, compression: Compression = "lz4") -> ArrowAccessor:
-        """Return a name-bound Arrow accessor."""
-        ...
-
-    def binary(
+    async def put_json(
         self,
         name: str,
-        mime_type: str = "application/octet-stream",
-    ) -> BinaryAccessor:
-        """Return a name-bound binary accessor."""
+        data: Any,
+        user_metadata: UserMetadata | None = None,
+    ) -> MetadataDict:
+        """Store a JSON-serializable Python object. Returns a metadata dict."""
+        ...
+
+    async def get_json(
+        self,
+        name: str,
+        version: VersionArg | None = None,
+    ) -> tuple[Any, MetadataDict]:
+        """Retrieve *name* as a deserialized Python object. Returns ``(data, metadata_dict)``."""
         ...
 
 # ---------------------------------------------------------------------------
