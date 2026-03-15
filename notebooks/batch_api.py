@@ -421,7 +421,9 @@ print("=" * 50)
 # %%
 # Build a mixed-type URI list: alternate JSON and Arrow URIs.
 # Both lists have N_ITEMS elements (written in Sections 2b and 2c).
-assert len(json_uris) == len(arrow_uris) == N_ITEMS
+assert len(json_uris) == len(arrow_uris) == N_ITEMS, (
+    f"expected {N_ITEMS} URIs each, got json={len(json_uris)} arrow={len(arrow_uris)}"
+)
 mixed_uris = []
 mixed_expected_types = []
 for j_uri, a_uri in zip(json_uris, arrow_uris):
