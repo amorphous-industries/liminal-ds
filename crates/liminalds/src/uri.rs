@@ -162,6 +162,34 @@ impl LdsUri {
         }
     }
 
+    /// Resolve an absolute URI against a slice of layers, returning the
+    /// longest-prefix match.
+    ///
+    /// Returns `Some((prefix_len, bare_name))` for the best matching layer,
+    /// or `None` if no layer matches this URI's bucket/prefix.
+    ///
+    /// `prefix_len` is taken from the resolved prefix (after
+    /// [`resolve`](LdsUri::resolve) strips it from the name). A longer
+    /// layer prefix always produces a longer resolved prefix, so comparing
+    /// resolved prefix lengths is equivalent to comparing layer prefix
+    /// lengths.
+    pub fn resolve_best(&self, layers: &[Layer]) -> Option<(usize, String)> {
+        if !self.is_absolute() {
+            return None;
+        }
+        let mut best: Option<(usize, String)> = None;
+        for layer in layers {
+            let resolved = self.clone().resolve(layer);
+            if let Some(prefix) = &resolved.prefix {
+                let prefix_len = prefix.len();
+                if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
+                    best = Some((prefix_len, resolved.name));
+                }
+            }
+        }
+        best
+    }
+
     /// True if this URI specifies a version.
     pub fn is_versioned(&self) -> bool {
         self.version.is_some()
@@ -270,19 +298,7 @@ pub fn resolve_read_target(
     let effective_version = uri.version.or_else(|| version.copied());
 
     let name = if uri.is_absolute() {
-        // Resolve against each layer; prefer the longest-prefix match so that
-        // overlapping/nested prefixes within the same bucket resolve correctly.
-        let mut best: Option<(usize, String)> = None; // (prefix_len, bare_name)
-        for layer in layers {
-            let resolved = uri.clone().resolve(layer);
-            if let Some(prefix) = &resolved.prefix {
-                let prefix_len = prefix.len();
-                if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
-                    best = Some((prefix_len, resolved.name));
-                }
-            }
-        }
-        match best {
+        match uri.resolve_best(layers) {
             Some((_, name)) => name,
             None => {
                 return Err(LiminalDsError::ReadLayerMismatch {

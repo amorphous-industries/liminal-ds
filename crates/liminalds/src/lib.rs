@@ -9,7 +9,7 @@ pub mod uri;
 
 pub use error::LiminalDsError;
 pub use layer::Layer;
-pub use metadata::{FeatherCompression, ContentType, SystemMetadata};
-pub use store::LiminalDS;
+pub use metadata::{ContentType, FeatherCompression, SystemMetadata};
+pub use store::{get_lineage, LineageNode, LiminalDS};
 pub use timestamp::LdsTimestamp;
 pub use uri::LdsUri;

@@ -1,0 +1,199 @@
+use bytes::Bytes;
+use liminalds::{ContentType, LdsUri, LiminalDS};
+use uuid::Uuid;
+
+const TEST_BUCKET: &str = "test-liminal-ds";
+
+fn test_root() -> String {
+    format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
+}
+
+/// Put a JSON item with the given parents and return its absolute versioned URI.
+async fn put_with_parents(
+    store: &LiminalDS,
+    name: &str,
+    parents: &[&str],
+) -> String {
+    let user_metadata = serde_json::json!({ "parents": parents });
+    let meta = store
+        .put(
+            name,
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            user_metadata,
+        )
+        .await
+        .expect("put should succeed");
+
+    let layer = store.write_layer().expect("must have a write layer");
+    LdsUri::absolute(layer, &meta.name, &meta.version).to_string()
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_single_store_full_chain() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    // Build chain: C -> B -> A (C's parent is B, B's parent is A)
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_c = put_with_parents(&store, "items/c", &[&uri_b]).await;
+
+    // Full traversal from C.
+    let graph = liminalds::get_lineage(&[&store], &uri_c, None, false, None)
+        .await
+        .expect("get_lineage should succeed");
+
+    assert_eq!(graph.len(), 3, "should have 3 nodes");
+    assert!(graph.contains_key(&uri_a));
+    assert!(graph.contains_key(&uri_b));
+    assert!(graph.contains_key(&uri_c));
+
+    // Check parent/child relationships.
+    assert_eq!(graph[&uri_c].parents, vec![uri_b.clone()]);
+    assert!(graph[&uri_c].children.is_empty());
+
+    assert_eq!(graph[&uri_b].parents, vec![uri_a.clone()]);
+    assert_eq!(graph[&uri_b].children, vec![uri_c.clone()]);
+
+    assert!(graph[&uri_a].parents.is_empty());
+    assert_eq!(graph[&uri_a].children, vec![uri_b.clone()]);
+
+    // All latest_version should be None when check_fresh=false.
+    for node in graph.values() {
+        assert!(node.latest_version.is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_depth_limited() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_c = put_with_parents(&store, "items/c", &[&uri_b]).await;
+
+    // depth=0: seed only.
+    let graph = liminalds::get_lineage(&[&store], &uri_c, Some(0), false, None)
+        .await
+        .expect("depth=0");
+    assert_eq!(graph.len(), 1);
+    assert!(graph.contains_key(&uri_c));
+
+    // depth=1: seed + immediate parents.
+    let graph = liminalds::get_lineage(&[&store], &uri_c, Some(1), false, None)
+        .await
+        .expect("depth=1");
+    assert_eq!(graph.len(), 2);
+    assert!(graph.contains_key(&uri_c));
+    assert!(graph.contains_key(&uri_b));
+    assert!(!graph.contains_key(&uri_a));
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_multi_store() {
+    let root1 = test_root();
+    let root2 = test_root();
+    let store1 = LiminalDS::new(vec![root1]).await.expect("new store1");
+    let store2 = LiminalDS::new(vec![root2]).await.expect("new store2");
+
+    // Put A in store1 (no parents).
+    let uri_a = put_with_parents(&store1, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    // Put B in store2, with parent pointing to A in store1.
+    let uri_b = put_with_parents(&store2, "items/b", &[&uri_a]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    // Put C in store2, with parent pointing to B.
+    let uri_c = put_with_parents(&store2, "items/c", &[&uri_b]).await;
+
+    // Traverse from C with both stores.
+    let graph = liminalds::get_lineage(&[&store1, &store2], &uri_c, None, false, None)
+        .await
+        .expect("get_lineage multi-store");
+
+    assert_eq!(graph.len(), 3);
+    assert!(graph.contains_key(&uri_a));
+    assert!(graph.contains_key(&uri_b));
+    assert!(graph.contains_key(&uri_c));
+
+    // A should be in store1 (store_idx=0), B and C in store2 (store_idx=1).
+    assert_eq!(graph[&uri_a].store_idx, 0);
+    assert_eq!(graph[&uri_b].store_idx, 1);
+    assert_eq!(graph[&uri_c].store_idx, 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_check_fresh() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
+
+    // Write a newer version of A (making the pinned version stale).
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let _uri_a_v2 = put_with_parents(&store, "items/a", &[]).await;
+
+    let graph = liminalds::get_lineage(&[&store], &uri_b, None, true, None)
+        .await
+        .expect("check_fresh");
+
+    // B should be fresh (latest_version == metadata.version).
+    let node_b = &graph[&uri_b];
+    assert!(node_b.latest_version.is_some());
+    assert_eq!(node_b.latest_version.unwrap(), node_b.metadata.version);
+
+    // A (the old version) should be stale (latest_version > metadata.version).
+    let node_a = &graph[&uri_a];
+    assert!(node_a.latest_version.is_some());
+    assert!(node_a.latest_version.unwrap() > node_a.metadata.version);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_unversioned_seed_errors() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    put_with_parents(&store, "items/a", &[]).await;
+
+    let layer = store.write_layer().unwrap();
+    let unversioned_uri = LdsUri::absolute_unversioned(layer, "items/a").to_string();
+
+    let result = liminalds::get_lineage(&[&store], &unversioned_uri, None, false, None).await;
+    assert!(result.is_err(), "unversioned seed should error");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_seed_only() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+
+    let graph = liminalds::get_lineage(&[&store], &uri_a, None, false, None)
+        .await
+        .expect("seed only");
+    assert_eq!(graph.len(), 1);
+    assert!(graph.contains_key(&uri_a));
+    assert!(graph[&uri_a].parents.is_empty());
+    assert!(graph[&uri_a].children.is_empty());
+}

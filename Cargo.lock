@@ -1779,6 +1779,7 @@ dependencies = [
  "aws-sdk-s3",
  "bytes",
  "chrono",
+ "futures-util",
  "serde",
  "serde_json",
  "sha2",

@@ -10,12 +10,32 @@ use uuid::Uuid;
 use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
 use crate::layer::Layer;
-use crate::metadata::{FeatherCompression, ContentType, SystemMetadata};
+use crate::metadata::{ContentType, FeatherCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
-use crate::uri::{resolve_read_target, validate_write_target};
+use crate::uri::{resolve_read_target, validate_write_target, LdsUri};
+
+/// A node in a lineage graph returned by [`get_lineage`].
+#[derive(Debug, Clone)]
+pub struct LineageNode {
+    /// Item metadata for this version.
+    pub metadata: SystemMetadata,
+    /// Index of the layer this item was found on.
+    pub layer_idx: usize,
+    /// Index of the store (in the input slice) that owns this node.
+    pub store_idx: usize,
+    /// Parent URIs extracted from `user_metadata["parents"]`.
+    pub parents: Vec<String>,
+    /// Child URIs (back-filled after BFS completes).
+    /// Order is non-deterministic (depends on HashMap iteration order).
+    pub children: Vec<String>,
+    /// Most recent non-deleted version of this item, populated only when
+    /// `check_fresh=true`. The node is "fresh" when
+    /// `metadata.version == latest_version`.
+    pub latest_version: Option<LdsTimestamp>,
+}
 
 /// An S3-backed append-only distributed data store.
 ///
@@ -659,6 +679,11 @@ impl LiminalDS {
 
     // -- Layer accessors ------------------------------------------------------
 
+    /// Returns a reference to the layers slice.
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
     /// Returns a reference to the write layer (last layer).
     ///
     /// Returns `None` if no layers are configured.
@@ -718,6 +743,297 @@ impl LiminalDS {
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         Ok((value, meta, layer_idx))
     }
+}
+
+/// Resolve a URI against multiple stores via [`LdsUri::resolve_best`],
+/// returning the best match (longest prefix).
+///
+/// Returns `(store_idx, name, version)` on success, or `Err` if the URI
+/// cannot be parsed, is not absolute, or no store matches.
+fn resolve_uri_multi_store(
+    uri: &str,
+    stores: &[&LiminalDS],
+) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
+    let parsed = LdsUri::parse(uri)?;
+    if !parsed.is_absolute() {
+        return Err(LiminalDsError::ReadLayerMismatch {
+            uri: uri.to_string(),
+        });
+    }
+
+    let mut best: Option<(usize, usize, String, Option<LdsTimestamp>)> = None; // (prefix_len, store_idx, name, version)
+
+    for (store_idx, store) in stores.iter().enumerate() {
+        let resolved = parsed.clone().resolve_best(&store.layers);
+        if let Some((prefix_len, name)) = resolved {
+            if best.as_ref().map_or(true, |(best_len, ..)| prefix_len > *best_len) {
+                best = Some((prefix_len, store_idx, name, parsed.version));
+            }
+        }
+    }
+
+    best.map(|(_, store_idx, name, version)| (store_idx, name, version))
+        .ok_or_else(|| LiminalDsError::ReadLayerMismatch {
+            uri: uri.to_string(),
+        })
+}
+
+/// Extract parent URIs from metadata's `user_metadata["parents"]` field.
+fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
+    meta.user_metadata
+        .get("parents")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Walk the parent chain from `uri` and return a lineage graph.
+///
+/// Performs a BFS traversal starting from `uri`, fetching only metadata
+/// (not data blobs) at each level. All S3 operations within a level run
+/// concurrently via [`LiminalDS::batch_get_metadata`], and different
+/// stores are fetched in parallel.
+///
+/// # Parameters
+///
+/// - `stores` — stores to resolve URIs against (matched by longest prefix).
+/// - `uri` — absolute, versioned `lds://` URI to start from.
+/// - `depth` — max hops to follow. `None` = full ancestry. `Some(0)` = seed only.
+/// - `check_fresh` — when `true`, calls `list_versions` per unique item to
+///   populate `latest_version`. **Warning:** this incurs one extra S3
+///   `list_versions` call per unique item in the graph.
+/// - `concurrency` — cap on in-flight S3 operations per store. Defaults to 64.
+///   Must be >= 1.
+///
+/// # Errors
+///
+/// Returns an error if any URI (seed or parent) is invalid, unversioned (for
+/// the seed), or doesn't match any of the provided stores. All stores
+/// referenced by the lineage graph must be included in `stores`.
+pub async fn get_lineage(
+    stores: &[&LiminalDS],
+    uri: &str,
+    depth: Option<usize>,
+    check_fresh: bool,
+    concurrency: Option<usize>,
+) -> Result<HashMap<String, LineageNode>, LiminalDsError> {
+    if let Some(c) = concurrency {
+        if c == 0 {
+            return Err(LiminalDsError::InvalidLdsUri {
+                value: "concurrency".to_string(),
+                reason: "concurrency must be >= 1, got 0".to_string(),
+            });
+        }
+    }
+
+    // 1. Resolve seed URI.
+    let (store_idx, seed_name, seed_version) = resolve_uri_multi_store(uri, stores)?;
+    let seed_version = seed_version.ok_or_else(|| LiminalDsError::InvalidLdsUri {
+        value: uri.to_string(),
+        reason: "seed URI must be versioned".to_string(),
+    })?;
+
+    // 2. Fetch seed metadata.
+    let (seed_meta, seed_layer_idx) = stores[store_idx]
+        .get_metadata(&seed_name, Some(&seed_version))
+        .await?;
+
+    // 3. Construct canonical URI for seed.
+    let seed_layer = stores[store_idx]
+        .layer(seed_layer_idx)
+        .expect("layer_idx from get_metadata must be valid");
+    let seed_canonical =
+        LdsUri::absolute(seed_layer, &seed_meta.name, &seed_meta.version).to_string();
+
+    let parents = extract_parents(&seed_meta);
+    let mut graph: HashMap<String, LineageNode> = HashMap::new();
+    graph.insert(
+        seed_canonical.clone(),
+        LineageNode {
+            metadata: seed_meta,
+            layer_idx: seed_layer_idx,
+            store_idx,
+            parents: parents.clone(),
+            children: Vec::new(),
+            latest_version: None,
+        },
+    );
+
+    // 4. BFS level loop.
+    // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
+    // so cycles in metadata (A→B→A) terminate without infinite loops.
+    let mut frontier: Vec<String> = parents;
+    let mut current_depth: usize = 0;
+
+    while !frontier.is_empty() {
+        if let Some(max_depth) = depth {
+            if current_depth >= max_depth {
+                break;
+            }
+        }
+
+        // Resolve all unvisited parent URIs and group by store_idx.
+        let mut by_store: HashMap<usize, Vec<(String, String, Option<LdsTimestamp>)>> =
+            HashMap::new(); // store_idx -> Vec<(uri_string, name, version)>
+
+        for parent_uri in &frontier {
+            if graph.contains_key(parent_uri) {
+                continue;
+            }
+            let (si, name, version) = resolve_uri_multi_store(parent_uri, stores)?;
+            by_store
+                .entry(si)
+                .or_default()
+                .push((parent_uri.clone(), name, version));
+        }
+
+        // Fetch metadata from all stores concurrently.
+        let store_indices: Vec<usize> = by_store.keys().copied().collect();
+        let mut fetch_futures = Vec::with_capacity(store_indices.len());
+
+        for &si in &store_indices {
+            let items_for_store = &by_store[&si];
+            let batch_items: Vec<(&str, Option<LdsTimestamp>)> = items_for_store
+                .iter()
+                .map(|(_, name, version)| (name.as_str(), *version))
+                .collect();
+            let store = stores[si];
+            let batch_items_owned: Vec<(String, Option<LdsTimestamp>)> = batch_items
+                .iter()
+                .map(|(n, v)| (n.to_string(), *v))
+                .collect();
+            fetch_futures.push(async move {
+                let refs: Vec<(&str, Option<LdsTimestamp>)> = batch_items_owned
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), *v))
+                    .collect();
+                store.batch_get_metadata(&refs, concurrency).await
+            });
+        }
+
+        let all_results = futures_util::future::join_all(fetch_futures).await;
+
+        // Process results and build next frontier.
+        let mut next_frontier: Vec<String> = Vec::new();
+
+        for (result_idx, results) in all_results.into_iter().enumerate() {
+            let si = store_indices[result_idx];
+            let items_for_store = &by_store[&si];
+
+            for (item_idx, result) in results.into_iter().enumerate() {
+                let (parent_uri, _, _) = &items_for_store[item_idx];
+
+                if graph.contains_key(parent_uri) {
+                    continue;
+                }
+
+                let (meta, layer_idx) = result.map_err(|e| {
+                    LiminalDsError::S3(format!(
+                        "failed to fetch metadata for parent '{}': {}",
+                        parent_uri, e
+                    ))
+                })?;
+
+                let layer = stores[si]
+                    .layer(layer_idx)
+                    .expect("layer_idx from batch_get_metadata must be valid");
+                let canonical_uri =
+                    LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
+
+                let parents = extract_parents(&meta);
+                next_frontier.extend(
+                    parents
+                        .iter()
+                        .filter(|p| !graph.contains_key(*p))
+                        .cloned(),
+                );
+
+                graph.insert(
+                    canonical_uri,
+                    LineageNode {
+                        metadata: meta,
+                        layer_idx,
+                        store_idx: si,
+                        parents,
+                        children: Vec::new(),
+                        latest_version: None,
+                    },
+                );
+            }
+        }
+
+        frontier = next_frontier;
+        current_depth += 1;
+    }
+
+    // 7. Back-fill children.
+    let uris: Vec<String> = graph.keys().cloned().collect();
+    for uri in &uris {
+        let parents = graph[uri].parents.clone();
+        for parent_uri in &parents {
+            if let Some(parent_node) = graph.get_mut(parent_uri) {
+                parent_node.children.push(uri.clone());
+            }
+        }
+    }
+
+    // 8. Freshness check.
+    if check_fresh {
+        use futures_util::stream::{self, StreamExt};
+
+        // Collect unique (store_idx, item_name) → [node_uris].
+        let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
+        for (uri, node) in &graph {
+            unique_items
+                .entry((node.store_idx, node.metadata.name.clone()))
+                .or_default()
+                .push(uri.clone());
+        }
+
+        // Flatten into a stream of futures, bounded by buffer_unordered.
+        // This avoids tokio::spawn and the Semaphore that the old approach used.
+        // Each future owns a clone of its store (LiminalDS::clone is cheap —
+        // the S3 client is Arc-backed internally).
+        let concurrency_limit = concurrency.unwrap_or(64);
+
+        let version_tasks: Vec<_> = unique_items
+            .into_iter()
+            .map(|((si, name), node_uris)| {
+                let store = stores[si].clone();
+                async move {
+                    let versions = store.list_versions(&name).await;
+                    (node_uris, versions)
+                }
+            })
+            .collect();
+
+        let results: Vec<_> = stream::iter(version_tasks)
+            .buffer_unordered(concurrency_limit)
+            .collect()
+            .await;
+
+        for (node_uris, versions_result) in results {
+            if let Ok(versions) = versions_result {
+                // Find latest non-deleted version.
+                let latest = versions
+                    .iter()
+                    .rev()
+                    .find(|(m, _)| !matches!(m.content_type, ContentType::Deleted))
+                    .map(|(m, _)| m.version);
+                for node_uri in &node_uris {
+                    if let Some(node) = graph.get_mut(node_uri) {
+                        node.latest_version = latest;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(graph)
 }
 
 #[cfg(test)]
