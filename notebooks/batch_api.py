@@ -322,12 +322,9 @@ print("=" * 50)
 #
 # **Benchmark setup:**
 # - Write N=50 JSON items to a fresh S3 prefix
-# - Time sequential `get` + manual JSON decode (one call per item)
+# - Time sequential `get` (auto-deserialized, one call per item)
 # - Time `batch_get_json` (all items, default concurrency)
 # - Report wall-clock speedup and verify correctness
-
-# %%
-import json
 
 # %%
 # --- Write N JSON items -----------------------------------------------------
@@ -341,15 +338,14 @@ json_uris = [m["uri"] for m in json_metas]
 print(f"Done. Example URI: {json_uris[0]}")
 
 # %% [markdown]
-# ### Sequential baseline: N individual `get` calls + JSON decode
+# ### Sequential baseline: N individual `get` calls (auto-deserialized)
 
 # %%
 t0 = time.perf_counter()
 sequential_json_results = []
 for m in json_metas:
     data, meta = await store.get(m["name"], m["version"])
-    obj = json.loads(data)
-    sequential_json_results.append((obj, meta))
+    sequential_json_results.append((data, meta))
 sequential_json_elapsed = time.perf_counter() - t0
 
 print(f"Sequential get+decode ({N_ITEMS} calls): {sequential_json_elapsed:.3f}s")

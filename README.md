@@ -267,15 +267,15 @@ async def main():
     meta = await store.put_dataframe("models/embeddings/v1", df)
     df, meta = await store.get_dataframe("models/embeddings/v1")
 
-    # -- Raw API -------------------------------------------------------------
+    # -- Generic API ---------------------------------------------------------
 
     meta = await store.put(
         "sensors/temperature/station42",
-        b'{"temp": 23.5}',
+        {"temp": 23.5},
         content_type="json",
         user_metadata={"source": "iot"},
     )
-    data, meta = await store.get("sensors/temperature/station42")
+    data, meta = await store.get("sensors/temperature/station42")  # data is dict
     items = await store.list(prefix="sensors")
     versions = await store.list_versions("config/settings")
     await store.delete("sensors/temperature/station42")

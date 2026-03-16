@@ -175,12 +175,27 @@ class LiminalDS:
     async def put(
         self,
         name: str,
-        data: bytes,
+        data: Any,
         content_type: Literal["json", "feather", "binary"],
         user_metadata: UserMetadata | None = None,
         mime_type: str | None = None,
+        compression: Compression = "lz4",
     ) -> MetadataDict:
-        """Store raw bytes under *name*. Returns a metadata dict.
+        """Store *data* under *name* with automatic serialization. Returns a metadata dict.
+
+        *data* may be raw ``bytes`` for any content type, or a native Python
+        object that is auto-serialized based on *content_type*:
+
+        - ``"binary"`` — *data* must be ``bytes``.
+        - ``"json"`` — ``bytes`` are stored directly; any other object is
+          serialized via ``json.dumps`` (same path as :meth:`put_json`).
+        - ``"feather"`` — ``bytes`` are stored directly; a ``pyarrow``
+          RecordBatch/Table is serialized via Feather; a ``pandas``
+          DataFrame is first converted to a pyarrow Table (same path as
+          :meth:`put_dataframe`).
+
+        *compression* is only used when ``content_type="feather"`` and *data*
+        is not raw bytes.
 
         *name* may be a bare item name or an unversioned ``lds://`` URI
         matching the store's write layer.
@@ -205,8 +220,14 @@ class LiminalDS:
         self,
         name: str,
         version: VersionArg | None = None,
-    ) -> tuple[bytes, MetadataDict]:
-        """Retrieve *name* as raw bytes. Returns ``(bytes, metadata_dict)``.
+    ) -> tuple[Any, MetadataDict]:
+        """Retrieve *name* with automatic deserialization. Returns ``(data, metadata_dict)``.
+
+        The returned *data* type depends on the stored ``content_type``:
+
+        - ``json`` → Python object (``dict``, ``list``, etc.)
+        - ``feather`` → ``pyarrow.RecordBatch``
+        - ``binary`` → ``bytes``
 
         *name* may be a bare item name or an ``lds://`` URI.
         """
