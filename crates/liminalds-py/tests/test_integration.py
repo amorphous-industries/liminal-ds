@@ -1301,15 +1301,15 @@ class TestBatchGetJson:
 
 
 # ---------------------------------------------------------------------------
-# batch_get_auto
+# batch_get
 # ---------------------------------------------------------------------------
 
 
-class TestBatchGetAuto:
+class TestBatchGet:
     async def test_json_item_returns_deserialized(self, store):
         meta = await store.put_json("auto/json_item", {"key": "value"})
 
-        results = await store.batch_get_auto([meta["uri"]])
+        results = await store.batch_get([meta["uri"]])
 
         assert len(results) == 1
         obj, meta_dict = results[0]
@@ -1319,7 +1319,7 @@ class TestBatchGetAuto:
     async def test_binary_item_returns_bytes(self, store):
         meta = await store.put("auto/bin_item", b"raw bytes", "binary")
 
-        results = await store.batch_get_auto([meta["uri"]])
+        results = await store.batch_get([meta["uri"]])
 
         assert len(results) == 1
         data, meta_dict = results[0]
@@ -1332,7 +1332,7 @@ class TestBatchGetAuto:
         batch = pa.record_batch({"col": [1, 2, 3]})
         meta = await store.put_feather("auto/arrow_item", batch)
 
-        results = await store.batch_get_auto([meta["uri"]])
+        results = await store.batch_get([meta["uri"]])
 
         assert len(results) == 1
         got, meta_dict = results[0]
@@ -1347,7 +1347,7 @@ class TestBatchGetAuto:
         batch = pa.record_batch({"v": [10, 20]})
         meta_arrow = await store.put_feather("auto/mixed_arrow", batch)
 
-        results = await store.batch_get_auto(
+        results = await store.batch_get(
             [
                 meta_json["uri"],
                 meta_bin["uri"],
@@ -1374,7 +1374,7 @@ class TestBatchGetAuto:
     async def test_partial_failure_returns_exception_object(self, store):
         meta = await store.put_json("auto/exists", {"ok": True})
 
-        results = await store.batch_get_auto([meta["uri"], "auto/missing"])
+        results = await store.batch_get([meta["uri"], "auto/missing"])
 
         assert len(results) == 2
         obj, _ = results[0]
@@ -1388,7 +1388,7 @@ class TestBatchGetAuto:
         )
 
         uris = [m["uri"] for m in metas]
-        results = await store.batch_get_auto(uris)
+        results = await store.batch_get(uris)
 
         assert len(results) == n
         for i, result in enumerate(results):
@@ -1397,12 +1397,12 @@ class TestBatchGetAuto:
             assert meta_dict["version"] == metas[i]["version"]
 
     async def test_empty_batch_returns_empty_list(self, store):
-        results = await store.batch_get_auto([])
+        results = await store.batch_get([])
         assert results == []
 
     async def test_concurrency_kwarg_accepted(self, store):
         meta = await store.put_json("auto/conc", {"c": True})
-        results = await store.batch_get_auto([meta["uri"]], concurrency=5)
+        results = await store.batch_get([meta["uri"]], concurrency=5)
         assert len(results) == 1
         obj, _ = results[0]
         assert obj == {"c": True}
@@ -1411,7 +1411,7 @@ class TestBatchGetAuto:
         meta = await store.put_json("auto/rel", {"rel": True})
         versioned_rel = f"auto/rel?version={meta['version']}"
 
-        results = await store.batch_get_auto([versioned_rel])
+        results = await store.batch_get([versioned_rel])
         assert len(results) == 1
         obj, meta_dict = results[0]
         assert obj == {"rel": True}

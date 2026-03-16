@@ -360,7 +360,7 @@ class LiminalDS:
         """
         ...
 
-    async def batch_get_auto(
+    async def batch_get(
         self,
         uris: list[str],
         *,

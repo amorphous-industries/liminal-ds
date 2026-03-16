@@ -459,7 +459,7 @@ fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsTimesta
         .collect()
 }
 
-/// Intermediate type for `batch_get_auto` — holds a deserialized item
+/// Intermediate type for `batch_get` — holds a deserialized item
 /// parsed outside the GIL, ready for conversion to a Python object.
 enum ParsedItem {
     Json(serde_json::Value),
@@ -736,7 +736,7 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
-            // Deserialize outside the GIL based on content_type (same as batch_get_auto)
+            // Deserialize outside the GIL based on content_type (same as batch_get)
             let parsed = match &meta.content_type {
                 ContentType::Json => {
                     let value: serde_json::Value = serde_json::from_slice(&data)
@@ -1063,7 +1063,7 @@ impl PyLiminalDS {
     /// A failed item does **not** abort the batch.
     ///
     /// ```python
-    /// results = await store.batch_get_auto(uris)
+    /// results = await store.batch_get(uris)
     /// for r in results:
     ///     if isinstance(r, Exception):
     ///         print("error:", r)
@@ -1072,7 +1072,7 @@ impl PyLiminalDS {
     ///         print(meta["name"], type(data).__name__)
     /// ```
     #[pyo3(signature = (uris, *, concurrency=None))]
-    fn batch_get_auto<'py>(
+    fn batch_get<'py>(
         &self,
         py: Python<'py>,
         uris: Vec<String>,
