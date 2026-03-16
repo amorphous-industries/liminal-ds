@@ -41,7 +41,8 @@ import matplotlib.pyplot as plt
 import networkx as nx
 
 import liminalds
-from liminalds.lineage import lineage_graph, parents_from, stale_items
+from liminalds import get_lineage
+from liminalds.lineage import parents_from
 
 
 # %%
@@ -185,7 +186,7 @@ print(f"training dataset URI: {training_meta['uri']}")
 # %%
 all_stores = [shared_store, project_store]
 
-graph = await lineage_graph(training_meta["uri"], stores=all_stores)
+graph = await get_lineage(all_stores, training_meta["uri"])
 
 print(f"Nodes in graph: {len(graph)}\n")
 for uri, node in graph.items():
@@ -234,10 +235,19 @@ print(f"✓ Complete graph: {len(graph)} nodes")
 
 # %% [markdown]
 # ## 7. Check for staleness (none expected)
+#
+# With `check_fresh=True`, each node gets a `latest_version` field.
+# A node is fresh when `metadata.version == latest_version`.
 
 # %%
-stale = await stale_items(training_meta["uri"], stores=all_stores)
-assert stale == [], f"Expected no stale items, got {stale}"
+fresh_graph = await get_lineage(all_stores, training_meta["uri"], check_fresh=True)
+
+stale_uris_check = {
+    uri
+    for uri, node in fresh_graph.items()
+    if node["latest_version"] is not None and node["metadata"]["version"] != node["latest_version"]
+}
+assert stale_uris_check == set(), f"Expected no stale items, got {stale_uris_check}"
 print("✓ No stale items — everything is up to date")
 
 # %% [markdown]
@@ -256,31 +266,36 @@ corpus_v2 = await shared_store.put(
 print(f"Updated corpus URI: {corpus_v2['uri']}")
 
 # %%
-stale = await stale_items(training_meta["uri"], stores=all_stores)
+stale_graph = await get_lineage(all_stores, training_meta["uri"], check_fresh=True)
 
-print(f"Stale items found: {len(stale)}\n")
-for entry in stale:
-    item_name = liminalds.LdsUri.parse(entry["item"]).name
-    for sp in entry["stale_parents"]:
-        print(f"  {item_name}")
-        print(f"    stale parent: {sp['parent']}")
-        print(f"    used version: {sp['used_version']}")
-        print(f"    latest:       {sp['latest_version']}")
-        print()
+stale_uris = {
+    uri
+    for uri, node in stale_graph.items()
+    if node["latest_version"] is not None and node["metadata"]["version"] != node["latest_version"]
+}
+
+print(f"Stale nodes found: {len(stale_uris)}\n")
+for uri in stale_uris:
+    node = stale_graph[uri]
+    parsed = liminalds.LdsUri.parse(uri)
+    print(f"  {parsed.name}")
+    print(f"    used version:   {node['metadata']['version']}")
+    print(f"    latest version: {node['latest_version']}")
+    print()
 
 # %%
-stale_uris = {e["item"] for e in stale}
-draw_lineage(graph, stale_uris=stale_uris, title="Lineage Graph — stale nodes highlighted")
+draw_lineage(stale_graph, stale_uris=stale_uris, title="Lineage Graph — stale nodes highlighted")
 
 # %% [markdown]
 # Both `features/textual` and `features/statistical` depend on `raw/corpus`,
-# which was updated. They are now stale.
+# which was updated. The old corpus version pinned in their parents is now stale.
+# Note: the *feature items themselves* are still at their latest versions — it's
+# the *corpus node* in the graph that is stale (its `metadata.version` doesn't
+# match `latest_version`).
 
 # %%
-stale_item_uris = {e["item"] for e in stale}
-assert textual_meta["uri"] in stale_item_uris, "textual features should be stale"
-assert statistical_meta["uri"] in stale_item_uris, "statistical features should be stale"
-print("✓ Both feature items detected as stale after corpus update")
+assert corpus_meta["uri"] in stale_uris, "old corpus version should be stale"
+print("✓ Old corpus version detected as stale after update")
 
 # %% [markdown]
 # ## 9. Depth-limited staleness check
@@ -290,13 +305,23 @@ print("✓ Both feature items detected as stale after corpus update")
 # weren't re-written, they won't appear stale at depth 1.
 
 # %%
-shallow_stale = await stale_items(training_meta["uri"], stores=all_stores, depth=1)
-assert shallow_stale == [], f"Expected no stale at depth=1, got {shallow_stale}"
-print("✓ depth=1: no staleness (immediate parents unchanged)")
+shallow_graph = await get_lineage(all_stores, training_meta["uri"], depth=1, check_fresh=True)
+shallow_stale = {
+    uri
+    for uri, node in shallow_graph.items()
+    if node["latest_version"] is not None and node["metadata"]["version"] != node["latest_version"]
+}
+assert shallow_stale == set(), f"Expected no stale at depth=1, got {shallow_stale}"
+print("✓ depth=1: no staleness (corpus not in graph at this depth)")
 
-deep_stale = await stale_items(training_meta["uri"], stores=all_stores, depth=2)
+deep_graph = await get_lineage(all_stores, training_meta["uri"], depth=2, check_fresh=True)
+deep_stale = {
+    uri
+    for uri, node in deep_graph.items()
+    if node["latest_version"] is not None and node["metadata"]["version"] != node["latest_version"]
+}
 assert len(deep_stale) > 0
-print(f"✓ depth=2: {len(deep_stale)} stale item(s) found (grandparent change detected)")
+print(f"✓ depth=2: {len(deep_stale)} stale node(s) found (grandparent change detected)")
 
 # %% [markdown]
 # ## Summary
@@ -307,5 +332,7 @@ print(f"✓ depth=2: {len(deep_stale)} stale item(s) found (grandparent change d
 # 2. **Fan-in** — `features/textual` + `features/statistical` merge into `training/dataset`
 # 3. **Cross-store lineage** — shared store (`raw/*`) ↔ project store (`features/*`, `training/*`)
 # 4. **Layered store** — project store uses two layers (base + overlay)
-# 5. **Staleness detection** — updating `raw/corpus` flags both feature items as stale
-# 6. **Depth-limited queries** — `depth=1` vs `depth=2` controls how far staleness propagates
+# 5. **Staleness detection** — updating `raw/corpus` makes the old corpus node stale
+#    (`metadata.version != latest_version`); downstream items still reference the old version
+# 6. **Depth-limited queries** — `depth=1` vs `depth=2` controls how far the graph extends;
+#    staleness is only detected for nodes within the traversed depth
