@@ -195,9 +195,9 @@ class LiminalDS:
           DataFrame is first converted to a pyarrow Table (same path as
           :meth:`put_dataframe`).
 
-        *compression* is used when ``content_type="feather"`` — both for
-        serializing objects and for recording the compression metadata
-        when storing raw bytes.
+        *compression* is used when ``content_type="feather"`` — for
+        serializing objects and for recording the compression format in
+        metadata.
 
         *name* may be a bare item name or an unversioned ``lds://`` URI
         matching the store's write layer.
