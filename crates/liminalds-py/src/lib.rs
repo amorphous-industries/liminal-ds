@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::ffi_stream::FFI_ArrowArrayStream;
+use arrow::array::{RecordBatch, RecordBatchReader};
+use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchIterator;
 use bytes::Bytes;
 use chrono::{Datelike, Timelike};
@@ -318,55 +318,25 @@ fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
             .is_ok_and(|n| n == "bytearray" || n == "memoryview")
 }
 
-/// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes via pyarrow.ipc.
+/// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes.
+///
+/// Phase 1 briefly holds the GIL to transfer data from pyarrow to a Rust
+/// RecordBatch via the Arrow C Stream Interface. Phase 2 releases the GIL
+/// and encodes the batch to Feather bytes entirely in Rust.
 fn py_arrow_to_feather_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     compression: FeatherCompression,
 ) -> PyResult<Vec<u8>> {
-    let pa = lazy_import(py, "pyarrow", "Arrow support")?;
-    let ipc = pa.getattr("ipc")?;
-    let io = py.import("io")?;
+    // Phase 1: brief GIL hold — FFI pointer handoff
+    let batch = py_to_recordbatch(py, data)?;
 
-    let buf = io.call_method0("BytesIO")?;
+    // Phase 2: GIL-free Rust encoding
+    let bytes = py.detach(move || {
+        liminalds_core::feather::encode(&batch, compression)
+    }).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
-    // Map compression to pyarrow's expected string (None for uncompressed)
-    let py_compression: Py<PyAny> = match compression {
-        FeatherCompression::Lz4 => "lz4".into_pyobject(py)?.into_any().unbind(),
-        FeatherCompression::Zstd => "zstd".into_pyobject(py)?.into_any().unbind(),
-        FeatherCompression::None => py.None(),
-    };
-
-    // If it's a Table, combine chunks into a single RecordBatch
-    let batch = if data.is_instance(&pa.getattr("Table")?)? {
-        data.call_method0("combine_chunks")?
-            .call_method0("to_batches")?
-            .call_method1("__getitem__", (0i64,))?
-    } else {
-        data.clone()
-    };
-
-    // Use RecordBatchFileWriter (Feather v2 / Arrow IPC file format)
-    let writer_kwargs = PyDict::new(py);
-    writer_kwargs.set_item("sink", &buf)?;
-    writer_kwargs.set_item("schema", batch.getattr("schema")?)?;
-    let options = ipc.call_method(
-        "IpcWriteOptions",
-        (),
-        Some(&{
-            let d = PyDict::new(py);
-            d.set_item("compression", &py_compression)?;
-            d
-        }),
-    )?;
-    writer_kwargs.set_item("options", &options)?;
-
-    let writer = ipc.call_method("RecordBatchFileWriter", (), Some(&writer_kwargs))?;
-    writer.call_method1("write_batch", (&batch,))?;
-    writer.call_method0("close")?;
-
-    let bytes_val: Vec<u8> = buf.call_method0("getvalue")?.extract()?;
-    Ok(bytes_val)
+    Ok(bytes.to_vec())
 }
 
 /// Export a Rust RecordBatch to a pyarrow RecordBatch via the Arrow C Data Interface.
@@ -394,6 +364,55 @@ fn recordbatch_to_py<'py>(
         .call_method0("combine_chunks")?
         .call_method0("to_batches")?
         .call_method1("__getitem__", (0i64,))
+}
+
+/// Import a pyarrow RecordBatch/Table into a Rust RecordBatch via the Arrow C Stream Interface.
+///
+/// This is the reverse of `recordbatch_to_py`: pyarrow exports an FFI stream
+/// that Rust consumes, transferring data without serialization.
+fn py_to_recordbatch(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+    let pa = lazy_import(py, "pyarrow", "Arrow support")?;
+
+    // Normalize to a RecordBatchReader regardless of input type
+    let reader = if data.is_instance(&pa.getattr("Table")?)? {
+        data.call_method0("combine_chunks")?
+            .call_method0("to_reader")?
+    } else {
+        // RecordBatch → single-batch reader
+        pa.getattr("RecordBatchReader")?
+            .call_method1("from_batches", (
+                data.getattr("schema")?,
+                PyList::new(py, &[data])?,
+            ))?
+    };
+
+    // Allocate FFI stream on the heap; use a guard so the Box is reclaimed
+    // even if _export_to_c fails (avoids a leak flagged in review).
+    let mut ffi_stream = Box::new(FFI_ArrowArrayStream::empty());
+    let stream_ptr = &mut *ffi_stream as *mut FFI_ArrowArrayStream;
+    reader.call_method1("_export_to_c", (stream_ptr as usize,))?;
+
+    // Consume the stream into a Rust RecordBatch.
+    // ArrowArrayStreamReader takes ownership of the stream contents (not the Box).
+    let arrow_reader = ArrowArrayStreamReader::try_new(*ffi_stream)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    // Cache the stream-level schema — it carries custom metadata (e.g. pandas
+    // index info) that individual batches produced by the iterator do not.
+    let schema = arrow_reader.schema();
+
+    let batches: Vec<RecordBatch> = arrow_reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
+    }
+
+    // Re-attach stream-level schema (with metadata) via concat_batches,
+    // since iterator-produced batches lose top-level schema metadata.
+    arrow::compute::concat_batches(&schema, &batches)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -688,8 +707,7 @@ impl PyLiminalDS {
         let comp = parse_compression(compression)?;
         let user_meta = py_user_metadata_to_json(py, user_metadata)?;
 
-        // Serialize the pyarrow object to Feather bytes on the Python side
-        // (avoids FFI complexity; pyarrow handles the serialization natively).
+        // Serialize via FFI handoff + GIL-free Rust encoding (see py_arrow_to_feather_bytes).
         let feather_bytes = py_arrow_to_feather_bytes(py, data, comp)?;
         let data = Bytes::from(feather_bytes);
 
