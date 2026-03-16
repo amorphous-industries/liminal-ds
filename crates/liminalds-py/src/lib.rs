@@ -410,6 +410,12 @@ fn py_to_batches(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+    // Guarantee at least one batch so encode_batches always produces a valid
+    // IPC file (mirrors the old py_to_recordbatch empty-stream guard).
+    if batches.is_empty() {
+        return Ok((schema.clone(), vec![RecordBatch::new_empty(schema)]));
+    }
+
     Ok((schema, batches))
 }
 
