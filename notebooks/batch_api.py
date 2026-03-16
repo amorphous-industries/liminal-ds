@@ -348,7 +348,7 @@ for m in json_metas:
     sequential_json_results.append((data, meta))
 sequential_json_elapsed = time.perf_counter() - t0
 
-print(f"Sequential get+decode ({N_ITEMS} calls): {sequential_json_elapsed:.3f}s")
+print(f"Sequential get ({N_ITEMS} calls): {sequential_json_elapsed:.3f}s")
 
 # %% [markdown]
 # ### Batch: single `batch_get_json` call

@@ -545,13 +545,14 @@ impl PyLiminalDS {
 
     /// Store `data` under `name`. Returns a metadata dict.
     ///
-    /// `data` can be raw `bytes` for any content type, or a native Python
-    /// object that will be auto-serialized based on `content_type`:
+    /// `data` can be a bytes-like object (`bytes`, `bytearray`, `memoryview`)
+    /// for any content type, or a native Python object that will be
+    /// auto-serialized based on `content_type`:
     ///
-    /// - `"binary"` — `data` must be `bytes`
-    /// - `"json"` — `bytes` stored directly; any other object is serialized
+    /// - `"binary"` — `data` must be bytes-like
+    /// - `"json"` — bytes-like stored directly; any other object is serialized
     ///   via `json.dumps` (same path as `put_json`)
-    /// - `"feather"` — `bytes` stored directly; a pyarrow RecordBatch/Table
+    /// - `"feather"` — bytes-like stored directly; a pyarrow RecordBatch/Table
     ///   is serialized via Feather; a pandas DataFrame is first converted to
     ///   a pyarrow Table (same path as `put_dataframe`)
     ///
@@ -574,7 +575,7 @@ impl PyLiminalDS {
         match content_type.as_str() {
             "binary" => {
                 let raw: Vec<u8> = data.extract().map_err(|_| {
-                    PyValueError::new_err("put() with content_type='binary' requires bytes data")
+                    PyValueError::new_err("put() with content_type='binary' requires bytes-like data (bytes, bytearray, or memoryview)")
                 })?;
                 let ct = ContentType::Binary {
                     mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
@@ -587,9 +588,8 @@ impl PyLiminalDS {
                 })
             }
             "json" => {
-                if data.is_instance_of::<PyBytes>() {
-                    // Raw bytes path — store directly (backwards-compatible)
-                    let raw: Vec<u8> = data.extract()?;
+                if let Ok(raw) = data.extract::<Vec<u8>>() {
+                    // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
                     let ct = ContentType::Json;
                     let data = Bytes::from(raw);
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -612,9 +612,8 @@ impl PyLiminalDS {
             }
             "feather" => {
                 let comp = parse_compression(compression)?;
-                if data.is_instance_of::<PyBytes>() {
-                    // Raw bytes path — store directly (backwards-compatible)
-                    let raw: Vec<u8> = data.extract()?;
+                if let Ok(raw) = data.extract::<Vec<u8>>() {
+                    // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
                     let ct = ContentType::Feather { compression: comp };
                     let data = Bytes::from(raw);
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {

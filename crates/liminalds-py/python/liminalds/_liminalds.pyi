@@ -183,19 +183,21 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store *data* under *name* with automatic serialization. Returns a metadata dict.
 
-        *data* may be raw ``bytes`` for any content type, or a native Python
-        object that is auto-serialized based on *content_type*:
+        *data* may be a bytes-like object (``bytes``, ``bytearray``,
+        ``memoryview``) for any content type, or a native Python object
+        that is auto-serialized based on *content_type*:
 
-        - ``"binary"`` — *data* must be ``bytes``.
-        - ``"json"`` — ``bytes`` are stored directly; any other object is
-          serialized via ``json.dumps`` (same path as :meth:`put_json`).
-        - ``"feather"`` — ``bytes`` are stored directly; a ``pyarrow``
+        - ``"binary"`` — *data* must be bytes-like.
+        - ``"json"`` — bytes-like data is stored directly; any other object
+          is serialized via ``json.dumps`` (same path as :meth:`put_json`).
+        - ``"feather"`` — bytes-like data is stored directly; a ``pyarrow``
           RecordBatch/Table is serialized via Feather; a ``pandas``
           DataFrame is first converted to a pyarrow Table (same path as
           :meth:`put_dataframe`).
 
-        *compression* is only used when ``content_type="feather"`` and *data*
-        is not raw bytes.
+        *compression* is used when ``content_type="feather"`` — both for
+        serializing objects and for recording the compression metadata
+        when storing raw bytes.
 
         *name* may be a bare item name or an unversioned ``lds://`` URI
         matching the store's write layer.
