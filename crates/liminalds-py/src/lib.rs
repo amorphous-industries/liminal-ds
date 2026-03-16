@@ -320,20 +320,21 @@ fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
 
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes.
 ///
-/// Phase 1 briefly holds the GIL to transfer data from pyarrow to a Rust
-/// RecordBatch via the Arrow C Stream Interface. Phase 2 releases the GIL
-/// and encodes the batch to Feather bytes entirely in Rust.
+/// Phase 1 briefly holds the GIL to transfer data from pyarrow to Rust
+/// RecordBatches via the Arrow C Stream Interface. For Tables the chunks are
+/// streamed directly — no `combine_chunks()` copy needed. Phase 2 releases
+/// the GIL and encodes the batches to Feather bytes entirely in Rust.
 fn py_arrow_to_feather_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     compression: FeatherCompression,
 ) -> PyResult<Vec<u8>> {
     // Phase 1: brief GIL hold — FFI pointer handoff
-    let batch = py_to_recordbatch(py, data)?;
+    let (schema, batches) = py_to_batches(py, data)?;
 
     // Phase 2: GIL-free Rust encoding
     let bytes = py.detach(move || {
-        liminalds_core::feather::encode(&batch, compression)
+        liminalds_core::feather::encode_batches(&schema, &batches, compression)
     }).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
     Ok(bytes.to_vec())
@@ -366,17 +367,21 @@ fn recordbatch_to_py<'py>(
         .call_method1("__getitem__", (0i64,))
 }
 
-/// Import a pyarrow RecordBatch/Table into a Rust RecordBatch via the Arrow C Stream Interface.
+/// Import a pyarrow RecordBatch/Table into Rust RecordBatches via the Arrow C Stream Interface.
 ///
-/// This is the reverse of `recordbatch_to_py`: pyarrow exports an FFI stream
-/// that Rust consumes, transferring data without serialization.
-fn py_to_recordbatch(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+/// Returns `(schema, batches)` where schema carries top-level metadata (e.g.
+/// pandas index info). For Tables the chunks stream through directly — no
+/// `combine_chunks()` copy is performed.
+fn py_to_batches(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+) -> PyResult<(arrow::datatypes::SchemaRef, Vec<RecordBatch>)> {
     let pa = lazy_import(py, "pyarrow", "Arrow support")?;
 
-    // Normalize to a RecordBatchReader regardless of input type
+    // Normalize to a RecordBatchReader regardless of input type.
+    // Tables stream their existing chunks; no combine_chunks() needed.
     let reader = if data.is_instance(&pa.getattr("Table")?)? {
-        data.call_method0("combine_chunks")?
-            .call_method0("to_reader")?
+        data.call_method0("to_reader")?
     } else {
         // RecordBatch → single-batch reader
         pa.getattr("RecordBatchReader")?
@@ -392,7 +397,7 @@ fn py_to_recordbatch(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Record
     let stream_ptr = &mut *ffi_stream as *mut FFI_ArrowArrayStream;
     reader.call_method1("_export_to_c", (stream_ptr as usize,))?;
 
-    // Consume the stream into a Rust RecordBatch.
+    // Consume the stream into Rust RecordBatches.
     // ArrowArrayStreamReader takes ownership of the stream contents (not the Box).
     let arrow_reader = ArrowArrayStreamReader::try_new(*ffi_stream)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -405,14 +410,13 @@ fn py_to_recordbatch(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Record
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
+    // Guarantee at least one batch so encode_batches always produces a valid
+    // IPC file (mirrors the old py_to_recordbatch empty-stream guard).
     if batches.is_empty() {
-        return Ok(RecordBatch::new_empty(schema));
+        return Ok((schema.clone(), vec![RecordBatch::new_empty(schema)]));
     }
 
-    // Re-attach stream-level schema (with metadata) via concat_batches,
-    // since iterator-produced batches lose top-level schema metadata.
-    arrow::compute::concat_batches(&schema, &batches)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    Ok((schema, batches))
 }
 
 // ---------------------------------------------------------------------------

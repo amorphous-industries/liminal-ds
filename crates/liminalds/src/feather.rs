@@ -1,6 +1,7 @@
 use std::io::Cursor;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::FileReader;
 use arrow::ipc::writer::{FileWriter, IpcWriteOptions};
 use arrow::ipc::CompressionType;
@@ -20,8 +21,16 @@ impl FeatherCompression {
     }
 }
 
-/// Serialize a RecordBatch to Feather v2 (Arrow IPC file format) bytes.
-pub fn encode(batch: &RecordBatch, compression: FeatherCompression) -> Result<Bytes, LiminalDsError> {
+/// Serialize multiple RecordBatches to Feather v2 (Arrow IPC file format) bytes.
+///
+/// Each batch is written sequentially — no concatenation or copying is needed.
+/// The `schema` argument carries top-level metadata (e.g. pandas index info)
+/// which individual batches may not preserve.
+pub fn encode_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    compression: FeatherCompression,
+) -> Result<Bytes, LiminalDsError> {
     let mut buf = Vec::new();
     let options = match compression.to_ipc() {
         Some(codec) => IpcWriteOptions::default()
@@ -29,10 +38,17 @@ pub fn encode(batch: &RecordBatch, compression: FeatherCompression) -> Result<By
             .map_err(|e| LiminalDsError::Arrow(e.to_string()))?,
         None => IpcWriteOptions::default(),
     };
-    let mut writer = FileWriter::try_new_with_options(&mut buf, batch.schema_ref(), options)?;
-    writer.write(batch)?;
+    let mut writer = FileWriter::try_new_with_options(&mut buf, schema, options)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
     writer.finish()?;
     Ok(Bytes::from(buf))
+}
+
+/// Serialize a single RecordBatch to Feather v2 (Arrow IPC file format) bytes.
+pub fn encode(batch: &RecordBatch, compression: FeatherCompression) -> Result<Bytes, LiminalDsError> {
+    encode_batches(batch.schema_ref(), std::slice::from_ref(batch), compression)
 }
 
 /// Deserialize Feather v2 bytes to a single RecordBatch.
@@ -144,5 +160,49 @@ mod tests {
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(decoded.num_rows(), 0);
         assert_eq!(batch.schema(), decoded.schema());
+    }
+
+    #[test]
+    fn encode_batches_multi_batch_round_trip() {
+        use std::collections::HashMap;
+
+        // Build a schema with custom metadata
+        let mut meta = HashMap::new();
+        meta.insert("pandas".to_string(), "{\"index_columns\":[\"id\"]}".to_string());
+        let schema = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, true),
+            ])
+            .with_metadata(meta),
+        );
+
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("alice"), Some("bob")])),
+            ],
+        )
+        .unwrap();
+
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .unwrap();
+
+        let bytes =
+            encode_batches(&schema, &[batch1.clone(), batch2.clone()], FeatherCompression::Lz4)
+                .expect("encode_batches");
+        let decoded = decode(&bytes).expect("decode");
+
+        // Should contain all 3 rows concatenated
+        assert_eq!(decoded.num_rows(), 3);
+        // Schema metadata must survive the round-trip
+        assert_eq!(decoded.schema().metadata(), schema.metadata());
     }
 }
