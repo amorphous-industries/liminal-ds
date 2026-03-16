@@ -928,10 +928,12 @@ pub async fn get_lineage(
                     continue;
                 }
 
-                let (meta, layer_idx) = match result {
-                    Ok(m) => m,
-                    Err(_) => continue, // skip failed fetches
-                };
+                let (meta, layer_idx) = result.map_err(|e| {
+                    LiminalDsError::S3(format!(
+                        "failed to fetch metadata for parent '{}': {}",
+                        parent_uri, e
+                    ))
+                })?;
 
                 let layer = stores[si]
                     .layer(layer_idx)
