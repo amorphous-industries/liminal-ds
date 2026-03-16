@@ -167,6 +167,12 @@ impl LdsUri {
     ///
     /// Returns `Some((prefix_len, bare_name))` for the best matching layer,
     /// or `None` if no layer matches this URI's bucket/prefix.
+    ///
+    /// `prefix_len` is taken from the resolved prefix (after
+    /// [`resolve`](LdsUri::resolve) strips it from the name). A longer
+    /// layer prefix always produces a longer resolved prefix, so comparing
+    /// resolved prefix lengths is equivalent to comparing layer prefix
+    /// lengths.
     pub fn resolve_best(&self, layers: &[Layer]) -> Option<(usize, String)> {
         if !self.is_absolute() {
             return None;

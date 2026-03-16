@@ -29,6 +29,7 @@ pub struct LineageNode {
     /// Parent URIs extracted from `user_metadata["parents"]`.
     pub parents: Vec<String>,
     /// Child URIs (back-filled after BFS completes).
+    /// Order is non-deterministic (depends on HashMap iteration order).
     pub children: Vec<String>,
     /// Most recent non-deleted version of this item, populated only when
     /// `check_fresh=true`. The node is "fresh" when
@@ -863,6 +864,8 @@ pub async fn get_lineage(
     );
 
     // 4. BFS level loop.
+    // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
+    // so cycles in metadata (A→B→A) terminate without infinite loops.
     let mut frontier: Vec<String> = parents;
     let mut current_depth: usize = 0;
 
@@ -912,7 +915,7 @@ pub async fn get_lineage(
             });
         }
 
-        let all_results = futures::future::join_all(fetch_futures).await;
+        let all_results = futures_util::future::join_all(fetch_futures).await;
 
         // Process results and build next frontier.
         let mut next_frontier: Vec<String> = Vec::new();
@@ -980,7 +983,9 @@ pub async fn get_lineage(
 
     // 8. Freshness check.
     if check_fresh {
-        // Collect unique (store_idx, item_name) pairs.
+        use futures_util::stream::{self, StreamExt};
+
+        // Collect unique (store_idx, item_name) → [node_uris].
         let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
         for (uri, node) in &graph {
             unique_items
@@ -989,64 +994,39 @@ pub async fn get_lineage(
                 .push(uri.clone());
         }
 
-        // Group by store_idx for batched list_versions calls.
-        let mut by_store: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
-        for ((si, name), uris) in unique_items {
-            by_store.entry(si).or_default().push((name, uris));
-        }
+        // Flatten into a stream of futures, bounded by buffer_unordered.
+        // This avoids tokio::spawn and the Semaphore that the old approach used.
+        // Each future owns a clone of its store (LiminalDS::clone is cheap —
+        // the S3 client is Arc-backed internally).
+        let concurrency_limit = concurrency.unwrap_or(64);
 
-        let store_indices: Vec<usize> = by_store.keys().copied().collect();
-        let mut version_futures = Vec::with_capacity(store_indices.len());
-
-        for &si in &store_indices {
-            let items = &by_store[&si];
-            let store = stores[si];
-            let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
-            version_futures.push(async move {
-                let mut results = Vec::with_capacity(names.len());
-                // Use a semaphore to limit concurrency for list_versions calls.
-                let sem = Arc::new(tokio::sync::Semaphore::new(
-                    concurrency.unwrap_or(64),
-                ));
-                let store = Arc::new(store.clone());
-                let mut handles = Vec::with_capacity(names.len());
-                for name in names {
-                    let sem = sem.clone();
-                    let store = store.clone();
-                    handles.push(tokio::spawn(async move {
-                        let _permit = sem.acquire().await.expect("semaphore closed");
-                        store.list_versions(&name).await
-                    }));
+        let version_tasks: Vec<_> = unique_items
+            .into_iter()
+            .map(|((si, name), node_uris)| {
+                let store = stores[si].clone();
+                async move {
+                    let versions = store.list_versions(&name).await;
+                    (node_uris, versions)
                 }
-                for handle in handles {
-                    results.push(match handle.await {
-                        Ok(r) => r,
-                        Err(e) => Err(LiminalDsError::S3(format!("task panicked: {e}"))),
-                    });
-                }
-                results
-            });
-        }
+            })
+            .collect();
 
-        let all_version_results = futures::future::join_all(version_futures).await;
+        let results: Vec<_> = stream::iter(version_tasks)
+            .buffer_unordered(concurrency_limit)
+            .collect()
+            .await;
 
-        for (result_idx, results) in all_version_results.into_iter().enumerate() {
-            let si = store_indices[result_idx];
-            let items = &by_store[&si];
-
-            for (item_idx, result) in results.into_iter().enumerate() {
-                let (_, ref node_uris) = items[item_idx];
-                if let Ok(versions) = result {
-                    // Find latest non-deleted version.
-                    let latest = versions
-                        .iter()
-                        .rev()
-                        .find(|(m, _)| !matches!(m.content_type, ContentType::Deleted))
-                        .map(|(m, _)| m.version);
-                    for node_uri in node_uris {
-                        if let Some(node) = graph.get_mut(node_uri) {
-                            node.latest_version = latest;
-                        }
+        for (node_uris, versions_result) in results {
+            if let Ok(versions) = versions_result {
+                // Find latest non-deleted version.
+                let latest = versions
+                    .iter()
+                    .rev()
+                    .find(|(m, _)| !matches!(m.content_type, ContentType::Deleted))
+                    .map(|(m, _)| m.version);
+                for node_uri in &node_uris {
+                    if let Some(node) = graph.get_mut(node_uri) {
+                        node.latest_version = latest;
                     }
                 }
             }
