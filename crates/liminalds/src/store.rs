@@ -744,18 +744,18 @@ impl LiminalDS {
     }
 }
 
-/// Resolve a parent URI against multiple stores, returning the best match.
+/// Resolve a URI against multiple stores via [`LdsUri::resolve_best`],
+/// returning the best match (longest prefix).
 ///
-/// For each store, tries `resolve_read_target` against its layers. Among
-/// successes, picks the one with the longest prefix match (most specific).
-/// Returns `Some((store_idx, name, version))` or `None` if no store matches.
+/// Returns `Ok(Some((store_idx, name, version)))` on success, `Ok(None)` if
+/// no store matches, or `Err` if the URI cannot be parsed or is not absolute.
 fn resolve_uri_multi_store(
     uri: &str,
     stores: &[&LiminalDS],
-) -> Option<(usize, String, Option<LdsTimestamp>)> {
-    let parsed = LdsUri::parse(uri).ok()?;
+) -> Result<Option<(usize, String, Option<LdsTimestamp>)>, LiminalDsError> {
+    let parsed = LdsUri::parse(uri)?;
     if !parsed.is_absolute() {
-        return None;
+        return Ok(None);
     }
 
     let mut best: Option<(usize, usize, String, Option<LdsTimestamp>)> = None; // (prefix_len, store_idx, name, version)
@@ -769,7 +769,7 @@ fn resolve_uri_multi_store(
         }
     }
 
-    best.map(|(_, store_idx, name, version)| (store_idx, name, version))
+    Ok(best.map(|(_, store_idx, name, version)| (store_idx, name, version)))
 }
 
 /// Extract parent URIs from metadata's `user_metadata["parents"]` field.
@@ -801,6 +801,16 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 ///   populate `latest_version`. **Warning:** this incurs one extra S3
 ///   `list_versions` call per unique item in the graph.
 /// - `concurrency` — cap on in-flight S3 operations per store. Defaults to 64.
+///   Must be >= 1.
+///
+/// # Errors
+///
+/// Returns an error if the seed URI is invalid, unversioned, or doesn't match
+/// any store. Parent URIs that fail to parse or don't match any store are
+/// silently skipped — they remain in the node's `parents` list but no graph
+/// node is created for them. This is by design: lineage graphs may reference
+/// items in stores that are not provided, and callers can detect these gaps
+/// by checking whether a parent URI appears as a key in the returned map.
 pub async fn get_lineage(
     stores: &[&LiminalDS],
     uri: &str,
@@ -808,9 +818,18 @@ pub async fn get_lineage(
     check_fresh: bool,
     concurrency: Option<usize>,
 ) -> Result<HashMap<String, LineageNode>, LiminalDsError> {
+    if let Some(c) = concurrency {
+        if c == 0 {
+            return Err(LiminalDsError::InvalidLdsUri {
+                value: "concurrency".to_string(),
+                reason: "concurrency must be >= 1, got 0".to_string(),
+            });
+        }
+    }
+
     // 1. Resolve seed URI.
-    let (store_idx, seed_name, seed_version) =
-        resolve_uri_multi_store(uri, stores).ok_or_else(|| LiminalDsError::ReadLayerMismatch {
+    let (store_idx, seed_name, seed_version) = resolve_uri_multi_store(uri, stores)?
+        .ok_or_else(|| LiminalDsError::ReadLayerMismatch {
             uri: uri.to_string(),
         })?;
     let seed_version = seed_version.ok_or_else(|| LiminalDsError::InvalidLdsUri {
@@ -863,13 +882,14 @@ pub async fn get_lineage(
             if graph.contains_key(parent_uri) {
                 continue;
             }
-            if let Some((si, name, version)) = resolve_uri_multi_store(parent_uri, stores) {
+            if let Ok(Some((si, name, version))) = resolve_uri_multi_store(parent_uri, stores) {
                 by_store
                     .entry(si)
                     .or_default()
                     .push((parent_uri.clone(), name, version));
             }
-            // If no store matches, skip this parent URI.
+            // Parse failures and unmatched URIs are skipped — the parent URI
+            // remains in the node's `parents` list but no graph node is created.
         }
 
         // Fetch metadata from all stores concurrently.
