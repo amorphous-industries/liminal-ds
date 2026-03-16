@@ -386,25 +386,33 @@ fn py_to_recordbatch(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Record
             ))?
     };
 
-    // Allocate empty FFI stream, let pyarrow fill it via _export_to_c
-    let ffi_stream = Box::new(FFI_ArrowArrayStream::empty());
-    let stream_ptr = Box::into_raw(ffi_stream);
+    // Allocate FFI stream on the heap; use a guard so the Box is reclaimed
+    // even if _export_to_c fails (avoids a leak flagged in review).
+    let mut ffi_stream = Box::new(FFI_ArrowArrayStream::empty());
+    let stream_ptr = &mut *ffi_stream as *mut FFI_ArrowArrayStream;
     reader.call_method1("_export_to_c", (stream_ptr as usize,))?;
 
-    // Consume the stream into a Rust RecordBatch
-    let arrow_reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }
+    // Consume the stream into a Rust RecordBatch.
+    // ArrowArrayStreamReader takes ownership of the stream contents (not the Box).
+    let arrow_reader = ArrowArrayStreamReader::try_new(*ffi_stream)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    // Cache the stream-level schema — it carries custom metadata (e.g. pandas
+    // index info) that individual batches produced by the iterator do not.
     let schema = arrow_reader.schema();
+
     let batches: Vec<RecordBatch> = arrow_reader
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
-    if batches.len() == 1 {
-        Ok(batches.into_iter().next().unwrap())
-    } else {
-        arrow::compute::concat_batches(&schema, &batches)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(schema));
     }
+
+    // Re-attach stream-level schema (with metadata) via concat_batches,
+    // since iterator-produced batches lose top-level schema metadata.
+    arrow::compute::concat_batches(&schema, &batches)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
