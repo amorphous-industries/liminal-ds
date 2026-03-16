@@ -305,6 +305,19 @@ fn py_user_metadata_to_json(
     }
 }
 
+/// Check if a Python object is a bytes-like type (bytes, bytearray, memoryview).
+///
+/// We cannot use `data.extract::<Vec<u8>>()` because PyO3 will happily extract
+/// a `list[int]` as `Vec<u8>`, which is not what we want for auto-serialization
+/// dispatch.
+fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
+    data.is_instance_of::<PyBytes>()
+        || data
+            .get_type()
+            .name()
+            .is_ok_and(|n| n == "bytearray" || n == "memoryview")
+}
+
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes via pyarrow.ipc.
 fn py_arrow_to_feather_bytes(
     py: Python<'_>,
@@ -545,43 +558,113 @@ impl PyLiminalDS {
 
     /// Store `data` under `name`. Returns a metadata dict.
     ///
+    /// `data` can be a bytes-like object (`bytes`, `bytearray`, `memoryview`)
+    /// for any content type, or a native Python object that will be
+    /// auto-serialized based on `content_type`:
+    ///
+    /// - `"binary"` — `data` must be bytes-like
+    /// - `"json"` — bytes-like stored directly; any other object is serialized
+    ///   via `json.dumps` (same path as `put_json`)
+    /// - `"feather"` — bytes-like stored directly; a pyarrow RecordBatch/Table
+    ///   is serialized via Feather; a pandas DataFrame is first converted to
+    ///   a pyarrow Table (same path as `put_dataframe`)
+    ///
     /// `name` may be a bare item name or an unversioned `lds://` URI
     /// matching the store's write layer.
-    #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None))]
+    #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None, compression="lz4"))]
     fn put<'py>(
         &self,
         py: Python<'py>,
         name: String,
-        data: Vec<u8>,
+        data: &Bound<'py, PyAny>,
         content_type: String,
         user_metadata: Option<&Bound<'py, PyAny>>,
         mime_type: Option<String>,
+        compression: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-
-        let ct = match content_type.as_str() {
-            "binary" => ContentType::Binary {
-                mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
-            },
-            "json" => ContentType::Json,
-            "feather" => ContentType::Feather {
-                compression: FeatherCompression::default(),
-            },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "Unknown content type: '{other}'"
-                )))
-            }
-        };
-
         let user_meta = py_user_metadata_to_json(py, user_metadata)?;
-        let data = Bytes::from(data);
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
-            let wl = get_write_layer(&inner)?;
-            Python::attach(|py| metadata_to_dict(py, meta, wl))
-        })
+        match content_type.as_str() {
+            "binary" => {
+                let raw: Vec<u8> = data.extract().map_err(|_| {
+                    PyValueError::new_err("put() with content_type='binary' requires bytes-like data (bytes, bytearray, or memoryview)")
+                })?;
+                let ct = ContentType::Binary {
+                    mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+                };
+                let data = Bytes::from(raw);
+                pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                    let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+                    let wl = get_write_layer(&inner)?;
+                    Python::attach(|py| metadata_to_dict(py, meta, wl))
+                })
+            }
+            "json" => {
+                if is_bytes_like(data) {
+                    // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
+                    let raw: Vec<u8> = data.extract()?;
+                    let ct = ContentType::Json;
+                    let data = Bytes::from(raw);
+                    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                        let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+                        let wl = get_write_layer(&inner)?;
+                        Python::attach(|py| metadata_to_dict(py, meta, wl))
+                    })
+                } else {
+                    // Python object → json.dumps → serde_json::Value (same as put_json)
+                    let json_mod = py.import("json")?;
+                    let json_str: String = json_mod.call_method1("dumps", (data,))?.extract()?;
+                    let value: serde_json::Value = serde_json::from_str(&json_str)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                        let meta = inner.put_json(&name, &value, user_meta).await.map_err(map_err)?;
+                        let wl = get_write_layer(&inner)?;
+                        Python::attach(|py| metadata_to_dict(py, meta, wl))
+                    })
+                }
+            }
+            "feather" => {
+                let comp = parse_compression(compression)?;
+                if is_bytes_like(data) {
+                    // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
+                    let raw: Vec<u8> = data.extract()?;
+                    let ct = ContentType::Feather { compression: comp };
+                    let data = Bytes::from(raw);
+                    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                        let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+                        let wl = get_write_layer(&inner)?;
+                        Python::attach(|py| metadata_to_dict(py, meta, wl))
+                    })
+                } else {
+                    // Check if it's a pandas DataFrame — convert to pyarrow Table first
+                    let arrow_data = if py.import("pandas").is_ok()
+                        && data.is_instance(
+                            &py.import("pandas")?.getattr("DataFrame")?,
+                        )?
+                    {
+                        let pa = lazy_import(py, "pyarrow", "put")?;
+                        let kwargs = PyDict::new(py);
+                        kwargs.set_item("preserve_index", false)?;
+                        pa.getattr("Table")?
+                            .call_method("from_pandas", (data,), Some(&kwargs))?
+                    } else {
+                        data.clone()
+                    };
+                    let feather_bytes = py_arrow_to_feather_bytes(py, &arrow_data, comp)?;
+                    let ct = ContentType::Feather { compression: comp };
+                    let data = Bytes::from(feather_bytes);
+                    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                        let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+                        let wl = get_write_layer(&inner)?;
+                        Python::attach(|py| metadata_to_dict(py, meta, wl))
+                    })
+                }
+            }
+            other => Err(PyValueError::new_err(format!(
+                "Unknown content type: '{other}'"
+            ))),
+        }
     }
 
     /// Store a pyarrow RecordBatch or Table under `name`. Returns a metadata dict.
@@ -623,7 +706,14 @@ impl PyLiminalDS {
     }
 
     /// Retrieve `name`, optionally at a specific `version` (LDS string or datetime).
-    /// Returns `(bytes, metadata_dict)`.
+    /// Returns `(data, metadata_dict)`.
+    ///
+    /// The returned `data` is automatically deserialized based on the stored
+    /// `content_type`:
+    ///
+    /// - `json` → Python object (dict, list, etc.)
+    /// - `feather` → `pyarrow.RecordBatch`
+    /// - `binary` → `bytes`
     ///
     /// `name` may be a bare item name or an `lds://` URI.
     #[pyo3(signature = (name, version=None))]
@@ -646,11 +736,35 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
+            // Deserialize outside the GIL based on content_type (same as batch_get_auto)
+            let parsed = match &meta.content_type {
+                ContentType::Json => {
+                    let value: serde_json::Value = serde_json::from_slice(&data)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    ParsedItem::Json(value)
+                }
+                ContentType::Feather { .. } => {
+                    let batch = liminalds_core::feather::decode(&data)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    ParsedItem::Feather(batch)
+                }
+                ContentType::Binary { .. } => ParsedItem::Binary(data),
+                ContentType::Deleted => {
+                    return Err(PyKeyError::new_err(format!(
+                        "Item not found: '{name}'"
+                    )));
+                }
+            };
+
             let layer = get_layer(&inner, layer_idx)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let py_bytes: Bound<'_, PyAny> = PyBytes::new(py, &data).into_any();
+                let py_data = match parsed {
+                    ParsedItem::Json(value) => serde_value_to_py(py, value)?,
+                    ParsedItem::Feather(batch) => recordbatch_to_py(py, batch)?,
+                    ParsedItem::Binary(data) => PyBytes::new(py, &data).into_any(),
+                };
                 let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
-                Ok(PyTuple::new(py, [py_bytes, py_meta])?.into_any().unbind())
+                Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
             })
         })
     }

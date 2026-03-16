@@ -58,7 +58,7 @@ class TestDirectInstantiation:
         meta = await store.put("sync/test", b'{"ok": true}', "json")
         assert meta["name"] == "sync/test"
         data, meta2 = await store.get("sync/test")
-        assert data == b'{"ok": true}'
+        assert data == {"ok": True}
         assert meta2["version"] == meta["version"]
 
 
@@ -89,7 +89,7 @@ class TestPutGet:
         assert meta["content_type"]["type"] == "json"
 
         data, _ = await store.get("data/record")
-        assert data == b'{"key": "value"}'
+        assert data == {"key": "value"}
 
     async def test_put_with_user_metadata(self, store):
         user_meta = {"author": "test", "priority": 1, "tags": ["a", "b"]}
@@ -476,6 +476,92 @@ class TestBinaryMethods:
             "typed/bin_meta", b"data", "binary", user_metadata={"source": "test"}
         )
         assert meta["user_metadata"] == {"source": "test"}
+
+
+# ---------------------------------------------------------------------------
+# put() with Python objects (auto-serialization)
+# ---------------------------------------------------------------------------
+
+
+class TestPutAutoSerialization:
+    async def test_put_json_object(self, store):
+        """put() with content_type='json' and a Python dict auto-serializes."""
+        obj = {"temp": 23.5, "tags": ["a", "b"]}
+        meta = await store.put("auto/json_dict", obj, "json")
+        assert meta["content_type"]["type"] == "json"
+
+        data, _ = await store.get("auto/json_dict")
+        assert data == obj
+
+    async def test_put_json_list(self, store):
+        """put() with content_type='json' and a Python list auto-serializes."""
+        obj = [1, 2, 3]
+        meta = await store.put("auto/json_list", obj, "json")
+        assert meta["content_type"]["type"] == "json"
+
+        data, _ = await store.get("auto/json_list")
+        assert data == obj
+
+    async def test_put_json_bytes_passthrough(self, store):
+        """put() with content_type='json' and bytes stores directly (backwards compat)."""
+        meta = await store.put("auto/json_bytes", b'{"raw": true}', "json")
+        assert meta["content_type"]["type"] == "json"
+
+        data, _ = await store.get("auto/json_bytes")
+        assert data == {"raw": True}
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+    async def test_put_feather_recordbatch(self, store):
+        """put() with content_type='feather' and a RecordBatch auto-serializes."""
+        batch = pa.record_batch({"x": [1, 2, 3], "y": [4.0, 5.0, 6.0]})
+        meta = await store.put("auto/feather_rb", batch, "feather")
+        assert meta["content_type"]["type"] == "feather"
+
+        got_batch, _ = await store.get("auto/feather_rb")
+        assert got_batch.num_rows == 3
+        assert got_batch.column_names == ["x", "y"]
+
+    @pytest.mark.skipif(not HAS_PYARROW or not HAS_PANDAS, reason="pyarrow/pandas not installed")
+    async def test_put_feather_dataframe(self, store):
+        """put() with content_type='feather' and a DataFrame auto-serializes."""
+        df = pd.DataFrame({"a": [10, 20], "b": [0.1, 0.2]})
+        meta = await store.put("auto/feather_df", df, "feather")
+        assert meta["content_type"]["type"] == "feather"
+
+        got_batch, _ = await store.get("auto/feather_df")
+        assert got_batch.num_rows == 2
+
+    async def test_put_binary_requires_bytes(self, store):
+        """put() with content_type='binary' rejects non-bytes data."""
+        with pytest.raises((TypeError, ValueError)):
+            await store.put("auto/bad_binary", {"not": "bytes"}, "binary")
+
+
+# ---------------------------------------------------------------------------
+# get() auto-deserialization
+# ---------------------------------------------------------------------------
+
+
+class TestGetAutoDeserialization:
+    async def test_get_binary_returns_bytes(self, store):
+        await store.put("deser/bin", b"\x00\x01\x02", "binary")
+        data, meta = await store.get("deser/bin")
+        assert isinstance(data, bytes)
+        assert data == b"\x00\x01\x02"
+
+    async def test_get_json_returns_object(self, store):
+        await store.put_json("deser/json", {"key": "value"})
+        data, meta = await store.get("deser/json")
+        assert data == {"key": "value"}
+        assert isinstance(data, dict)
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
+    async def test_get_feather_returns_recordbatch(self, store):
+        batch = pa.record_batch({"x": [1, 2, 3]})
+        await store.put_feather("deser/feather", batch)
+        data, meta = await store.get("deser/feather")
+        assert data.num_rows == 3
+        assert data.column_names == ["x"]
 
 
 # ---------------------------------------------------------------------------
