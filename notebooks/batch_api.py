@@ -402,7 +402,7 @@ print("=" * 50)
 # %% [markdown]
 # ## Section 3 — Mixed-Type Batch Demo
 #
-# `batch_get_auto` fetches items concurrently and deserializes each one
+# `batch_get` fetches items concurrently and deserializes each one
 # based on its stored `content_type`:
 #
 # | `content_type` | Python type |
@@ -439,14 +439,14 @@ n_arrow = sum(1 for t in mixed_expected_types if t is pa.RecordBatch)
 print(f"Mixed batch: {len(mixed_uris)} items ({n_json} JSON + {n_arrow} Arrow)")
 
 # %% [markdown]
-# ### Fetch with `batch_get_auto`
+# ### Fetch with `batch_get`
 
 # %%
 t0 = time.perf_counter()
-mixed_results = await store.batch_get_auto(mixed_uris)
+mixed_results = await store.batch_get(mixed_uris)
 mixed_elapsed = time.perf_counter() - t0
 
-print(f"batch_get_auto ({len(mixed_uris)} items): {mixed_elapsed:.3f}s")
+print(f"batch_get ({len(mixed_uris)} items): {mixed_elapsed:.3f}s")
 
 # %% [markdown]
 # ### Verify types and correctness
