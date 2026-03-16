@@ -305,6 +305,19 @@ fn py_user_metadata_to_json(
     }
 }
 
+/// Check if a Python object is a bytes-like type (bytes, bytearray, memoryview).
+///
+/// We cannot use `data.extract::<Vec<u8>>()` because PyO3 will happily extract
+/// a `list[int]` as `Vec<u8>`, which is not what we want for auto-serialization
+/// dispatch.
+fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
+    data.is_instance_of::<PyBytes>()
+        || data
+            .get_type()
+            .name()
+            .is_ok_and(|n| n == "bytearray" || n == "memoryview")
+}
+
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes via pyarrow.ipc.
 fn py_arrow_to_feather_bytes(
     py: Python<'_>,
@@ -588,8 +601,9 @@ impl PyLiminalDS {
                 })
             }
             "json" => {
-                if let Ok(raw) = data.extract::<Vec<u8>>() {
+                if is_bytes_like(data) {
                     // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
+                    let raw: Vec<u8> = data.extract()?;
                     let ct = ContentType::Json;
                     let data = Bytes::from(raw);
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -612,8 +626,9 @@ impl PyLiminalDS {
             }
             "feather" => {
                 let comp = parse_compression(compression)?;
-                if let Ok(raw) = data.extract::<Vec<u8>>() {
+                if is_bytes_like(data) {
                     // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
+                    let raw: Vec<u8> = data.extract()?;
                     let ct = ContentType::Feather { compression: comp };
                     let data = Bytes::from(raw);
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
