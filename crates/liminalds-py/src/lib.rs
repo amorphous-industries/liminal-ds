@@ -1672,6 +1672,103 @@ impl PyLdsUri {
 }
 
 // ---------------------------------------------------------------------------
+// get_lineage — free function
+// ---------------------------------------------------------------------------
+
+/// Walk the parent chain from ``uri`` and return a lineage graph.
+///
+/// Performs BFS traversal starting from ``uri``, fetching only metadata
+/// (no data blobs) at each level. All S3 operations run concurrently
+/// with the GIL released.
+///
+/// Parameters
+/// ----------
+/// stores : list[LiminalDS]
+///     Stores to resolve URIs against (matched by longest prefix).
+/// uri : str
+///     Absolute, versioned ``lds://`` URI to start from.
+/// depth : int | None
+///     Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
+/// check_fresh : bool
+///     When ``True``, calls ``list_versions`` per unique item to populate
+///     ``latest_version``. **Warning:** incurs one extra S3 call per
+///     unique item in the graph.
+/// concurrency : int | None
+///     Cap on in-flight S3 operations per store. Defaults to 64.
+///
+/// Returns
+/// -------
+/// dict[str, dict]
+///     Keyed by URI string. Each value has ``"metadata"``, ``"parents"``,
+///     ``"children"``, and ``"latest_version"`` fields.
+#[pyfunction]
+#[pyo3(signature = (stores, uri, *, depth=None, check_fresh=false, concurrency=None))]
+fn get_lineage<'py>(
+    py: Python<'py>,
+    stores: Vec<Bound<'py, PyLiminalDS>>,
+    uri: String,
+    depth: Option<usize>,
+    check_fresh: bool,
+    concurrency: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(c) = concurrency {
+        if c == 0 {
+            return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+        }
+    }
+
+    // GIL held: extract Arc<LiminalDS> from each PyLiminalDS.
+    let arcs: Vec<Arc<LiminalDS>> = stores.iter().map(|s| s.borrow().inner.clone()).collect();
+
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        // Build references slice for the core function.
+        let refs: Vec<&LiminalDS> = arcs.iter().map(|a| a.as_ref()).collect();
+
+        let graph = liminalds_core::get_lineage(&refs, &uri, depth, check_fresh, concurrency)
+            .await
+            .map_err(map_err)?;
+
+        // Re-acquire GIL and convert to Python dict.
+        Python::attach(|py| {
+            let outer = PyDict::new(py);
+
+            for (uri_key, node) in &graph {
+                let entry = PyDict::new(py);
+
+                // metadata dict
+                let store = arcs.get(node.store_idx).ok_or_else(|| {
+                    PyRuntimeError::new_err(format!(
+                        "invalid store_idx {} for URI '{}'",
+                        node.store_idx, uri_key
+                    ))
+                })?;
+                let layer = get_layer(store, node.layer_idx)?;
+                let meta_dict = metadata_to_dict(py, node.metadata.clone(), layer)?;
+                entry.set_item("metadata", meta_dict.into_bound(py))?;
+
+                // parents list
+                let parents = PyList::new(py, &node.parents)?;
+                entry.set_item("parents", parents)?;
+
+                // children list
+                let children = PyList::new(py, &node.children)?;
+                entry.set_item("children", children)?;
+
+                // latest_version
+                match &node.latest_version {
+                    Some(v) => entry.set_item("latest_version", v.to_string())?,
+                    None => entry.set_item("latest_version", py.None())?,
+                }
+
+                outer.set_item(uri_key, entry)?;
+            }
+
+            Ok(outer.into_any().unbind())
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
@@ -1683,5 +1780,6 @@ fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     m.add_function(wrap_pyfunction!(_resolve_uri, m)?)?;
+    m.add_function(wrap_pyfunction!(get_lineage, m)?)?;
     Ok(())
 }

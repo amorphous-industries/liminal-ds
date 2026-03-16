@@ -415,6 +415,39 @@ def datetime_to_lds(dt: datetime.datetime) -> str:
     """Convert a timezone-aware ``datetime.datetime`` to a LDS timestamp string."""
     ...
 
+async def get_lineage(
+    stores: list[LiminalDS],
+    uri: str,
+    *,
+    depth: int | None = None,
+    check_fresh: bool = False,
+    concurrency: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Walk the parent chain from *uri* and return a lineage graph.
+
+    Parameters
+    ----------
+    stores:
+        Stores to resolve URIs against (matched by longest prefix).
+    uri:
+        Absolute, versioned ``lds://`` URI to start from.
+    depth:
+        Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
+    check_fresh:
+        When ``True``, calls ``list_versions`` per unique item to populate
+        ``latest_version``. **Warning:** incurs one extra S3 call per unique
+        item in the graph.
+    concurrency:
+        Cap on in-flight S3 operations per store. Defaults to 64.
+
+    Returns
+    -------
+    dict[str, LineageNode]
+        Keyed by URI string. Each value has ``"metadata"``, ``"parents"``,
+        ``"children"``, and ``"latest_version"`` fields.
+    """
+    ...
+
 def _resolve_uri(uri: str, layer_roots: list[str]) -> tuple[str, str | None]:
     """Resolve a URI string against a list of S3 layer root URLs.
 
