@@ -315,6 +315,23 @@ class TestDataFrame:
         result, _ = await store.get_dataframe("pandas/zstd")
         pd.testing.assert_frame_equal(result, df)
 
+    async def test_put_get_multi_chunk_table(self, store):
+        """Multi-chunk pyarrow Table round-trips without combine_chunks()."""
+        df = pd.DataFrame(
+            {"a": [1, 2, 3, 4], "b": ["w", "x", "y", "z"]},
+            index=pd.Index([10, 20, 30, 40], name="id"),
+        )
+        # Build a chunked Table (2 chunks of 2 rows each)
+        table = pa.Table.from_pandas(df, preserve_index=True)
+        chunk1 = table.slice(0, 2)
+        chunk2 = table.slice(2, 2)
+        chunked = pa.concat_tables([chunk1, chunk2])
+        assert chunked.column("a").num_chunks == 2  # sanity: actually chunked
+
+        await store.put_feather("pandas/chunked", chunked)
+        result, _ = await store.get_dataframe("pandas/chunked")
+        pd.testing.assert_frame_equal(result, df)
+
 
 # ---------------------------------------------------------------------------
 # JSON methods: store.put_json() / store.get_json()
