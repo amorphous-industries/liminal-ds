@@ -162,6 +162,28 @@ impl LdsUri {
         }
     }
 
+    /// Resolve an absolute URI against a slice of layers, returning the
+    /// longest-prefix match.
+    ///
+    /// Returns `Some((prefix_len, bare_name))` for the best matching layer,
+    /// or `None` if no layer matches this URI's bucket/prefix.
+    pub fn resolve_best(&self, layers: &[Layer]) -> Option<(usize, String)> {
+        if !self.is_absolute() {
+            return None;
+        }
+        let mut best: Option<(usize, String)> = None;
+        for layer in layers {
+            let resolved = self.clone().resolve(layer);
+            if let Some(prefix) = &resolved.prefix {
+                let prefix_len = prefix.len();
+                if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
+                    best = Some((prefix_len, resolved.name));
+                }
+            }
+        }
+        best
+    }
+
     /// True if this URI specifies a version.
     pub fn is_versioned(&self) -> bool {
         self.version.is_some()
