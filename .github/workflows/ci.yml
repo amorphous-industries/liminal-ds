@@ -53,6 +53,7 @@ jobs:
         run: maturin build --profile ci
 
       - name: Show sccache stats
+        if: always()
         run: sccache --show-stats
 
       - name: Upload wheel
@@ -187,6 +188,7 @@ jobs:
         run: make integration-test
 
       - name: Show sccache stats
+        if: always()
         run: sccache --show-stats
 
   # ---------------------------------------------------------------------------
@@ -331,6 +333,7 @@ jobs:
           fi
 
       - name: Show sccache stats
+        if: always()
         run: sccache --show-stats
 
   # ---------------------------------------------------------------------------
@@ -435,4 +438,5 @@ jobs:
           fi
 
       - name: Show sccache stats
+        if: always()
         run: sccache --show-stats

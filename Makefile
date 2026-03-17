@@ -39,7 +39,7 @@ python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
 
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
-	cargo test -p liminalds -- --ignored
+	cargo test -p liminalds --tests -- --ignored
 	cd $(PYTHON_DIR) && python -m pytest tests/test_integration.py -v -n auto
 
 notebook-test: ## Execute notebooks via jupytext
