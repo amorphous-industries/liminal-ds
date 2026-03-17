@@ -212,7 +212,7 @@ impl LdsUri {
 
 /// Reject non-`lds://` URI schemes. Returns `Ok(())` for bare names (no `://`)
 /// and for `lds://` URIs.
-fn reject_non_lds_scheme(input: &str) -> Result<(), LiminalDsError> {
+pub(crate) fn reject_non_lds_scheme(input: &str) -> Result<(), LiminalDsError> {
     if let Some(pos) = input.find("://") {
         if &input[..pos] != "lds" {
             return Err(LiminalDsError::InvalidUriScheme {

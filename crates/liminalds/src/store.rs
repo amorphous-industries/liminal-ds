@@ -15,7 +15,7 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
-use crate::uri::{resolve_read_target, validate_write_target, LdsUri};
+use crate::uri::{reject_non_lds_scheme, resolve_read_target, validate_write_target, LdsUri};
 
 /// A node in a lineage graph returned by [`get_lineage`].
 #[derive(Debug, Clone)]
@@ -841,16 +841,28 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Result of resolving the seed input for `get_lineage`.
+struct ResolvedSeed {
+    store_idx: usize,
+    name: String,
+    version: Option<LdsTimestamp>,
+    /// Pre-fetched metadata when the seed was a bare name (avoids a second
+    /// `get_metadata` call). `None` for absolute URIs.
+    prefetched: Option<(SystemMetadata, usize)>,
+}
+
 /// Resolve the seed input for `get_lineage`.
 ///
 /// If `input` is an absolute `lds://` URI, delegates to `resolve_uri_multi_store`.
 /// If it is a bare item name, tries `get_metadata(name, version)` on each store
-/// in order and returns the first hit.
+/// in order and returns the first hit (including the fetched metadata so the
+/// caller can skip the redundant lookup).
 async fn resolve_seed(
     input: &str,
     version: Option<&LdsTimestamp>,
     stores: &[&LiminalDS],
-) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<ResolvedSeed, LiminalDsError> {
+    reject_non_lds_scheme(input)?;
     let parsed = LdsUri::parse(input)?;
 
     if parsed.is_absolute() {
@@ -863,7 +875,12 @@ async fn resolve_seed(
             });
         }
         let effective_version = uri_version.or_else(|| version.copied());
-        Ok((store_idx, name, effective_version))
+        Ok(ResolvedSeed {
+            store_idx,
+            name,
+            version: effective_version,
+            prefetched: None,
+        })
     } else {
         // Bare name — try each store in order, return first match.
         let name = parsed.name;
@@ -878,7 +895,14 @@ async fn resolve_seed(
 
         for (store_idx, store) in stores.iter().enumerate() {
             match store.get_metadata(&name, v_ref).await {
-                Ok(_) => return Ok((store_idx, name, effective_version)),
+                Ok(result) => {
+                    return Ok(ResolvedSeed {
+                        store_idx,
+                        name,
+                        version: effective_version,
+                        prefetched: Some(result),
+                    });
+                }
                 Err(LiminalDsError::ItemNotFound { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -938,14 +962,19 @@ pub async fn get_lineage(
     }
 
     // 1. Resolve seed: absolute URI or bare name.
-    let (store_idx, seed_name, seed_version) =
-        resolve_seed(name, version, stores).await?;
-    let seed_version = seed_version.as_ref();
+    let resolved = resolve_seed(name, version, stores).await?;
+    let store_idx = resolved.store_idx;
 
-    // 2. Fetch seed metadata.
-    let (seed_meta, seed_layer_idx) = stores[store_idx]
-        .get_metadata(&seed_name, seed_version)
-        .await?;
+    // 2. Fetch seed metadata (reuse prefetched result for bare names).
+    let (seed_meta, seed_layer_idx) = match resolved.prefetched {
+        Some(result) => result,
+        None => {
+            let v = resolved.version.as_ref();
+            stores[store_idx]
+                .get_metadata(&resolved.name, v)
+                .await?
+        }
+    };
 
     // 3. Construct canonical URI for seed.
     let seed_layer = stores[store_idx]
