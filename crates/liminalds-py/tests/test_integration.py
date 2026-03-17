@@ -743,6 +743,7 @@ class TestLineage:
         assert graph[parent_meta["uri"]]["parents"] == []
         # latest_version is None when check_fresh is False (default)
         assert graph[child_meta["uri"]]["latest_version"] is None
+        assert_all_uris_versioned(graph)
 
     async def test_get_lineage_depth_limit(self, store):
         grandparent = await store.put("level/0", b"gp", "binary")
@@ -768,6 +769,7 @@ class TestLineage:
         # depth=None: full ancestry
         full_graph = await get_lineage([store], child["uri"])
         assert grandparent["uri"] in full_graph
+        assert_all_uris_versioned(full_graph)
 
     async def test_get_lineage_multiple_parents(self, store):
         p1 = await store.put("input/a", b"a", "binary")
@@ -783,6 +785,7 @@ class TestLineage:
         assert set(graph[child["uri"]]["parents"]) == {p1["uri"], p2["uri"]}
         assert graph[p1["uri"]]["children"] == [child["uri"]]
         assert graph[p2["uri"]]["children"] == [child["uri"]]
+        assert_all_uris_versioned(graph)
 
     async def test_check_fresh_no_staleness(self, store):
         parent = await store.put("stable/input", b"data", "binary")
@@ -797,6 +800,7 @@ class TestLineage:
         # Parent is fresh: version == latest_version
         node = graph[parent["uri"]]
         assert node["latest_version"] == parent["version"]
+        assert_all_uris_versioned(graph)
 
     async def test_check_fresh_detects_updated_parent(self, store):
         parent_v1 = await store.put("changing/input", b"v1", "binary")
@@ -862,6 +866,7 @@ class TestLineage:
         assert parent["uri"] in graph
         assert graph[child["uri"]]["parents"] == [parent["uri"]]
         assert graph[parent["uri"]]["children"] == [child["uri"]]
+        assert_all_uris_versioned(graph)
 
     async def test_get_lineage_null_user_metadata(self, store):
         """Items with no user_metadata (None in the dict) must not crash."""
@@ -926,6 +931,83 @@ class TestLineage:
         graph2 = await get_lineage([store_long, store_short], child["uri"])
         assert parent["uri"] in graph2
         assert child["uri"] in graph2
+
+
+# ---------------------------------------------------------------------------
+# Parent URI validation
+# ---------------------------------------------------------------------------
+
+
+def assert_all_uris_versioned(graph):
+    """Every key, parent, and child URI must be absolute + versioned."""
+    for uri_key, node in graph.items():
+        parsed = liminalds.LdsUri.parse(uri_key)
+        assert parsed.is_absolute, f"graph key not absolute: {uri_key}"
+        assert parsed.is_versioned, f"graph key not versioned: {uri_key}"
+        for p in node["parents"]:
+            pp = liminalds.LdsUri.parse(p)
+            assert pp.is_absolute, f"parent not absolute: {p}"
+            assert pp.is_versioned, f"parent not versioned: {p}"
+        for c in node["children"]:
+            cp = liminalds.LdsUri.parse(c)
+            assert cp.is_absolute, f"child not absolute: {c}"
+            assert cp.is_versioned, f"child not versioned: {c}"
+
+
+class TestParentValidation:
+    async def test_put_rejects_unversioned_parent(self, store):
+        with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
+            await store.put(
+                "val/child",
+                b"data",
+                "binary",
+                user_metadata={"parents": ["lds://bucket/prefix/name"]},
+            )
+
+    async def test_put_rejects_relative_parent(self, store):
+        with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
+            await store.put(
+                "val/child",
+                b"data",
+                "binary",
+                user_metadata={"parents": ["name?version=LDS20260308.143022.518734Z"]},
+            )
+
+    async def test_put_rejects_non_string_parent(self, store):
+        with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
+            await store.put(
+                "val/child",
+                b"data",
+                "binary",
+                user_metadata={"parents": [42]},
+            )
+
+    async def test_put_rejects_parents_not_array(self, store):
+        with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
+            await store.put(
+                "val/child",
+                b"data",
+                "binary",
+                user_metadata={"parents": "not-an-array"},
+            )
+
+    async def test_put_accepts_empty_parents(self, store):
+        meta = await store.put(
+            "val/child",
+            b"data",
+            "binary",
+            user_metadata={"parents": []},
+        )
+        assert meta["name"] == "val/child"
+
+    async def test_put_accepts_null_parents(self, store):
+        meta = await store.put(
+            "val/child",
+            b"data",
+            "binary",
+            user_metadata={"parents": None},
+        )
+        assert meta["name"] == "val/child"
 
 
 # ---------------------------------------------------------------------------
