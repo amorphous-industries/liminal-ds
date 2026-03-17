@@ -1676,9 +1676,9 @@ impl PyLdsUri {
 // get_lineage — free function
 // ---------------------------------------------------------------------------
 
-/// Walk the parent chain from ``uri`` and return a lineage graph.
+/// Walk the parent chain from ``name`` and return a lineage graph.
 ///
-/// Performs BFS traversal starting from ``uri``, fetching only metadata
+/// Performs BFS traversal starting from ``name``, fetching only metadata
 /// (no data blobs) at each level. All S3 operations run concurrently
 /// with the GIL released.
 ///
@@ -1686,9 +1686,12 @@ impl PyLdsUri {
 /// ----------
 /// stores : list[LiminalDS]
 ///     Stores to resolve URIs against (matched by longest prefix).
-/// uri : str
-///     Absolute ``lds://`` URI to start from (versioned or unversioned;
-///     unversioned resolves to latest).
+/// name : str
+///     Item name (e.g. ``"features/extraction"``) or absolute ``lds://``
+///     URI. Bare names are resolved by trying each store in order.
+/// version : str | datetime | None
+///     Optional version to pin the seed lookup. Accepts an LDS timestamp
+///     string or a timezone-aware ``datetime``.
 /// depth : int | None
 ///     Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
 /// check_fresh : bool
@@ -1704,11 +1707,12 @@ impl PyLdsUri {
 ///     Keyed by URI string. Each value has ``"metadata"``, ``"parents"``,
 ///     ``"children"``, and ``"latest_version"`` fields.
 #[pyfunction]
-#[pyo3(signature = (stores, uri, *, depth=None, check_fresh=false, concurrency=None))]
+#[pyo3(signature = (stores, name, *, version=None, depth=None, check_fresh=false, concurrency=None))]
 fn get_lineage<'py>(
     py: Python<'py>,
     stores: Vec<Bound<'py, PyLiminalDS>>,
-    uri: String,
+    name: String,
+    version: Option<&Bound<'py, PyAny>>,
     depth: Option<usize>,
     check_fresh: bool,
     concurrency: Option<usize>,
@@ -1722,11 +1726,16 @@ fn get_lineage<'py>(
     // GIL held: extract Arc<LiminalDS> from each PyLiminalDS.
     let arcs: Vec<Arc<LiminalDS>> = stores.iter().map(|s| s.borrow().inner.clone()).collect();
 
+    let version_ts: Option<LdsTimestamp> = match version {
+        None => None,
+        Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+    };
+
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         // Build references slice for the core function.
         let refs: Vec<&LiminalDS> = arcs.iter().map(|a| a.as_ref()).collect();
 
-        let graph = liminalds_core::get_lineage(&refs, &uri, depth, check_fresh, concurrency)
+        let graph = liminalds_core::get_lineage(&refs, &name, version_ts.as_ref(), depth, check_fresh, concurrency)
             .await
             .map_err(map_err)?;
 

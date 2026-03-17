@@ -417,21 +417,25 @@ def datetime_to_lds(dt: datetime.datetime) -> str:
 
 async def get_lineage(
     stores: list[LiminalDS],
-    uri: str,
+    name: str,
     *,
+    version: str | datetime.datetime | None = None,
     depth: int | None = None,
     check_fresh: bool = False,
     concurrency: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Walk the parent chain from *uri* and return a lineage graph.
+    """Walk the parent chain from *name* and return a lineage graph.
 
     Parameters
     ----------
     stores:
         Stores to resolve URIs against (matched by longest prefix).
-    uri:
-        Absolute ``lds://`` URI to start from (versioned or unversioned;
-        unversioned resolves to latest).
+    name:
+        Item name (e.g. ``"features/extraction"``) or absolute ``lds://``
+        URI. Bare names are resolved by trying each store in order.
+    version:
+        Optional version to pin the seed lookup. Accepts an LDS timestamp
+        string or a timezone-aware ``datetime``.
     depth:
         Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
     check_fresh:
