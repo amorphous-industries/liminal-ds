@@ -841,9 +841,58 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Walk the parent chain from `uri` and return a lineage graph.
+/// Resolve the seed input for `get_lineage`.
 ///
-/// Performs a BFS traversal starting from `uri`, fetching only metadata
+/// If `input` is an absolute `lds://` URI, delegates to `resolve_uri_multi_store`.
+/// If it is a bare item name, tries `get_metadata(name, version)` on each store
+/// in order and returns the first hit.
+async fn resolve_seed(
+    input: &str,
+    version: Option<&LdsTimestamp>,
+    stores: &[&LiminalDS],
+) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
+    let parsed = LdsUri::parse(input)?;
+
+    if parsed.is_absolute() {
+        // Absolute URI path — use existing longest-prefix resolution.
+        let (store_idx, name, uri_version) = resolve_uri_multi_store(input, stores)?;
+        // Check for conflicting versions.
+        if uri_version.is_some() && version.is_some() {
+            return Err(LiminalDsError::ConflictingVersion {
+                uri: input.to_string(),
+            });
+        }
+        let effective_version = uri_version.or_else(|| version.copied());
+        Ok((store_idx, name, effective_version))
+    } else {
+        // Bare name — try each store in order, return first match.
+        let name = parsed.name;
+        // Check for conflicting versions (bare name with ?version= and explicit version param).
+        if parsed.version.is_some() && version.is_some() {
+            return Err(LiminalDsError::ConflictingVersion {
+                uri: input.to_string(),
+            });
+        }
+        let effective_version = parsed.version.or_else(|| version.copied());
+        let v_ref = effective_version.as_ref();
+
+        for (store_idx, store) in stores.iter().enumerate() {
+            match store.get_metadata(&name, v_ref).await {
+                Ok(_) => return Ok((store_idx, name, effective_version)),
+                Err(LiminalDsError::ItemNotFound { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(LiminalDsError::ItemNotFound {
+            name: name.to_string(),
+        })
+    }
+}
+
+/// Walk the parent chain from `name` and return a lineage graph.
+///
+/// Performs a BFS traversal starting from `name`, fetching only metadata
 /// (not data blobs) at each level. All S3 operations within a level run
 /// concurrently via [`LiminalDS::batch_get_metadata`], and different
 /// stores are fetched in parallel.
@@ -851,8 +900,13 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 /// # Parameters
 ///
 /// - `stores` — stores to resolve URIs against (matched by longest prefix).
-/// - `uri` — absolute `lds://` URI to start from (versioned or unversioned;
-///   unversioned resolves to latest).
+/// - `name` — item name or absolute `lds://` URI to start from. Bare names
+///   (e.g. `"features/extraction"`) are resolved by trying each store in
+///   order and using the first match. Absolute URIs are resolved via
+///   longest-prefix matching as before.
+/// - `version` — optional version to pin the seed lookup. If `name` is a
+///   versioned URI and `version` is also provided, returns
+///   `ConflictingVersion`.
 /// - `depth` — max hops to follow. `None` = full ancestry. `Some(0)` = seed only.
 /// - `check_fresh` — when `true`, calls `list_versions` per unique item to
 ///   populate `latest_version`. **Warning:** this incurs one extra S3
@@ -863,12 +917,13 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 /// # Errors
 ///
 /// Returns an error if any URI (seed or parent) is invalid or doesn't match
-/// any of the provided stores. An unversioned seed URI resolves to the latest
+/// any of the provided stores. An unversioned seed resolves to the latest
 /// version. All stores referenced by the lineage graph must be included in
 /// `stores`.
 pub async fn get_lineage(
     stores: &[&LiminalDS],
-    uri: &str,
+    name: &str,
+    version: Option<&LdsTimestamp>,
     depth: Option<usize>,
     check_fresh: bool,
     concurrency: Option<usize>,
@@ -882,8 +937,9 @@ pub async fn get_lineage(
         }
     }
 
-    // 1. Resolve seed URI.
-    let (store_idx, seed_name, seed_version) = resolve_uri_multi_store(uri, stores)?;
+    // 1. Resolve seed: absolute URI or bare name.
+    let (store_idx, seed_name, seed_version) =
+        resolve_seed(name, version, stores).await?;
     let seed_version = seed_version.as_ref();
 
     // 2. Fetch seed metadata.

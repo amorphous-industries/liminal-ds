@@ -885,6 +885,31 @@ class TestLineage:
         assert meta_v1["uri"] not in graph
         assert_all_uris_versioned(graph)
 
+    async def test_get_lineage_bare_name(self, store):
+        """Bare item name (no lds:// prefix) resolves to the item."""
+        parent = await store.put("bare/parent", b"p", "binary")
+        child = await store.put(
+            "bare/child",
+            b"c",
+            "binary",
+            user_metadata={"parents": parents_from(parent)},
+        )
+
+        # Use bare name instead of full URI.
+        graph = await get_lineage([store], "bare/child")
+        assert child["uri"] in graph
+        assert parent["uri"] in graph
+        assert_all_uris_versioned(graph)
+
+    async def test_get_lineage_bare_name_with_version(self, store):
+        """Bare name + explicit version kwarg pins to specific version."""
+        meta_v1 = await store.put("barever/item", b"v1", "binary")
+        meta_v2 = await store.put("barever/item", b"v2", "binary")
+
+        graph = await get_lineage([store], "barever/item", version=meta_v1["version"])
+        assert meta_v1["uri"] in graph
+        assert meta_v2["uri"] not in graph
+
     async def test_check_fresh_cross_store_same_item_name(self):
         """check_fresh must not confuse items with the same name in different stores."""
         store_a = await liminalds.LiminalDS.create([make_test_root()])
