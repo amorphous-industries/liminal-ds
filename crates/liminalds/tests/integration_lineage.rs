@@ -337,6 +337,24 @@ async fn test_put_accepts_no_parents_key() {
 
 #[tokio::test]
 #[ignore]
+async fn test_put_accepts_null_parents() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "parents": null }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "null parents should be accepted: {result:?}");
+}
+
+#[tokio::test]
+#[ignore]
 async fn test_put_accepts_null_user_metadata() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");

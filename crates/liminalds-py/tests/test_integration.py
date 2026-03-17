@@ -1000,6 +1000,15 @@ class TestParentValidation:
         )
         assert meta["name"] == "val/child"
 
+    async def test_put_accepts_null_parents(self, store):
+        meta = await store.put(
+            "val/child",
+            b"data",
+            "binary",
+            user_metadata={"parents": None},
+        )
+        assert meta["name"] == "val/child"
+
 
 # ---------------------------------------------------------------------------
 # batch_get_metadata
