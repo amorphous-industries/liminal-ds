@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use liminalds::{ContentType, LdsUri, LiminalDS};
+use liminalds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -196,4 +196,159 @@ async fn test_lineage_seed_only() {
     assert!(graph.contains_key(&uri_a));
     assert!(graph[&uri_a].parents.is_empty());
     assert!(graph[&uri_a].children.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Parent URI validation tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_put_rejects_unversioned_parent_uri() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "parents": ["lds://some-bucket/some-prefix/items/parent"] }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, LiminalDsError::InvalidParentUri { .. }),
+        "expected InvalidParentUri, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_rejects_relative_parent_uri() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "parents": ["items/parent?version=LDS20260308.143022.518734Z"] }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, LiminalDsError::InvalidParentUri { .. }),
+        "expected InvalidParentUri, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_rejects_non_string_parent() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "parents": [123] }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, LiminalDsError::InvalidParentUri { .. }),
+        "expected InvalidParentUri, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_rejects_parents_not_array() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "parents": "not-an-array" }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, LiminalDsError::InvalidParentUri { .. }),
+        "expected InvalidParentUri, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_accepts_valid_parent_uris() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({
+                "parents": [
+                    "lds://some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z",
+                    "lds://some-bucket/some-prefix/items/b?version=LDS20260308.143022.518735Z"
+                ]
+            }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "valid parent URIs should be accepted: {result:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_accepts_no_parents_key() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::json!({ "other": "stuff" }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "no parents key should be accepted: {result:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_accepts_null_user_metadata() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let result = store
+        .put(
+            "items/child",
+            Bytes::from_static(b"data"),
+            ContentType::Json,
+            serde_json::Value::Null,
+        )
+        .await;
+
+    assert!(result.is_ok(), "null user_metadata should be accepted: {result:?}");
 }

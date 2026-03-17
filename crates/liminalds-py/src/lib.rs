@@ -35,6 +35,7 @@ fn map_err(e: LiminalDsError) -> PyErr {
         LiminalDsError::ConflictingVersion { .. } => PyValueError::new_err(e.to_string()),
         LiminalDsError::ReadLayerMismatch { .. } => PyValueError::new_err(e.to_string()),
         LiminalDsError::VersionedUriNotAccepted { .. } => PyValueError::new_err(e.to_string()),
+        LiminalDsError::InvalidParentUri { .. } => PyValueError::new_err(e.to_string()),
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }

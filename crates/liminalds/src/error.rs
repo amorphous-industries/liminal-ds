@@ -43,6 +43,9 @@ pub enum LiminalDsError {
 
     #[error("Versioned URI '{uri}' not accepted: this operation applies to all versions")]
     VersionedUriNotAccepted { uri: String },
+
+    #[error("Invalid parent URI '{uri}': {reason}")]
+    InvalidParentUri { uri: String, reason: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {

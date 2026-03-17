@@ -81,6 +81,7 @@ impl LiminalDS {
             .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
 
         let name = validate_write_target(name, layer)?;
+        validate_parent_uris(&user_metadata)?;
         let id = Uuid::new_v4();
 
         let (bucket, _) = layer
@@ -743,6 +744,55 @@ impl LiminalDS {
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         Ok((value, meta, layer_idx))
     }
+}
+
+/// Validate that `user_metadata["parents"]`, if present, is an array of
+/// absolute versioned `lds://` URIs.
+fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), LiminalDsError> {
+    let parents = match user_metadata.get("parents") {
+        None => return Ok(()),
+        Some(serde_json::Value::Null) => return Ok(()),
+        Some(serde_json::Value::Array(arr)) => arr,
+        Some(_) => {
+            return Err(LiminalDsError::InvalidParentUri {
+                uri: "<non-array>".to_string(),
+                reason: "\"parents\" must be an array".to_string(),
+            });
+        }
+    };
+
+    for elem in parents {
+        let uri_str = match elem.as_str() {
+            Some(s) => s,
+            None => {
+                return Err(LiminalDsError::InvalidParentUri {
+                    uri: format!("{elem}"),
+                    reason: "each parent must be a string".to_string(),
+                });
+            }
+        };
+
+        let parsed = LdsUri::parse(uri_str).map_err(|e| LiminalDsError::InvalidParentUri {
+            uri: uri_str.to_string(),
+            reason: e.to_string(),
+        })?;
+
+        if !parsed.is_absolute() {
+            return Err(LiminalDsError::InvalidParentUri {
+                uri: uri_str.to_string(),
+                reason: "parent URI must be absolute (lds://...)".to_string(),
+            });
+        }
+
+        if !parsed.is_versioned() {
+            return Err(LiminalDsError::InvalidParentUri {
+                uri: uri_str.to_string(),
+                reason: "parent URI must be versioned (?version=...)".to_string(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Resolve a URI against multiple stores via [`LdsUri::resolve_best`],
