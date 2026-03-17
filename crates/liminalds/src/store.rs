@@ -753,9 +753,9 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
         None => return Ok(()),
         Some(serde_json::Value::Null) => return Ok(()),
         Some(serde_json::Value::Array(arr)) => arr,
-        Some(_) => {
+        Some(other) => {
             return Err(LiminalDsError::InvalidParentUri {
-                uri: "<non-array>".to_string(),
+                uri: format!("{other}"),
                 reason: "\"parents\" must be an array".to_string(),
             });
         }
