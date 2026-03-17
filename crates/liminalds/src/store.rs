@@ -851,7 +851,8 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 /// # Parameters
 ///
 /// - `stores` — stores to resolve URIs against (matched by longest prefix).
-/// - `uri` — absolute, versioned `lds://` URI to start from.
+/// - `uri` — absolute `lds://` URI to start from (versioned or unversioned;
+///   unversioned resolves to latest).
 /// - `depth` — max hops to follow. `None` = full ancestry. `Some(0)` = seed only.
 /// - `check_fresh` — when `true`, calls `list_versions` per unique item to
 ///   populate `latest_version`. **Warning:** this incurs one extra S3

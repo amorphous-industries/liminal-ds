@@ -876,12 +876,13 @@ class TestLineage:
 
     async def test_get_lineage_unversioned_seed(self, store):
         """An unversioned seed URI should resolve to the latest version."""
-        meta = await store.put("unver/seed", b"data", "binary")
-        versioned_uri = meta["uri"]
-        unversioned_uri = versioned_uri.split("?")[0]
+        meta_v1 = await store.put("unver/seed", b"v1", "binary")
+        meta_v2 = await store.put("unver/seed", b"v2", "binary")
+        unversioned_uri = meta_v2["uri"].split("?")[0]
 
         graph = await get_lineage([store], unversioned_uri)
-        assert versioned_uri in graph
+        assert meta_v2["uri"] in graph
+        assert meta_v1["uri"] not in graph
         assert_all_uris_versioned(graph)
 
     async def test_check_fresh_cross_store_same_item_name(self):

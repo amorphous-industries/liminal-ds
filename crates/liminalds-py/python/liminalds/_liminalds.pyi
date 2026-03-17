@@ -430,7 +430,8 @@ async def get_lineage(
     stores:
         Stores to resolve URIs against (matched by longest prefix).
     uri:
-        Absolute, versioned ``lds://`` URI to start from.
+        Absolute ``lds://`` URI to start from (versioned or unversioned;
+        unversioned resolves to latest).
     depth:
         Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
     check_fresh:

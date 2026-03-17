@@ -172,7 +172,9 @@ async fn test_lineage_unversioned_seed_resolves_latest() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
-    let versioned_uri = put_with_parents(&store, "items/a", &[]).await;
+    let _uri_v1 = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let uri_v2 = put_with_parents(&store, "items/a", &[]).await;
 
     let layer = store.write_layer().unwrap();
     let unversioned_uri = LdsUri::absolute_unversioned(layer, "items/a").to_string();
@@ -182,8 +184,12 @@ async fn test_lineage_unversioned_seed_resolves_latest() {
         .expect("unversioned seed should resolve to latest");
     assert_eq!(graph.len(), 1);
     assert!(
-        graph.contains_key(&versioned_uri),
-        "graph should contain the versioned URI"
+        graph.contains_key(&uri_v2),
+        "graph should contain the latest versioned URI"
+    );
+    assert!(
+        !graph.contains_key(&_uri_v1),
+        "graph should not contain the older versioned URI"
     );
 }
 
