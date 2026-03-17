@@ -874,6 +874,17 @@ class TestLineage:
         graph = await get_lineage([store], meta["uri"])
         assert graph[meta["uri"]]["parents"] == []
 
+    async def test_get_lineage_unversioned_seed(self, store):
+        """An unversioned seed URI should resolve to the latest version."""
+        meta_v1 = await store.put("unver/seed", b"v1", "binary")
+        meta_v2 = await store.put("unver/seed", b"v2", "binary")
+        unversioned_uri = meta_v2["uri"].split("?")[0]
+
+        graph = await get_lineage([store], unversioned_uri)
+        assert meta_v2["uri"] in graph
+        assert meta_v1["uri"] not in graph
+        assert_all_uris_versioned(graph)
+
     async def test_check_fresh_cross_store_same_item_name(self):
         """check_fresh must not confuse items with the same name in different stores."""
         store_a = await liminalds.LiminalDS.create([make_test_root()])

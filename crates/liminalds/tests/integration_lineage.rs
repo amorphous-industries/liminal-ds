@@ -168,17 +168,29 @@ async fn test_lineage_check_fresh() {
 
 #[tokio::test]
 #[ignore]
-async fn test_lineage_unversioned_seed_errors() {
+async fn test_lineage_unversioned_seed_resolves_latest() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
-    put_with_parents(&store, "items/a", &[]).await;
+    let uri_v1 = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let uri_v2 = put_with_parents(&store, "items/a", &[]).await;
 
     let layer = store.write_layer().unwrap();
     let unversioned_uri = LdsUri::absolute_unversioned(layer, "items/a").to_string();
 
-    let result = liminalds::get_lineage(&[&store], &unversioned_uri, None, false, None).await;
-    assert!(result.is_err(), "unversioned seed should error");
+    let graph = liminalds::get_lineage(&[&store], &unversioned_uri, None, false, None)
+        .await
+        .expect("unversioned seed should resolve to latest");
+    assert_eq!(graph.len(), 1);
+    assert!(
+        graph.contains_key(&uri_v2),
+        "graph should contain the latest versioned URI"
+    );
+    assert!(
+        !graph.contains_key(&uri_v1),
+        "graph should not contain the older versioned URI"
+    );
 }
 
 #[tokio::test]

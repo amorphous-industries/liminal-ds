@@ -851,7 +851,8 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 /// # Parameters
 ///
 /// - `stores` — stores to resolve URIs against (matched by longest prefix).
-/// - `uri` — absolute, versioned `lds://` URI to start from.
+/// - `uri` — absolute `lds://` URI to start from (versioned or unversioned;
+///   unversioned resolves to latest).
 /// - `depth` — max hops to follow. `None` = full ancestry. `Some(0)` = seed only.
 /// - `check_fresh` — when `true`, calls `list_versions` per unique item to
 ///   populate `latest_version`. **Warning:** this incurs one extra S3
@@ -861,9 +862,10 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns an error if any URI (seed or parent) is invalid, unversioned (for
-/// the seed), or doesn't match any of the provided stores. All stores
-/// referenced by the lineage graph must be included in `stores`.
+/// Returns an error if any URI (seed or parent) is invalid or doesn't match
+/// any of the provided stores. An unversioned seed URI resolves to the latest
+/// version. All stores referenced by the lineage graph must be included in
+/// `stores`.
 pub async fn get_lineage(
     stores: &[&LiminalDS],
     uri: &str,
@@ -882,14 +884,11 @@ pub async fn get_lineage(
 
     // 1. Resolve seed URI.
     let (store_idx, seed_name, seed_version) = resolve_uri_multi_store(uri, stores)?;
-    let seed_version = seed_version.ok_or_else(|| LiminalDsError::InvalidLdsUri {
-        value: uri.to_string(),
-        reason: "seed URI must be versioned".to_string(),
-    })?;
+    let seed_version = seed_version.as_ref();
 
     // 2. Fetch seed metadata.
     let (seed_meta, seed_layer_idx) = stores[store_idx]
-        .get_metadata(&seed_name, Some(&seed_version))
+        .get_metadata(&seed_name, seed_version)
         .await?;
 
     // 3. Construct canonical URI for seed.
