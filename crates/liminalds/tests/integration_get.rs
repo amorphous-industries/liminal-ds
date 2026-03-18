@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 
 use arrow::array::{Int32Array, StringArray, RecordBatch};
@@ -9,6 +11,7 @@ use uuid::Uuid;
 const TEST_BUCKET: &str = "test-liminal-ds";
 
 fn test_root() -> String {
+    common::init_tracing();
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 

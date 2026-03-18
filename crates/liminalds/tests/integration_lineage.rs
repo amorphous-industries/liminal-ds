@@ -1,3 +1,5 @@
+mod common;
+
 use bytes::Bytes;
 use liminalds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
 use uuid::Uuid;
@@ -5,6 +7,7 @@ use uuid::Uuid;
 const TEST_BUCKET: &str = "test-liminal-ds";
 
 fn test_root() -> String {
+    common::init_tracing();
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 
