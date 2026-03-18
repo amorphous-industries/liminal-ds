@@ -8,7 +8,7 @@ pub enum LiminalDsError {
     #[error("Serialization error: {0}")]
     Serialization(String),
 
-    #[error("Invalid item name '{name}': item names must not contain '.'")]
+    #[error("Invalid item name '{name}': item names must not contain '.LDS'")]
     InvalidItemName { name: String },
 
     #[error("Invalid LDS timestamp '{value}': {reason}")]

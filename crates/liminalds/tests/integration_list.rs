@@ -183,3 +183,51 @@ async fn test_list_mixed_feather_and_json() {
     let (json_item, _) = results.iter().find(|(m, _)| m.name == "data/json").expect("should find json item");
     assert_eq!(json_item.content_type, ContentType::Json);
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_list_versions_dotted_name() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put("config.json", Bytes::from_static(b"v1"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("first put");
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store
+        .put("config.json", Bytes::from_static(b"v2"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("second put");
+
+    let results = store.list_versions("config.json").await.expect("list_versions should succeed");
+    assert_eq!(results.len(), 2, "expected 2 versions of config.json, got: {}", results.len());
+    assert!(results[0].0.version < results[1].0.version);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_versions_dot_prefix_overlap() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    // Create two items that share a dot-prefix: "data" and "data.csv"
+    store
+        .put("data", Bytes::from_static(b"plain"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put data");
+    store
+        .put("data.csv", Bytes::from_static(b"csv"), ContentType::Json, serde_json::Value::Null)
+        .await
+        .expect("put data.csv");
+
+    // list_versions("data") should return only the "data" item, not "data.csv"
+    let data_versions = store.list_versions("data").await.expect("list_versions data");
+    assert_eq!(data_versions.len(), 1, "expected 1 version of 'data', got: {}", data_versions.len());
+    assert_eq!(data_versions[0].0.name, "data");
+
+    // list_versions("data.csv") should return only the "data.csv" item
+    let csv_versions = store.list_versions("data.csv").await.expect("list_versions data.csv");
+    assert_eq!(csv_versions.len(), 1, "expected 1 version of 'data.csv', got: {}", csv_versions.len());
+    assert_eq!(csv_versions[0].0.name, "data.csv");
+}

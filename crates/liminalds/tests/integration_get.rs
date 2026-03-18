@@ -107,6 +107,32 @@ async fn test_get_not_found() {
 
 #[tokio::test]
 #[ignore]
+async fn test_get_dotted_name() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "config.yaml",
+            Bytes::from_static(b"key: value"),
+            ContentType::Binary {
+                mime_type: "text/yaml".into(),
+            },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    let (data, meta, _layer_idx) = store
+        .get("config.yaml", None)
+        .await
+        .expect("get with dotted name should succeed");
+    assert_eq!(data.as_ref(), b"key: value");
+    assert_eq!(meta.name, "config.yaml");
+}
+
+#[tokio::test]
+#[ignore]
 async fn test_get_respects_deletion() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");

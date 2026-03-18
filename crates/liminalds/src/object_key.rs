@@ -3,9 +3,10 @@ use uuid::Uuid;
 use crate::error::LiminalDsError;
 use crate::timestamp::LdsTimestamp;
 
-/// Validates that an item name does not contain `.`.
+/// Validates that an item name does not contain `.LDS` (the separator between
+/// name and version in S3 object keys). Dots are otherwise allowed.
 pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
-    if name.contains('.') {
+    if name.contains(".LDS") {
         return Err(LiminalDsError::InvalidItemName {
             name: name.to_string(),
         });
@@ -57,6 +58,14 @@ pub enum ParsedObjectKey {
 }
 
 impl ParsedObjectKey {
+    /// Returns the item name for this key.
+    pub fn name(&self) -> &str {
+        match self {
+            ParsedObjectKey::Version { name, .. } => name,
+            ParsedObjectKey::Deletion { name, .. } => name,
+        }
+    }
+
     /// Parses an S3 object key (relative to a store root) into a `ParsedObjectKey`.
     ///
     /// Expects keys of the form:
@@ -108,12 +117,18 @@ mod tests {
     }
 
     #[test]
-    fn validate_name_with_dot_errors() {
-        let result = validate_item_name("bad.name");
+    fn validate_name_with_dot_ok() {
+        assert!(validate_item_name("config.json").is_ok());
+        assert!(validate_item_name("a.b.c").is_ok());
+    }
+
+    #[test]
+    fn validate_name_with_lds_marker_errors() {
+        let result = validate_item_name("foo.LDS.bar");
         assert!(result.is_err());
         match result.unwrap_err() {
             crate::error::LiminalDsError::InvalidItemName { name } => {
-                assert_eq!(name, "bad.name");
+                assert_eq!(name, "foo.LDS.bar");
             }
             other => panic!("expected InvalidItemName, got: {other:?}"),
         }
@@ -193,5 +208,27 @@ mod tests {
         // No LDS timestamp in the key
         let key = "objects/my/item.notacdskey";
         assert!(ParsedObjectKey::parse(key).is_none());
+    }
+
+    #[test]
+    fn parse_dotted_name() {
+        let ts = fixed_ts();
+        let key = object_key("models/classifier.json", &ts);
+        let parsed = ParsedObjectKey::parse(&key).expect("should parse dotted name");
+        match parsed {
+            ParsedObjectKey::Version { name, version } => {
+                assert_eq!(name, "models/classifier.json");
+                assert_eq!(version, ts);
+            }
+            other => panic!("expected Version, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_multi_dotted_name() {
+        let ts = fixed_ts();
+        let key = object_key("a.b.c", &ts);
+        let parsed = ParsedObjectKey::parse(&key).expect("should parse multi-dotted name");
+        assert_eq!(parsed.name(), "a.b.c");
     }
 }

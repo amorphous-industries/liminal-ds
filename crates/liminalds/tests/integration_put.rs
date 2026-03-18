@@ -152,7 +152,7 @@ async fn test_put_invalid_name() {
 
     let result = store
         .put(
-            "invalid.name",
+            "invalid.LDS.name",
             Bytes::from_static(b"data"),
             ContentType::Json,
             serde_json::Value::Null,
@@ -241,4 +241,32 @@ async fn test_put_feather() {
         meta.content_type
     );
     assert!(meta.size > 0, "data size should be > 0");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_put_dotted_name() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let data = Bytes::from_static(b"model weights");
+    let meta = store
+        .put(
+            "models/classifier.json",
+            data.clone(),
+            ContentType::Binary {
+                mime_type: "application/octet-stream".into(),
+            },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put with dotted name should succeed");
+
+    assert_eq!(meta.name, "models/classifier.json");
+
+    let (fetched, _meta, _layer_idx) = store
+        .get("models/classifier.json", None)
+        .await
+        .expect("get with dotted name should succeed");
+    assert_eq!(fetched.as_ref(), b"model weights");
 }
