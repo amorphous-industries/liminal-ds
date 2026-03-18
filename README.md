@@ -23,7 +23,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 
 A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All keys written by the store are relative to this root.
 
-Items are identified by a **name** (a string, which may contain `/` for pseudo-folder hierarchy, e.g. `sensors/temperature/station42`) and a **version** (an LDS timestamp). Names must not contain `.`, as the dot is used as the separator between a name and its version in the `objects/` key scheme.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
 
 Every write to the store creates three S3 objects in order:
 
@@ -50,7 +50,7 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 **Key design details:**
 
-- `{name}` may contain `/` (e.g. `sensors/temperature/station42`) but must not contain `.`.
+- `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
 - `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
 - The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
 - `.DELETED` sorts lexicographically after any LDS timestamp suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.

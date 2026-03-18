@@ -715,9 +715,16 @@ mod tests {
     }
 
     #[test]
-    fn write_target_rejects_dots_in_name() {
+    fn write_target_allows_dots_in_name() {
         let l = layer("s3://my-bucket/relatrix");
-        let err = validate_write_target("config/settings.json", &l).unwrap_err();
+        let name = validate_write_target("config/settings.json", &l).unwrap();
+        assert_eq!(name, "config/settings.json");
+    }
+
+    #[test]
+    fn write_target_rejects_lds_marker_in_name() {
+        let l = layer("s3://my-bucket/relatrix");
+        let err = validate_write_target("config/settings.LDS.json", &l).unwrap_err();
         assert!(matches!(err, LiminalDsError::InvalidItemName { .. }));
     }
 
