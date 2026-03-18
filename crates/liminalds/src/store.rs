@@ -202,7 +202,7 @@ impl LiminalDS {
     /// same `ListObjectsV2` calls are still required to find the latest version.
     ///
     /// `get()` delegates to this method and then fetches the data blob.
-    #[instrument(skip(self), fields(name, versioned = version.is_some()))]
+    #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
     pub async fn get_metadata(
         &self,
         name: &str,
@@ -271,7 +271,7 @@ impl LiminalDS {
 
             match winning {
                 ParsedObjectKey::Deletion { .. } => {
-                    warn!(name = %name, "latest version is a deletion marker");
+                    debug!(name = %name, "latest version is a deletion marker");
                     Err(LiminalDsError::ItemNotFound { name })
                 }
                 ParsedObjectKey::Version { version, .. } => {
