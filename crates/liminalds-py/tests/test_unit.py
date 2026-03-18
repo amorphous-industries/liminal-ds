@@ -12,7 +12,7 @@ import pytest
 
 import liminalds
 from liminalds import LdsUri
-from liminalds._liminalds import _resolve_uri, _reset_log_filter_cache
+from liminalds._liminalds import _reset_log_filter_cache, _resolve_uri
 from liminalds.lineage import parents_from
 
 # ---------------------------------------------------------------------------
@@ -319,5 +319,5 @@ class TestLogging:
 
         with caplog.at_level(logging.DEBUG):
             _reset_log_filter_cache()
-            store = await liminalds.LiminalDS.create(["s3://nonexistent/bucket"])
+            await liminalds.LiminalDS.create(["s3://nonexistent/bucket"])
         assert any("store created" in r.message for r in caplog.records)
