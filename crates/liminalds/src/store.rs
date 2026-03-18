@@ -222,6 +222,12 @@ impl LiminalDS {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
                 for parsed in parsed_keys {
+                    // The prefix `objects/{name}.` may over-match items whose
+                    // names share a dot-prefix (e.g. "data" vs "data.csv").
+                    // Filter to exact name match after parsing.
+                    if parsed.name() != name {
+                        continue;
+                    }
                     let ts = match &parsed {
                         ParsedObjectKey::Version { version, .. } => *version,
                         ParsedObjectKey::Deletion { version, .. } => *version,
