@@ -13,6 +13,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 arrow = { version = "54", features = ["ipc", "ipc_compression", "ffi"] }
 sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
 thiserror = "1"
 bytes = "1"
 futures-util = "0.3"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

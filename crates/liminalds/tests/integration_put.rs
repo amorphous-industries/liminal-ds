@@ -6,10 +6,17 @@ use bytes::Bytes;
 use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+}
+
 const TEST_BUCKET: &str = "test-liminal-ds";
 
 /// Build a per-test isolated store root to avoid cross-test interference.
 fn test_root() -> String {
+    init_tracing();
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 
