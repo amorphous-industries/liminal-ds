@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
@@ -108,9 +109,10 @@ impl LiminalDS {
         };
 
         let metadata_bytes = Bytes::from(serde_json::to_vec(&metadata)?);
+        let put_start = Instant::now();
 
         // Step 1: write data blob.
-        debug!("writing data blob");
+        let t = Instant::now();
         self.client
             .put_object()
             .bucket(&bucket)
@@ -122,9 +124,10 @@ impl LiminalDS {
                 warn!(error = %e, "S3 PutObject failed (data blob)");
                 LiminalDsError::S3(e.to_string())
             })?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put data blob");
 
         // Step 2: write metadata blob.
-        debug!("writing metadata blob");
+        let t = Instant::now();
         self.client
             .put_object()
             .bucket(&bucket)
@@ -136,9 +139,10 @@ impl LiminalDS {
                 warn!(error = %e, "S3 PutObject failed (metadata blob)");
                 LiminalDsError::S3(e.to_string())
             })?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put metadata blob");
 
         // Step 3: write object index key (commit point).
-        debug!("writing object index key");
+        let t = Instant::now();
         self.client
             .put_object()
             .bucket(&bucket)
@@ -150,8 +154,9 @@ impl LiminalDS {
                 warn!(error = %e, "S3 PutObject failed (object index)");
                 LiminalDsError::S3(e.to_string())
             })?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put object index");
 
-        debug!(%version, %id, "put succeeded");
+        debug!(%version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
@@ -169,6 +174,7 @@ impl LiminalDS {
         use aws_sdk_s3::error::SdkError;
         use aws_sdk_s3::operation::get_object::GetObjectError;
 
+        let t_send = Instant::now();
         let resp = self
             .client
             .get_object()
@@ -186,12 +192,17 @@ impl LiminalDS {
                 }
                 _ => LiminalDsError::S3(e.to_string()),
             })?;
+        let send_ms = t_send.elapsed().as_millis() as u64;
 
-        resp.body
+        let t_collect = Instant::now();
+        let data = resp.body
             .collect()
             .await
             .map(|data| data.into_bytes())
-            .map_err(|e| LiminalDsError::S3(e.to_string()))
+            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
+        let collect_ms = t_collect.elapsed().as_millis() as u64;
+        debug!(send_ms, collect_ms, "get_object_bytes");
+        Ok(data)
     }
 
     /// Fetch metadata for a single item without downloading the data blob.
@@ -216,6 +227,8 @@ impl LiminalDS {
             // returned layer_idx reflects last-layer-wins semantics.
             debug!(%v, "resolving specific version");
             let rel_key = object_key(&name, v);
+            let t = Instant::now();
+            let mut layers_scanned: u32 = 0;
             for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
                 let (bucket, _) = match layer.bucket_and_prefix() {
                     Some(bp) => bp,
@@ -223,9 +236,11 @@ impl LiminalDS {
                 };
                 let bucket = bucket.to_string();
                 let full_key = layer.full_key(&rel_key);
+                layers_scanned += 1;
 
                 match self.get_object_bytes(&bucket, &full_key, &name).await {
                     Ok(metadata_bytes) => {
+                        debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
                         let metadata: SystemMetadata =
                             serde_json::from_slice(&metadata_bytes)?;
                         return Ok((metadata, layer_idx));
@@ -234,6 +249,7 @@ impl LiminalDS {
                     Err(e) => return Err(e),
                 }
             }
+            debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan (not found)");
             Err(LiminalDsError::ItemNotFound { name })
         } else {
             // Latest version: list all layers, collect all version/deletion keys, apply LWW.
@@ -241,6 +257,7 @@ impl LiminalDS {
             let prefix = objects_prefix(&name);
             let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
+            let t_list = Instant::now();
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
                 for parsed in parsed_keys {
@@ -257,6 +274,7 @@ impl LiminalDS {
                     all_entries.push((ts, layer_idx, parsed));
                 }
             }
+            debug!(elapsed_ms = t_list.elapsed().as_millis() as u64, entry_count = all_entries.len(), "list layers for latest version");
 
             if all_entries.is_empty() {
                 return Err(LiminalDsError::ItemNotFound { name });
@@ -281,9 +299,11 @@ impl LiminalDS {
                         .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
                     let obj_full_key = layer.full_key(&object_key(&name, &version));
+                    let t_fetch = Instant::now();
                     let metadata_bytes =
                         self.get_object_bytes(&bucket, &obj_full_key, &name).await?;
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+                    debug!(elapsed_ms = t_fetch.elapsed().as_millis() as u64, "fetch winning metadata");
                     Ok((metadata, layer_idx))
                 }
             }
@@ -301,15 +321,20 @@ impl LiminalDS {
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+        let t = Instant::now();
         let (meta, layer_idx) = self.get_metadata(name, version).await?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata");
+
         let layer = &self.layers[layer_idx];
         let (bucket, _) = layer
             .bucket_and_prefix()
             .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
         let bucket = bucket.to_string();
+        let t = Instant::now();
         let data = self
             .get_object_bytes(&bucket, &layer.full_key(&data_key(&meta.id)), name)
             .await?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
         Ok((data, meta, layer_idx))
     }
 
@@ -498,7 +523,9 @@ impl LiminalDS {
         compression: FeatherCompression,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
+        let t = Instant::now();
         let data = feather_codec::encode(batch, compression)?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather encode");
         let ct = ContentType::Feather { compression };
         self.put(name, data, ct, user_metadata).await
     }
@@ -525,7 +552,9 @@ impl LiminalDS {
                 })
             }
         }
+        let t = Instant::now();
         let batch = feather_codec::decode(&data)?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather decode");
         Ok((batch, meta, layer_idx))
     }
 
@@ -778,7 +807,9 @@ impl LiminalDS {
         data: &serde_json::Value,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
+        let t = Instant::now();
         let bytes = serde_json::to_vec(data)?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json serialize");
         self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
             .await
     }
@@ -804,7 +835,9 @@ impl LiminalDS {
                 })
             }
         }
+        let t = Instant::now();
         let value: serde_json::Value = serde_json::from_slice(&data)?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json deserialize");
         Ok((value, meta, layer_idx))
     }
 }
