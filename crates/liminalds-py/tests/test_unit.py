@@ -6,12 +6,13 @@ credentials or a real S3 bucket.
 """
 
 import datetime
+import logging
 
 import pytest
 
 import liminalds
 from liminalds import LdsUri
-from liminalds._liminalds import _resolve_uri
+from liminalds._liminalds import _resolve_uri, _reset_log_filter_cache
 from liminalds.lineage import parents_from
 
 # ---------------------------------------------------------------------------
@@ -301,3 +302,22 @@ class TestResolveUri:
                 f"lds://other-bucket/prefix/features/extraction?version={self.VERSION}",
                 ["s3://my-bucket/prefix"],
             )
+
+
+# ---------------------------------------------------------------------------
+# Logging bridge
+# ---------------------------------------------------------------------------
+
+
+class TestLogging:
+    @pytest.mark.asyncio
+    async def test_logging_emits_records(self, caplog, monkeypatch):
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "dummy")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+        with caplog.at_level(logging.DEBUG):
+            _reset_log_filter_cache()
+            store = await liminalds.LiminalDS.create(["s3://nonexistent/bucket"])
+        assert any("store created" in r.message for r in caplog.records)

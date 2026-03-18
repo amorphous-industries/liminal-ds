@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
@@ -19,6 +19,7 @@ use liminalds_core::{
 // ---------------------------------------------------------------------------
 
 fn map_err(e: LiminalDsError) -> PyErr {
+    tracing::warn!(error = %e, "operation failed");
     match e {
         LiminalDsError::ItemNotFound { name } => {
             PyKeyError::new_err(format!("Item not found: '{name}'"))
@@ -1783,14 +1784,31 @@ fn get_lineage<'py>(
 // Module init
 // ---------------------------------------------------------------------------
 
+static LOG_RESET_HANDLE: OnceLock<pyo3_log::ResetHandle> = OnceLock::new();
+
 /// The `liminalds._liminalds` native extension module.
 #[pymodule(name = "_liminalds")]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    if let Ok(handle) = pyo3_log::Logger::default().install() {
+        LOG_RESET_HANDLE.set(handle).ok();
+    }
     m.add_class::<PyLiminalDS>()?;
     m.add_class::<PyLdsUri>()?;
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     m.add_function(wrap_pyfunction!(_resolve_uri, m)?)?;
     m.add_function(wrap_pyfunction!(get_lineage, m)?)?;
+    m.add_function(wrap_pyfunction!(_reset_log_filter_cache, m)?)?;
     Ok(())
+}
+
+/// Reset the pyo3-log level cache.
+///
+/// Call this after changing Python logging configuration so that Rust log
+/// events respect the new levels.
+#[pyfunction]
+fn _reset_log_filter_cache() {
+    if let Some(handle) = LOG_RESET_HANDLE.get() {
+        handle.reset();
+    }
 }
