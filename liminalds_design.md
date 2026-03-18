@@ -25,7 +25,7 @@ A store will be rooted in an s3 location such as `s3://mybucket/myapp/foo`.
 When an item is written to the store, the following objects are created in order:
 1. `s3://mybucket/myapp/foo/data/{id}`: contains the actual data. `id` will be a UUID that is generated when the item is written to the store.
 2. `s3://mybucket/myapp/foo/metadata/{id}`: contains the full metadata document.
-3. `s3://mybucket/myapp/foo/objects/{item_name}.{item_version}`: contains some system metadata about the item, such as its size, content type, date written, and and id. `item_version` is a compact timestamp of the form `LDS20260307.191028.123456Z`. `item_name` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`), but must not contain `.LDS` as that pattern marks the separator between name and version.
+3. `s3://mybucket/myapp/foo/objects/{item_name}.{item_version}`: contains some system metadata about the item, such as its size, content type, date written, and an id. `item_version` is a compact timestamp of the form `LDS20260307.191028.123456Z`. `item_name` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`), but must not contain `.LDS` as that pattern marks the separator between name and version.
 
 The `objects/` key is written last and acts as the commit point — if a failure occurs before it is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects may be left behind in this case and can be cleaned up by a garbage collection process.
 
