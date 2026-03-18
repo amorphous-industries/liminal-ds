@@ -529,7 +529,7 @@ impl LiminalDS {
     ) -> Result<SystemMetadata, LiminalDsError> {
         let t = Instant::now();
         let data = feather_codec::encode(batch, compression)?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather encode");
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather encode");
         let ct = ContentType::Feather { compression };
         let result = self.put(name, data, ct, user_metadata).await;
         if result.is_ok() {
@@ -563,7 +563,7 @@ impl LiminalDS {
         }
         let t = Instant::now();
         let batch = feather_codec::decode(&data)?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather decode");
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather decode");
         info!(total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
         Ok((batch, meta, layer_idx))
     }
@@ -819,7 +819,7 @@ impl LiminalDS {
     ) -> Result<SystemMetadata, LiminalDsError> {
         let t = Instant::now();
         let bytes = serde_json::to_vec(data)?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json serialize");
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "json serialize");
         let result = self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
             .await;
         if result.is_ok() {
@@ -852,7 +852,7 @@ impl LiminalDS {
         }
         let t = Instant::now();
         let value: serde_json::Value = serde_json::from_slice(&data)?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json deserialize");
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
         info!(total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
