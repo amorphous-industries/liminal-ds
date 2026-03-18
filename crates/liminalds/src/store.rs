@@ -151,7 +151,7 @@ impl LiminalDS {
                 LiminalDsError::S3(e.to_string())
             })?;
 
-        info!(%version, %id, "put succeeded");
+        debug!(%version, %id, "put succeeded");
         Ok(metadata)
     }
 
@@ -442,7 +442,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        info!(result_count = results.len(), "list completed");
+        debug!(result_count = results.len(), "list completed");
         Ok(results)
     }
 
@@ -482,7 +482,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by_key(|(m, _)| m.version);
-        info!(result_count = results.len(), "list_versions completed");
+        debug!(result_count = results.len(), "list_versions completed");
         Ok(results)
     }
 
@@ -564,7 +564,7 @@ impl LiminalDS {
                 LiminalDsError::S3(e.to_string())
             })?;
 
-        info!(%version, "delete succeeded");
+        debug!(%version, "delete succeeded");
         Ok(())
     }
 
@@ -621,7 +621,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), "batch_get_metadata completed");
+        debug!(batch_size = out.len(), "batch_get_metadata completed");
         out
     }
 
@@ -678,7 +678,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), "batch_get_feather completed");
+        debug!(batch_size = out.len(), "batch_get_feather completed");
         out
     }
 
@@ -735,7 +735,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), "batch_get_raw completed");
+        debug!(batch_size = out.len(), "batch_get_raw completed");
         out
     }
 
@@ -1232,7 +1232,7 @@ pub async fn get_lineage(
         }
     }
 
-    info!(node_count = graph.len(), "get_lineage completed");
+    debug!(node_count = graph.len(), "get_lineage completed");
     Ok(graph)
 }
 

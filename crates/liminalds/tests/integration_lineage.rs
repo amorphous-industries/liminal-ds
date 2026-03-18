@@ -1,17 +1,13 @@
+mod common;
+
 use bytes::Bytes;
 use liminalds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
 use uuid::Uuid;
 
-fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
-}
-
 const TEST_BUCKET: &str = "test-liminal-ds";
 
 fn test_root() -> String {
-    init_tracing();
+    common::init_tracing();
     format!("s3://{}/{}", TEST_BUCKET, Uuid::new_v4())
 }
 
