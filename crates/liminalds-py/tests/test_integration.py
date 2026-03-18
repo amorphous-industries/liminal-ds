@@ -125,7 +125,7 @@ class TestPutGet:
 
     async def test_put_invalid_name_raises_runtime_error(self, store):
         with pytest.raises(Exception):
-            await store.put("bad.name", b"data", "binary")
+            await store.put("bad.LDS.name", b"data", "binary")
 
     async def test_put_unknown_content_type_raises_value_error(self, store):
         with pytest.raises(ValueError):
