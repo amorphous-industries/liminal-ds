@@ -19,25 +19,35 @@ use liminalds_core::{
 // ---------------------------------------------------------------------------
 
 fn map_err(e: LiminalDsError) -> PyErr {
-    tracing::warn!(error = %e, "operation failed");
     match e {
-        LiminalDsError::ItemNotFound { name } => {
+        LiminalDsError::ItemNotFound { ref name } => {
+            tracing::debug!(error = %e, name = %name, "item not found");
             PyKeyError::new_err(format!("Item not found: '{name}'"))
         }
-        LiminalDsError::InvalidLdsTimestamp { value, reason } => {
+        LiminalDsError::InvalidLdsTimestamp { ref value, ref reason } => {
+            tracing::debug!(error = %e, "invalid timestamp");
             PyValueError::new_err(format!("Invalid LDS timestamp '{value}': {reason}"))
         }
-        LiminalDsError::UnsupportedContentType { content_type } => {
+        LiminalDsError::UnsupportedContentType { ref content_type } => {
+            tracing::debug!(error = %e, "unsupported content type");
             PyValueError::new_err(format!("Unsupported content type: '{content_type}'"))
         }
-        LiminalDsError::VersionedWriteUri { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::WriteLayerMismatch { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::InvalidUriScheme { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::ConflictingVersion { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::ReadLayerMismatch { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::VersionedUriNotAccepted { .. } => PyValueError::new_err(e.to_string()),
-        LiminalDsError::InvalidParentUri { .. } => PyValueError::new_err(e.to_string()),
-        other => PyRuntimeError::new_err(other.to_string()),
+        LiminalDsError::InvalidItemName { .. }
+        | LiminalDsError::VersionedWriteUri { .. }
+        | LiminalDsError::WriteLayerMismatch { .. }
+        | LiminalDsError::InvalidUriScheme { .. }
+        | LiminalDsError::ConflictingVersion { .. }
+        | LiminalDsError::ReadLayerMismatch { .. }
+        | LiminalDsError::VersionedUriNotAccepted { .. }
+        | LiminalDsError::InvalidParentUri { .. }
+        | LiminalDsError::InvalidLdsUri { .. } => {
+            tracing::debug!(error = %e, "validation error");
+            PyValueError::new_err(e.to_string())
+        }
+        other => {
+            tracing::warn!(error = %other, "unexpected error");
+            PyRuntimeError::new_err(other.to_string())
+        }
     }
 }
 
@@ -1789,6 +1799,8 @@ static LOG_RESET_HANDLE: OnceLock<pyo3_log::ResetHandle> = OnceLock::new();
 /// The `liminalds._liminalds` native extension module.
 #[pymodule(name = "_liminalds")]
 fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // install() only fails with SetLoggerError when a logger is already
+    // registered — safe to ignore since another logger is handling output.
     if let Ok(handle) = pyo3_log::Logger::default().install() {
         LOG_RESET_HANDLE.set(handle).ok();
     }

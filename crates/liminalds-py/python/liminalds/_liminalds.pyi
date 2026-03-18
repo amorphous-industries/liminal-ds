@@ -453,6 +453,14 @@ async def get_lineage(
     """
     ...
 
+def _reset_log_filter_cache() -> None:
+    """Reset the pyo3-log level cache.
+
+    Call after changing Python logging configuration so that Rust log
+    events respect the new levels.
+    """
+    ...
+
 def _resolve_uri(uri: str, layer_roots: list[str]) -> tuple[str, str | None]:
     """Resolve a URI string against a list of S3 layer root URLs.
 
