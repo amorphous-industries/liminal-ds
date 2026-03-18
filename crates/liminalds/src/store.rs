@@ -156,7 +156,7 @@ impl LiminalDS {
             })?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put object index");
 
-        debug!(%version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
+        info!(%version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
@@ -321,6 +321,8 @@ impl LiminalDS {
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
+
         let t = Instant::now();
         let (meta, layer_idx) = self.get_metadata(name, version).await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata");
@@ -335,6 +337,8 @@ impl LiminalDS {
             .get_object_bytes(&bucket, &layer.full_key(&data_key(&meta.id)), name)
             .await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
+
+        info!(total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
         Ok((data, meta, layer_idx))
     }
 
@@ -527,7 +531,11 @@ impl LiminalDS {
         let data = feather_codec::encode(batch, compression)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather encode");
         let ct = ContentType::Feather { compression };
-        self.put(name, data, ct, user_metadata).await
+        let result = self.put(name, data, ct, user_metadata).await;
+        if result.is_ok() {
+            info!(total_ms = t.elapsed().as_millis() as u64, "put_feather succeeded");
+        }
+        result
     }
 
     /// Retrieve `name` as an Arrow RecordBatch.
@@ -543,6 +551,7 @@ impl LiminalDS {
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
         let (data, meta, layer_idx) = self.get(name, version).await?;
         match &meta.content_type {
             ContentType::Feather { .. } => {}
@@ -555,6 +564,7 @@ impl LiminalDS {
         let t = Instant::now();
         let batch = feather_codec::decode(&data)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "feather decode");
+        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
         Ok((batch, meta, layer_idx))
     }
 
@@ -810,8 +820,12 @@ impl LiminalDS {
         let t = Instant::now();
         let bytes = serde_json::to_vec(data)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json serialize");
-        self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
-            .await
+        let result = self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
+            .await;
+        if result.is_ok() {
+            info!(total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
+        }
+        result
     }
 
     /// Retrieve `name` as a JSON value.
@@ -826,6 +840,7 @@ impl LiminalDS {
         name: &str,
         version: Option<&LdsTimestamp>,
     ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
         let (data, meta, layer_idx) = self.get(name, version).await?;
         match &meta.content_type {
             ContentType::Json => {}
@@ -838,6 +853,7 @@ impl LiminalDS {
         let t = Instant::now();
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "json deserialize");
+        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
 }
