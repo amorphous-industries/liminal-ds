@@ -34,10 +34,37 @@
 # - Report wall-clock speedup
 
 # %%
+import logging
+import logging.handlers
+import queue
 import time
 import uuid
 
 import liminalds
+
+# %% [markdown]
+# ### Enable Rust telemetry
+#
+# LiminalDS emits structured log events from Rust via `pyo3-log`.
+# Setting the `liminalds` logger to `INFO` shows operation durations
+# (`total_ms`). Set to `DEBUG` for per-step breakdowns (individual S3
+# calls, codec timing).
+#
+# We use a `QueueHandler` so that Rust worker threads only enqueue log
+# records (no I/O), and a single `QueueListener` thread writes them out.
+# This avoids ZMQ socket exhaustion in Jupyter when many concurrent Rust
+# tasks emit logs simultaneously.
+
+# %%
+_log_queue = queue.SimpleQueue()
+_handler = logging.StreamHandler()
+_handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+_listener = logging.handlers.QueueListener(_log_queue, _handler, respect_handler_level=True)
+_listener.start()
+
+logging.getLogger().addHandler(logging.handlers.QueueHandler(_log_queue))
+logging.getLogger().setLevel(logging.WARNING)
+logging.getLogger("liminalds").setLevel(logging.INFO)
 
 # %%
 # --- Configuration -----------------------------------------------------------
