@@ -34,10 +34,26 @@
 # - Report wall-clock speedup
 
 # %%
+import logging
 import time
 import uuid
 
 import liminalds
+
+# %% [markdown]
+# ### Enable Rust telemetry
+#
+# LiminalDS emits structured log events from Rust via `pyo3-log`.
+# Setting the `liminalds` logger to `INFO` shows operation durations
+# (`total_ms`). Set to `DEBUG` for per-step breakdowns (individual S3
+# calls, codec timing).
+
+# %%
+logging.basicConfig(
+    format="%(levelname)s %(name)s: %(message)s",
+    level=logging.WARNING,
+)
+logging.getLogger("liminalds").setLevel(logging.INFO)
 
 # %%
 # --- Configuration -----------------------------------------------------------
