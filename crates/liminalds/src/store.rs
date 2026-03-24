@@ -156,7 +156,7 @@ impl LiminalDS {
             })?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put object index");
 
-        info!(%version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
+        info!(%name, %version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
@@ -338,7 +338,7 @@ impl LiminalDS {
             .await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
 
-        info!(total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
         Ok((data, meta, layer_idx))
     }
 
@@ -472,7 +472,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        info!(result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
+        info!(prefix = ?prefix, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
         Ok(results)
     }
 
@@ -513,7 +513,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by_key(|(m, _)| m.version);
-        info!(result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
+        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
         Ok(results)
     }
 
@@ -535,7 +535,7 @@ impl LiminalDS {
         let ct = ContentType::Feather { compression };
         let result = self.put(name, data, ct, user_metadata).await;
         if result.is_ok() {
-            info!(total_ms = t.elapsed().as_millis() as u64, "put_feather succeeded");
+            info!(%name, total_ms = t.elapsed().as_millis() as u64, "put_feather succeeded");
         }
         result
     }
@@ -566,7 +566,7 @@ impl LiminalDS {
         let t = Instant::now();
         let batch = feather_codec::decode(&data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather decode");
-        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
         Ok((batch, meta, layer_idx))
     }
 
@@ -606,7 +606,7 @@ impl LiminalDS {
                 LiminalDsError::S3(e.to_string())
             })?;
 
-        info!(%version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
+        info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
     }
 
@@ -664,7 +664,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
+        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
         out
     }
 
@@ -722,7 +722,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
+        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
         out
     }
 
@@ -780,7 +780,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
+        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
         out
     }
 
@@ -829,7 +829,7 @@ impl LiminalDS {
         let result = self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
             .await;
         if result.is_ok() {
-            info!(total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
+            info!(%name, total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
         }
         result
     }
@@ -859,7 +859,7 @@ impl LiminalDS {
         let t = Instant::now();
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
-        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
 }
@@ -1071,6 +1071,7 @@ pub async fn get_lineage(
     check_fresh: bool,
     concurrency: Option<usize>,
 ) -> Result<HashMap<String, LineageNode>, LiminalDsError> {
+    let t = Instant::now();
     if let Some(c) = concurrency {
         if c == 0 {
             return Err(LiminalDsError::InvalidLdsUri {
@@ -1287,7 +1288,7 @@ pub async fn get_lineage(
         }
     }
 
-    debug!(node_count = graph.len(), "get_lineage completed");
+    info!(%name, node_count = graph.len(), total_ms = t.elapsed().as_millis() as u64, "get_lineage succeeded");
     Ok(graph)
 }
 
