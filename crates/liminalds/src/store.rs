@@ -664,7 +664,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
         out
     }
 
@@ -722,7 +722,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
         out
     }
 
@@ -780,7 +780,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        info!(batch_size = out.len(), concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
         out
     }
 
