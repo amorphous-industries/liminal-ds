@@ -54,7 +54,7 @@ impl LiminalDS {
     /// Creates a new `LiminalDS` by loading AWS config from the environment.
     ///
     /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
-    #[instrument(skip_all, fields(layer_count = layers.len()))]
+    #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
         let client = aws_sdk_s3::Client::new(&config);
@@ -73,7 +73,7 @@ impl LiminalDS {
     ///
     /// Write ordering: data → metadata → objects (the objects key is the commit point).
     /// Returns the `SystemMetadata` for the newly written version.
-    #[instrument(skip(self, data, user_metadata), fields(name, content_type = ?content_type, data_size = data.len()))]
+    #[instrument(level = "debug", skip(self, data, user_metadata), fields(name, content_type = ?content_type, data_size = data.len()))]
     pub async fn put(
         &self,
         name: &str,
@@ -156,7 +156,7 @@ impl LiminalDS {
             })?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put object index");
 
-        info!(%version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
+        info!(%name, %version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
@@ -315,7 +315,7 @@ impl LiminalDS {
     ///
     /// Returns the raw data bytes, the associated `SystemMetadata`, and the
     /// index of the layer the item was found on.
-    #[instrument(skip(self), fields(name))]
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn get(
         &self,
         name: &str,
@@ -338,7 +338,7 @@ impl LiminalDS {
             .await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
 
-        info!(total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
         Ok((data, meta, layer_idx))
     }
 
@@ -448,11 +448,12 @@ impl LiminalDS {
     /// lexicographically by `(name, version)`.
     ///
     /// Each result includes the index of the layer the item was found on.
-    #[instrument(skip(self), fields(prefix))]
+    #[instrument(level = "debug", skip(self), fields(prefix))]
     pub async fn list(
         &self,
         prefix: Option<&str>,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+        let t = Instant::now();
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}/"),
@@ -471,7 +472,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        debug!(result_count = results.len(), "list completed");
+        info!(prefix = ?prefix, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
         Ok(results)
     }
 
@@ -479,11 +480,12 @@ impl LiminalDS {
     /// LDS timestamp (oldest first).  Deletion markers are included.
     ///
     /// Each result includes the index of the layer the item was found on.
-    #[instrument(skip(self), fields(name))]
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn list_versions(
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+        let t = Instant::now();
         let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
             return Err(LiminalDsError::VersionedUriNotAccepted {
@@ -511,7 +513,7 @@ impl LiminalDS {
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
         results.sort_by_key(|(m, _)| m.version);
-        debug!(result_count = results.len(), "list_versions completed");
+        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
         Ok(results)
     }
 
@@ -519,7 +521,7 @@ impl LiminalDS {
     ///
     /// The batch is serialized to Feather v2 (Arrow IPC file format) with the
     /// given compression, then stored via the normal put path.
-    #[instrument(skip(self, batch, user_metadata), fields(name))]
+    #[instrument(level = "debug", skip(self, batch, user_metadata), fields(name))]
     pub async fn put_feather(
         &self,
         name: &str,
@@ -533,7 +535,7 @@ impl LiminalDS {
         let ct = ContentType::Feather { compression };
         let result = self.put(name, data, ct, user_metadata).await;
         if result.is_ok() {
-            info!(total_ms = t.elapsed().as_millis() as u64, "put_feather succeeded");
+            info!(%name, total_ms = t.elapsed().as_millis() as u64, "put_feather succeeded");
         }
         result
     }
@@ -545,7 +547,7 @@ impl LiminalDS {
     ///
     /// Returns the RecordBatch, metadata, and the index of the layer the item
     /// was found on.
-    #[instrument(skip(self), fields(name))]
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn get_feather(
         &self,
         name: &str,
@@ -564,7 +566,7 @@ impl LiminalDS {
         let t = Instant::now();
         let batch = feather_codec::decode(&data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather decode");
-        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_feather succeeded");
         Ok((batch, meta, layer_idx))
     }
 
@@ -573,8 +575,9 @@ impl LiminalDS {
     /// The marker is written as `objects/{name}.{version}.DELETED` where `version`
     /// is a freshly generated LDS timestamp. Subsequent reads and listings will
     /// treat the item as deleted.
-    #[instrument(skip(self), fields(name))]
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
+        let t = Instant::now();
         let layer = self
             .layers
             .last()
@@ -603,7 +606,7 @@ impl LiminalDS {
                 LiminalDsError::S3(e.to_string())
             })?;
 
-        debug!(%version, "delete succeeded");
+        info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
     }
 
@@ -618,12 +621,13 @@ impl LiminalDS {
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
     /// 64 — `get_metadata` is I/O-bound (S3 GET), so a value far above the
     /// CPU core count is appropriate. Must be >= 1.
-    #[instrument(skip(self, items), fields(batch_size = items.len(), concurrency))]
+    #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_metadata(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
+        let t = Instant::now();
         let concurrency = concurrency.unwrap_or(64);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
@@ -660,7 +664,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        debug!(batch_size = out.len(), "batch_get_metadata completed");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
         out
     }
 
@@ -675,12 +679,13 @@ impl LiminalDS {
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
     /// 64. Panics if `concurrency` is `Some(0)`.
-    #[instrument(skip(self, items), fields(batch_size = items.len(), concurrency))]
+    #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_feather(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
+        let t = Instant::now();
         let concurrency = concurrency.unwrap_or(64);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
@@ -717,7 +722,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        debug!(batch_size = out.len(), "batch_get_feather completed");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
         out
     }
 
@@ -729,12 +734,13 @@ impl LiminalDS {
     ///
     /// `concurrency` caps the number of in-flight S3 operations. Defaults to
     /// 64. Panics if `concurrency` is `Some(0)`.
-    #[instrument(skip(self, items), fields(batch_size = items.len(), concurrency))]
+    #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_raw(
         &self,
         items: &[(&str, Option<LdsTimestamp>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
+        let t = Instant::now();
         let concurrency = concurrency.unwrap_or(64);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
@@ -774,7 +780,7 @@ impl LiminalDS {
                 Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
             });
         }
-        debug!(batch_size = out.len(), "batch_get_raw completed");
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
         out
     }
 
@@ -810,7 +816,7 @@ impl LiminalDS {
     ///
     /// Serializes `data` to bytes, stores with `ContentType::Json`.
     /// Accepts bare item names or absolute `lds://` URIs.
-    #[instrument(skip(self, data, user_metadata), fields(name))]
+    #[instrument(level = "debug", skip(self, data, user_metadata), fields(name))]
     pub async fn put_json(
         &self,
         name: &str,
@@ -823,7 +829,7 @@ impl LiminalDS {
         let result = self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
             .await;
         if result.is_ok() {
-            info!(total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
+            info!(%name, total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
         }
         result
     }
@@ -834,7 +840,7 @@ impl LiminalDS {
     /// stored content type is not JSON.
     ///
     /// Returns the deserialized value, metadata, and layer index.
-    #[instrument(skip(self), fields(name))]
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn get_json(
         &self,
         name: &str,
@@ -853,7 +859,7 @@ impl LiminalDS {
         let t = Instant::now();
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
-        info!(total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
+        info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
 }
@@ -1056,7 +1062,7 @@ async fn resolve_seed(
 /// any of the provided stores. An unversioned seed resolves to the latest
 /// version. All stores referenced by the lineage graph must be included in
 /// `stores`.
-#[instrument(skip(stores), fields(name, depth, check_fresh, store_count = stores.len()))]
+#[instrument(level = "debug", skip(stores), fields(name, depth, check_fresh, store_count = stores.len()))]
 pub async fn get_lineage(
     stores: &[&LiminalDS],
     name: &str,
@@ -1065,6 +1071,7 @@ pub async fn get_lineage(
     check_fresh: bool,
     concurrency: Option<usize>,
 ) -> Result<HashMap<String, LineageNode>, LiminalDsError> {
+    let t = Instant::now();
     if let Some(c) = concurrency {
         if c == 0 {
             return Err(LiminalDsError::InvalidLdsUri {
@@ -1281,7 +1288,7 @@ pub async fn get_lineage(
         }
     }
 
-    debug!(node_count = graph.len(), "get_lineage completed");
+    info!(%name, node_count = graph.len(), total_ms = t.elapsed().as_millis() as u64, "get_lineage succeeded");
     Ok(graph)
 }
 
