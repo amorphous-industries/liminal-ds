@@ -34,6 +34,7 @@
 # - Report wall-clock speedup
 
 # %%
+import json
 import logging
 import logging.handlers
 import queue
@@ -513,7 +514,6 @@ corpus = {
         for i in range(40)
     ],
 }
-import json
 raw_size = len(json.dumps(corpus).encode())
 print(f"Uncompressed JSON size: {raw_size:,} bytes ({raw_size / 1024:.1f} KB)")
 
