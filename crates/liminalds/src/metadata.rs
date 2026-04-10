@@ -39,13 +39,47 @@ impl FromStr for FeatherCompression {
     }
 }
 
+/// Compression codec applied to JSON data by liminal-ds before storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonCompression {
+    #[default]
+    None,
+    Lz4,
+    Zstd,
+}
+
+impl fmt::Display for JsonCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsonCompression::None => write!(f, "none"),
+            JsonCompression::Lz4 => write!(f, "lz4"),
+            JsonCompression::Zstd => write!(f, "zstd"),
+        }
+    }
+}
+
+impl FromStr for JsonCompression {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(JsonCompression::None),
+            "lz4" => Ok(JsonCompression::Lz4),
+            "zstd" => Ok(JsonCompression::Zstd),
+            other => Err(format!("unknown json compression: '{other}'")),
+        }
+    }
+}
+
 /// Describes the content type and format-specific metadata of a stored item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentType {
     Feather {
         compression: FeatherCompression,
     },
-    Json,
+    Json {
+        compression: JsonCompression,
+    },
     Binary {
         /// A MIME type string, e.g. `application/octet-stream`.
         mime_type: String,
@@ -67,10 +101,17 @@ impl Serialize for ContentType {
                 map.serialize_entry("compression", &compression.to_string())?;
                 map.end()
             }
-            ContentType::Json => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("content_type", "json")?;
-                map.end()
+            ContentType::Json { compression } => {
+                if *compression == JsonCompression::None {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry("content_type", "json")?;
+                    map.end()
+                } else {
+                    let mut map = serializer.serialize_map(Some(2))?;
+                    map.serialize_entry("content_type", "json")?;
+                    map.serialize_entry("compression", &compression.to_string())?;
+                    map.end()
+                }
             }
             ContentType::Binary { mime_type } => {
                 let mut map = serializer.serialize_map(Some(2))?;
@@ -105,7 +146,15 @@ impl<'de> Deserialize<'de> for ContentType {
                     .map_err(|e| serde::de::Error::custom(e))?;
                 Ok(ContentType::Feather { compression })
             }
-            "json" => Ok(ContentType::Json),
+            "json" => {
+                let compression = map
+                    .get("compression")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .parse::<JsonCompression>()
+                    .map_err(|e| serde::de::Error::custom(e))?;
+                Ok(ContentType::Json { compression })
+            }
             "binary" => {
                 let mime_type = map
                     .get("mime_type")
@@ -169,10 +218,54 @@ mod tests {
 
     #[test]
     fn content_type_json_round_trip() {
-        let ct = ContentType::Json;
+        let ct = ContentType::Json { compression: JsonCompression::None };
         let json = serde_json::to_string(&ct).expect("serialize");
         let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_json_lz4_round_trip() {
+        let ct = ContentType::Json { compression: JsonCompression::Lz4 };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_json_zstd_round_trip() {
+        let ct = ContentType::Json { compression: JsonCompression::Zstd };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        let parsed: ContentType = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(ct, parsed);
+    }
+
+    #[test]
+    fn content_type_json_backward_compat_no_compression_field() {
+        // Old metadata format: {"content_type":"json"} with no compression field
+        let json = r#"{"content_type":"json"}"#;
+        let parsed: ContentType = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(
+            parsed,
+            ContentType::Json { compression: JsonCompression::None }
+        );
+    }
+
+    #[test]
+    fn content_type_json_none_serializes_without_compression() {
+        // Uncompressed JSON should serialize identically to the old format
+        let ct = ContentType::Json { compression: JsonCompression::None };
+        let json = serde_json::to_string(&ct).expect("serialize");
+        assert_eq!(json, r#"{"content_type":"json"}"#);
+    }
+
+    #[test]
+    fn json_compression_display_parse_round_trip() {
+        for c in [JsonCompression::None, JsonCompression::Lz4, JsonCompression::Zstd] {
+            let s = c.to_string();
+            let parsed: JsonCompression = s.parse().expect("parse");
+            assert_eq!(c, parsed);
+        }
     }
 
     #[test]
@@ -257,7 +350,7 @@ mod tests {
             name: "my/item".to_string(),
             version: ts,
             size: 42,
-            content_type: ContentType::Json,
+            content_type: ContentType::Json { compression: JsonCompression::None },
             written_at: chrono::Utc::now(),
             user_metadata: serde_json::json!({ "author": "test" }),
         };

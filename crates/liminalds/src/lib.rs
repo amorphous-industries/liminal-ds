@@ -1,5 +1,6 @@
 pub mod feather;
 pub mod error;
+pub mod json_codec;
 pub mod layer;
 pub mod metadata;
 pub mod object_key;
@@ -9,7 +10,7 @@ pub mod uri;
 
 pub use error::LiminalDsError;
 pub use layer::Layer;
-pub use metadata::{ContentType, FeatherCompression, SystemMetadata};
+pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 pub use store::{get_lineage, LineageNode, LiminalDS};
 pub use timestamp::LdsTimestamp;
 pub use uri::LdsUri;

@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
+use crate::json_codec;
 use crate::layer::Layer;
-use crate::metadata::{ContentType, FeatherCompression, SystemMetadata};
+use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
 };
@@ -814,20 +815,25 @@ impl LiminalDS {
 
     /// Write a JSON value as a new version of `name`.
     ///
-    /// Serializes `data` to bytes, stores with `ContentType::Json`.
+    /// Serializes `data` to bytes, optionally compresses with the given
+    /// `compression` codec, and stores with `ContentType::Json`.
+    /// `JsonCompression::None` stores uncompressed (backward-compatible
+    /// with the legacy `{"content_type":"json"}` metadata format).
     /// Accepts bare item names or absolute `lds://` URIs.
     #[instrument(level = "debug", skip(self, data, user_metadata), fields(name))]
     pub async fn put_json(
         &self,
         name: &str,
         data: &serde_json::Value,
+        compression: JsonCompression,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
         let t = Instant::now();
-        let bytes = serde_json::to_vec(data)?;
+        let raw = serde_json::to_vec(data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json serialize");
-        let result = self.put(name, Bytes::from(bytes), ContentType::Json, user_metadata)
-            .await;
+        let bytes = json_codec::compress(raw, compression)?;
+        let ct = ContentType::Json { compression };
+        let result = self.put(name, bytes, ct, user_metadata).await;
         if result.is_ok() {
             info!(%name, total_ms = t.elapsed().as_millis() as u64, "put_json succeeded");
         }
@@ -848,16 +854,17 @@ impl LiminalDS {
     ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
         let get_start = Instant::now();
         let (data, meta, layer_idx) = self.get(name, version).await?;
-        match &meta.content_type {
-            ContentType::Json => {}
+        let compression = match &meta.content_type {
+            ContentType::Json { compression } => *compression,
             other => {
                 return Err(LiminalDsError::UnsupportedContentType {
                     content_type: format!("expected json, got {:?}", other),
                 })
             }
-        }
+        };
         let t = Instant::now();
-        let value: serde_json::Value = serde_json::from_slice(&data)?;
+        let decompressed = json_codec::decompress(data, compression)?;
+        let value: serde_json::Value = serde_json::from_slice(&decompressed)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))

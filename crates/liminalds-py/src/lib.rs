@@ -10,8 +10,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
 use liminalds_core::{
-    FeatherCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS, LiminalDsError,
-    SystemMetadata,
+    FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS,
+    LiminalDsError, SystemMetadata, json_codec,
 };
 
 // ---------------------------------------------------------------------------
@@ -119,8 +119,9 @@ fn content_type_to_py<'py>(py: Python<'py>, ct: &ContentType) -> PyResult<Bound<
             dict.set_item("type", "binary")?;
             dict.set_item("mime_type", mime_type)?;
         }
-        ContentType::Json => {
+        ContentType::Json { compression } => {
             dict.set_item("type", "json")?;
+            dict.set_item("compression", compression.to_string())?;
         }
         ContentType::Feather { compression } => {
             dict.set_item("type", "feather")?;
@@ -299,6 +300,12 @@ fn _resolve_uri(uri_str: &str, layer_roots: Vec<String>) -> PyResult<(String, Op
 /// Parse a Python string into a `FeatherCompression` value.
 fn parse_compression(s: &str) -> PyResult<FeatherCompression> {
     s.parse::<FeatherCompression>()
+        .map_err(|e| PyValueError::new_err(e))
+}
+
+/// Parse a Python string into a `JsonCompression` value.
+fn parse_json_compression(s: &str) -> PyResult<JsonCompression> {
+    s.parse::<JsonCompression>()
         .map_err(|e| PyValueError::new_err(e))
 }
 
@@ -598,15 +605,19 @@ impl PyLiminalDS {
     /// auto-serialized based on `content_type`:
     ///
     /// - `"binary"` — `data` must be bytes-like
-    /// - `"json"` — bytes-like stored directly; any other object is serialized
-    ///   via `json.dumps` (same path as `put_json`)
+    /// - `"json"` — bytes-like or Python object; optionally compressed
+    ///   before storage (same path as `put_json`)
     /// - `"feather"` — bytes-like stored directly; a pyarrow RecordBatch/Table
     ///   is serialized via Feather; a pandas DataFrame is first converted to
     ///   a pyarrow Table (same path as `put_dataframe`)
     ///
+    /// `compression` defaults to `"default"`, which resolves per content type:
+    /// `"lz4"` for feather, `"none"` for json. Explicit values: `"none"`,
+    /// `"lz4"`, `"zstd"`.
+    ///
     /// `name` may be a bare item name or an unversioned `lds://` URI
     /// matching the store's write layer.
-    #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None, compression="lz4"))]
+    #[pyo3(signature = (name, data, content_type, user_metadata=None, mime_type=None, compression="default"))]
     fn put<'py>(
         &self,
         py: Python<'py>,
@@ -636,13 +647,19 @@ impl PyLiminalDS {
                 })
             }
             "json" => {
+                let json_comp = if compression == "default" {
+                    JsonCompression::None
+                } else {
+                    parse_json_compression(compression)?
+                };
                 if is_bytes_like(data) {
-                    // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
+                    // Raw bytes-like path (bytes, bytearray, memoryview) — compress & store
                     let raw: Vec<u8> = data.extract()?;
-                    let ct = ContentType::Json;
-                    let data = Bytes::from(raw);
+                    let compressed = json_codec::compress(raw, json_comp)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    let ct = ContentType::Json { compression: json_comp };
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                        let meta = inner.put(&name, data, ct, user_meta).await.map_err(map_err)?;
+                        let meta = inner.put(&name, compressed, ct, user_meta).await.map_err(map_err)?;
                         let wl = get_write_layer(&inner)?;
                         Python::attach(|py| metadata_to_dict(py, meta, wl))
                     })
@@ -653,14 +670,18 @@ impl PyLiminalDS {
                     let value: serde_json::Value = serde_json::from_str(&json_str)
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                        let meta = inner.put_json(&name, &value, user_meta).await.map_err(map_err)?;
+                        let meta = inner.put_json(&name, &value, json_comp, user_meta).await.map_err(map_err)?;
                         let wl = get_write_layer(&inner)?;
                         Python::attach(|py| metadata_to_dict(py, meta, wl))
                     })
                 }
             }
             "feather" => {
-                let comp = parse_compression(compression)?;
+                let comp = if compression == "default" {
+                    FeatherCompression::Lz4
+                } else {
+                    parse_compression(compression)?
+                };
                 if is_bytes_like(data) {
                     // Raw bytes-like path (bytes, bytearray, memoryview) — store directly
                     let raw: Vec<u8> = data.extract()?;
@@ -772,8 +793,10 @@ impl PyLiminalDS {
 
             // Deserialize outside the GIL based on content_type (same as batch_get)
             let parsed = match &meta.content_type {
-                ContentType::Json => {
-                    let value: serde_json::Value = serde_json::from_slice(&data)
+                ContentType::Json { compression } => {
+                    let decompressed = json_codec::decompress(data, *compression)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    let value: serde_json::Value = serde_json::from_slice(&decompressed)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                     ParsedItem::Json(value)
                 }
@@ -1047,16 +1070,17 @@ impl PyLiminalDS {
                     .into_iter()
                     .map(|r| {
                         r.and_then(|(data, meta, layer_idx)| {
-                            match &meta.content_type {
-                                ContentType::Json => {}
+                            let compression = match &meta.content_type {
+                                ContentType::Json { compression } => *compression,
                                 other => {
                                     return Err(LiminalDsError::UnsupportedContentType {
                                         content_type: format!("{:?}", other),
                                     });
                                 }
-                            }
+                            };
+                            let decompressed = json_codec::decompress(data, compression)?;
                             let value: serde_json::Value =
-                                serde_json::from_slice(&data)?;
+                                serde_json::from_slice(&decompressed)?;
                             Ok((value, meta, layer_idx))
                         })
                     })
@@ -1137,9 +1161,10 @@ impl PyLiminalDS {
                     .map(|r| {
                         r.and_then(|(data, meta, layer_idx)| {
                             let parsed = match &meta.content_type {
-                                ContentType::Json => {
+                                ContentType::Json { compression } => {
+                                    let decompressed = json_codec::decompress(data, *compression)?;
                                     let value: serde_json::Value =
-                                        serde_json::from_slice(&data)?;
+                                        serde_json::from_slice(&decompressed)?;
                                     ParsedItem::Json(value)
                                 }
                                 ContentType::Feather { .. } => {
@@ -1352,15 +1377,17 @@ impl PyLiminalDS {
     /// ```python
     /// meta = await store.put_json("config/settings", {"key": "value"})
     /// ```
-    #[pyo3(signature = (name, data, user_metadata=None))]
+    #[pyo3(signature = (name, data, user_metadata=None, *, compression="none"))]
     fn put_json<'py>(
         &self,
         py: Python<'py>,
         name: String,
         data: &Bound<'py, PyAny>,
         user_metadata: Option<&Bound<'py, PyAny>>,
+        compression: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let comp = parse_json_compression(compression)?;
         let user_meta = py_user_metadata_to_json(py, user_metadata)?;
 
         // Convert Python object → serde_json::Value while we hold the GIL.
@@ -1369,10 +1396,10 @@ impl PyLiminalDS {
         let value: serde_json::Value = serde_json::from_str(&json_str)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-        // Delegate to Rust put_json — serializes to bytes GIL-free.
+        // Delegate to Rust put_json — serializes to bytes and compresses GIL-free.
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let meta = inner
-                .put_json(&name, &value, user_meta)
+                .put_json(&name, &value, comp, user_meta)
                 .await
                 .map_err(map_err)?;
             let wl = get_write_layer(&inner)?;

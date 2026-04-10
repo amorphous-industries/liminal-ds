@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS};
+use liminalds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -206,7 +206,7 @@ async fn test_get_feather_on_non_feather_item() {
         .put(
             "json/item",
             Bytes::from_static(b"{}"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await
@@ -336,7 +336,7 @@ async fn test_batch_get_metadata_all_found() {
         .put(
             "batch/b",
             Bytes::from_static(b"bbb"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await
@@ -358,7 +358,7 @@ async fn test_batch_get_metadata_all_found() {
     let (got_b, _) = results[1].as_ref().expect("batch/b should succeed");
     assert_eq!(got_b.name, "batch/b");
     assert_eq!(got_b.version, meta_b.version);
-    assert!(matches!(got_b.content_type, ContentType::Json));
+    assert!(matches!(got_b.content_type, ContentType::Json { .. }));
 }
 
 #[tokio::test]
@@ -459,7 +459,7 @@ async fn test_batch_get_raw_all_found() {
         .put(
             "raw/b",
             Bytes::from_static(b"beta"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await
