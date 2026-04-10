@@ -1377,14 +1377,14 @@ impl PyLiminalDS {
     /// ```python
     /// meta = await store.put_json("config/settings", {"key": "value"})
     /// ```
-    #[pyo3(signature = (name, data, compression="none", user_metadata=None))]
+    #[pyo3(signature = (name, data, user_metadata=None, *, compression="none"))]
     fn put_json<'py>(
         &self,
         py: Python<'py>,
         name: String,
         data: &Bound<'py, PyAny>,
-        compression: &str,
         user_metadata: Option<&Bound<'py, PyAny>>,
+        compression: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         let comp = parse_json_compression(compression)?;

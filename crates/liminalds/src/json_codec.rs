@@ -23,6 +23,7 @@ pub fn compress(data: Vec<u8>, compression: JsonCompression) -> Result<Bytes, Li
             Ok(Bytes::from(buf))
         }
         JsonCompression::Zstd => {
+            // Level 0 = zstd default (level 3): good speed/ratio tradeoff.
             let buf = zstd::encode_all(data.as_slice(), 0).map_err(|e| {
                 LiminalDsError::Serialization(format!("zstd compress: {e}"))
             })?;
