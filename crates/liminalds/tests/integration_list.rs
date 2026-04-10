@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{FeatherCompression, ContentType, LiminalDS};
+use liminalds::{FeatherCompression, JsonCompression, ContentType, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -22,15 +22,15 @@ async fn test_list_all() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
-        .put("a/one", Bytes::from_static(b"1"), ContentType::Json, serde_json::Value::Null)
+        .put("a/one", Bytes::from_static(b"1"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put a/one");
     store
-        .put("b/two", Bytes::from_static(b"2"), ContentType::Json, serde_json::Value::Null)
+        .put("b/two", Bytes::from_static(b"2"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put b/two");
     store
-        .put("c/three", Bytes::from_static(b"3"), ContentType::Json, serde_json::Value::Null)
+        .put("c/three", Bytes::from_static(b"3"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put c/three");
 
@@ -50,20 +50,20 @@ async fn test_list_prefix() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
-        .put("sensors/temp", Bytes::from_static(b"t"), ContentType::Json, serde_json::Value::Null)
+        .put("sensors/temp", Bytes::from_static(b"t"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put sensors/temp");
     store
         .put(
             "sensors/humidity",
             Bytes::from_static(b"h"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await
         .expect("put sensors/humidity");
     store
-        .put("logs/error", Bytes::from_static(b"e"), ContentType::Json, serde_json::Value::Null)
+        .put("logs/error", Bytes::from_static(b"e"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put logs/error");
 
@@ -85,12 +85,12 @@ async fn test_list_includes_all_versions() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
-        .put("data/sensor", Bytes::from_static(b"v1"), ContentType::Json, serde_json::Value::Null)
+        .put("data/sensor", Bytes::from_static(b"v1"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("first put");
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     store
-        .put("data/sensor", Bytes::from_static(b"v2"), ContentType::Json, serde_json::Value::Null)
+        .put("data/sensor", Bytes::from_static(b"v2"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("second put");
 
@@ -116,17 +116,17 @@ async fn test_list_versions() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
-        .put("readings/x", Bytes::from_static(b"a"), ContentType::Json, serde_json::Value::Null)
+        .put("readings/x", Bytes::from_static(b"a"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("first put");
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     store
-        .put("readings/x", Bytes::from_static(b"b"), ContentType::Json, serde_json::Value::Null)
+        .put("readings/x", Bytes::from_static(b"b"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("second put");
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     store
-        .put("readings/x", Bytes::from_static(b"c"), ContentType::Json, serde_json::Value::Null)
+        .put("readings/x", Bytes::from_static(b"c"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("third put");
 
@@ -158,7 +158,7 @@ async fn test_list_mixed_feather_and_json() {
 
     // Write a JSON item
     store
-        .put("data/json", Bytes::from_static(b"{}"), ContentType::Json, serde_json::Value::Null)
+        .put("data/json", Bytes::from_static(b"{}"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put json");
 
@@ -184,7 +184,7 @@ async fn test_list_mixed_feather_and_json() {
     );
 
     let (json_item, _) = results.iter().find(|(m, _)| m.name == "data/json").expect("should find json item");
-    assert_eq!(json_item.content_type, ContentType::Json);
+    assert_eq!(json_item.content_type, ContentType::Json { compression: JsonCompression::None });
 }
 
 #[tokio::test]
@@ -194,12 +194,12 @@ async fn test_list_versions_dotted_name() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     store
-        .put("config.json", Bytes::from_static(b"v1"), ContentType::Json, serde_json::Value::Null)
+        .put("config.json", Bytes::from_static(b"v1"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("first put");
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     store
-        .put("config.json", Bytes::from_static(b"v2"), ContentType::Json, serde_json::Value::Null)
+        .put("config.json", Bytes::from_static(b"v2"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("second put");
 
@@ -216,11 +216,11 @@ async fn test_list_versions_dot_prefix_overlap() {
 
     // Create two items that share a dot-prefix: "data" and "data.csv"
     store
-        .put("data", Bytes::from_static(b"plain"), ContentType::Json, serde_json::Value::Null)
+        .put("data", Bytes::from_static(b"plain"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put data");
     store
-        .put("data.csv", Bytes::from_static(b"csv"), ContentType::Json, serde_json::Value::Null)
+        .put("data.csv", Bytes::from_static(b"csv"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put data.csv");
 

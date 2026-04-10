@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{FeatherCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
+use liminalds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -129,14 +129,14 @@ async fn test_put_json() {
         .put(
             "events/click",
             data,
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({"source": "test"}),
         )
         .await
         .expect("put should succeed");
 
     assert_eq!(meta.name, "events/click");
-    assert_eq!(meta.content_type, ContentType::Json);
+    assert_eq!(meta.content_type, ContentType::Json { compression: JsonCompression::None });
 
     // Verify the object index key exists.
     let version_str = meta.version.to_string();
@@ -157,7 +157,7 @@ async fn test_put_invalid_name() {
         .put(
             "invalid.LDS.name",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await;

@@ -1,7 +1,7 @@
 mod common;
 
 use bytes::Bytes;
-use liminalds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
+use liminalds::{ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -22,7 +22,7 @@ async fn put_with_parents(
         .put(
             name,
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             user_metadata,
         )
         .await
@@ -312,7 +312,7 @@ async fn test_put_rejects_unversioned_parent_uri() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "parents": ["lds://some-bucket/some-prefix/items/parent"] }),
         )
         .await;
@@ -335,7 +335,7 @@ async fn test_put_rejects_relative_parent_uri() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "parents": ["items/parent?version=LDS20260308.143022.518734Z"] }),
         )
         .await;
@@ -358,7 +358,7 @@ async fn test_put_rejects_non_string_parent() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "parents": [123] }),
         )
         .await;
@@ -381,7 +381,7 @@ async fn test_put_rejects_parents_not_array() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "parents": "not-an-array" }),
         )
         .await;
@@ -404,7 +404,7 @@ async fn test_put_accepts_valid_parent_uris() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({
                 "parents": [
                     "lds://some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z",
@@ -427,7 +427,7 @@ async fn test_put_accepts_no_parents_key() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "other": "stuff" }),
         )
         .await;
@@ -445,7 +445,7 @@ async fn test_put_accepts_null_parents() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({ "parents": null }),
         )
         .await;
@@ -463,7 +463,7 @@ async fn test_put_accepts_null_user_metadata() {
         .put(
             "items/child",
             Bytes::from_static(b"data"),
-            ContentType::Json,
+            ContentType::Json { compression: JsonCompression::None },
             serde_json::Value::Null,
         )
         .await;
