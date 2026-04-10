@@ -149,6 +149,14 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
 }
 ```
 
+JSON items may optionally include a `compression` field. When absent, the data is uncompressed (backward-compatible with older versions):
+```json
+{
+  "content_type": "json",
+  "compression": "lz4"
+}
+```
+
 **Feather:**
 ```json
 {
@@ -199,7 +207,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, FeatherCompression, ContentType};
+use liminalds::{LiminalDS, FeatherCompression, JsonCompression, ContentType};
 use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
@@ -207,8 +215,12 @@ let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?
 // -- Typed methods ---------------------------------------------------------
 
 // JSON: auto-serializes/deserializes serde_json::Value.
-let meta = store.put_json("config/settings", &serde_json::json!({"key": "value"}), serde_json::json!({})).await?;
+let meta = store.put_json("config/settings", &serde_json::json!({"key": "value"}), JsonCompression::None, serde_json::json!({})).await?;
 let (data, meta, _) = store.get_json("config/settings", None).await?;
+
+// JSON with compression — lz4 or zstd reduce S3 storage for large payloads.
+let meta = store.put_json("corpus/docs", &large_json, JsonCompression::Lz4, serde_json::json!({})).await?;
+let (data, meta, _) = store.get_json("corpus/docs", None).await?;  // decompresses automatically
 
 // Feather: put/get Arrow RecordBatches as Feather v2.
 let meta = store.put_feather("models/embeddings/v1", &record_batch, FeatherCompression::Lz4, serde_json::json!({})).await?;
@@ -220,7 +232,7 @@ let (batch, meta, _) = store.get_feather("models/embeddings/v1", None).await?;
 let meta = store.put(
     "sensors/temperature/station42",
     Bytes::from(b"{\"temp\": 23.5}".to_vec()),
-    ContentType::Json,
+    ContentType::Json { compression: JsonCompression::None },
     serde_json::json!({"source": "iot"}),
 ).await?;
 
@@ -230,7 +242,7 @@ let versions = store.list_versions("config/settings").await?;
 store.delete("sensors/temperature/station42").await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
-let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, serde_json::json!({})).await?;
+let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
 
 ### Python
@@ -254,6 +266,10 @@ async def main():
     meta = await store.put_json("config/settings", {"key": "value", "count": 42})
     data, meta = await store.get_json("config/settings")
     data, meta = await store.get_json("config/settings", version=meta["version"])
+
+    # JSON with compression — lz4 or zstd reduce S3 storage for large payloads.
+    meta = await store.put_json("corpus/docs", large_dict, compression="lz4")
+    data, meta = await store.get_json("corpus/docs")  # decompresses automatically
 
     # Feather: put/get pyarrow RecordBatches as Feather v2.
     import pyarrow as pa

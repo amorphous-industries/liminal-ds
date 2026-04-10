@@ -492,3 +492,67 @@ json_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is 
 arrow_count = sum(1 for _, t in zip(mixed_results, mixed_expected_types) if t is pa.RecordBatch)
 print(f"All {len(mixed_results)} results verified: {json_count} JSON + {arrow_count} Arrow")
 print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed / len(mixed_uris) * 1000:.1f} ms/item)")
+
+# %% [markdown]
+# ## Section 4 — JSON Compression
+#
+# `put_json` supports optional `compression` (`"lz4"`, `"zstd"`, or `"none"`).
+# Compression is applied transparently before upload and reversed on read —
+# no extra arguments needed on `get_json` or `get`.
+#
+# This is useful for large text corpora or verbose JSON payloads where S3
+# storage cost matters. LZ4 adds negligible CPU overhead; Zstd compresses
+# harder at slightly more cost.
+
+# %%
+# --- Build a representative JSON payload (~100 KB of text) -------------------
+corpus = {
+    "title": "Compression Demo",
+    "paragraphs": [
+        f"Paragraph {i}: " + "The quick brown fox jumps over the lazy dog. " * 50
+        for i in range(40)
+    ],
+}
+import json
+raw_size = len(json.dumps(corpus).encode())
+print(f"Uncompressed JSON size: {raw_size:,} bytes ({raw_size / 1024:.1f} KB)")
+
+# %% [markdown]
+# ### Write the same payload with each compression option
+
+# %%
+meta_none = await store.put_json("compress/none", corpus)
+meta_lz4  = await store.put_json("compress/lz4",  corpus, compression="lz4")
+meta_zstd = await store.put_json("compress/zstd", corpus, compression="zstd")
+
+print(f"  none: {meta_none['size']:>8,} bytes")
+print(f"  lz4:  {meta_lz4['size']:>8,} bytes  ({meta_lz4['size'] / meta_none['size']:.1%} of original)")
+print(f"  zstd: {meta_zstd['size']:>8,} bytes  ({meta_zstd['size'] / meta_none['size']:.1%} of original)")
+
+# %% [markdown]
+# ### Read back — decompression is automatic
+#
+# `get_json` and `get` detect the compression codec from stored metadata.
+# No compression argument is needed on the read side.
+
+# %%
+data_none, _ = await store.get_json("compress/none")
+data_lz4,  _ = await store.get_json("compress/lz4")
+data_zstd, _ = await store.get_json("compress/zstd")
+
+assert data_none == data_lz4 == data_zstd == corpus
+print("All three round-trips match the original payload.")
+
+# %% [markdown]
+# ### Generic `put()` also supports JSON compression
+
+# %%
+meta_generic = await store.put(
+    "compress/generic-lz4",
+    corpus,
+    content_type="json",
+    compression="lz4",
+)
+data_generic, _ = await store.get("compress/generic-lz4")
+assert data_generic == corpus
+print(f"Generic put/get round-trip OK. Stored size: {meta_generic['size']:,} bytes")
