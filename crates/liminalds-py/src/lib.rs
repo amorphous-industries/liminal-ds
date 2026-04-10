@@ -605,11 +605,15 @@ impl PyLiminalDS {
     /// auto-serialized based on `content_type`:
     ///
     /// - `"binary"` — `data` must be bytes-like
-    /// - `"json"` — bytes-like stored directly; any other object is serialized
-    ///   via `json.dumps` (same path as `put_json`)
+    /// - `"json"` — bytes-like or Python object; optionally compressed
+    ///   before storage (same path as `put_json`)
     /// - `"feather"` — bytes-like stored directly; a pyarrow RecordBatch/Table
     ///   is serialized via Feather; a pandas DataFrame is first converted to
     ///   a pyarrow Table (same path as `put_dataframe`)
+    ///
+    /// `compression` defaults to `"default"`, which resolves per content type:
+    /// `"lz4"` for feather, `"none"` for json. Explicit values: `"none"`,
+    /// `"lz4"`, `"zstd"`.
     ///
     /// `name` may be a bare item name or an unversioned `lds://` URI
     /// matching the store's write layer.
@@ -651,7 +655,7 @@ impl PyLiminalDS {
                 if is_bytes_like(data) {
                     // Raw bytes-like path (bytes, bytearray, memoryview) — compress & store
                     let raw: Vec<u8> = data.extract()?;
-                    let compressed = json_codec::compress(&raw, json_comp)
+                    let compressed = json_codec::compress(raw, json_comp)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                     let ct = ContentType::Json { compression: json_comp };
                     pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -790,7 +794,7 @@ impl PyLiminalDS {
             // Deserialize outside the GIL based on content_type (same as batch_get)
             let parsed = match &meta.content_type {
                 ContentType::Json { compression } => {
-                    let decompressed = json_codec::decompress(&data, *compression)
+                    let decompressed = json_codec::decompress(data, *compression)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                     let value: serde_json::Value = serde_json::from_slice(&decompressed)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -1074,7 +1078,7 @@ impl PyLiminalDS {
                                     });
                                 }
                             };
-                            let decompressed = json_codec::decompress(&data, compression)?;
+                            let decompressed = json_codec::decompress(data, compression)?;
                             let value: serde_json::Value =
                                 serde_json::from_slice(&decompressed)?;
                             Ok((value, meta, layer_idx))
@@ -1158,7 +1162,7 @@ impl PyLiminalDS {
                         r.and_then(|(data, meta, layer_idx)| {
                             let parsed = match &meta.content_type {
                                 ContentType::Json { compression } => {
-                                    let decompressed = json_codec::decompress(&data, *compression)?;
+                                    let decompressed = json_codec::decompress(data, *compression)?;
                                     let value: serde_json::Value =
                                         serde_json::from_slice(&decompressed)?;
                                     ParsedItem::Json(value)

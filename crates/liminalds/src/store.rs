@@ -815,7 +815,10 @@ impl LiminalDS {
 
     /// Write a JSON value as a new version of `name`.
     ///
-    /// Serializes `data` to bytes, stores with `ContentType::Json`.
+    /// Serializes `data` to bytes, optionally compresses with the given
+    /// `compression` codec, and stores with `ContentType::Json`.
+    /// `JsonCompression::None` stores uncompressed (backward-compatible
+    /// with the legacy `{"content_type":"json"}` metadata format).
     /// Accepts bare item names or absolute `lds://` URIs.
     #[instrument(level = "debug", skip(self, data, user_metadata), fields(name))]
     pub async fn put_json(
@@ -828,7 +831,7 @@ impl LiminalDS {
         let t = Instant::now();
         let raw = serde_json::to_vec(data)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json serialize");
-        let bytes = json_codec::compress(&raw, compression)?;
+        let bytes = json_codec::compress(raw, compression)?;
         let ct = ContentType::Json { compression };
         let result = self.put(name, bytes, ct, user_metadata).await;
         if result.is_ok() {
@@ -860,7 +863,7 @@ impl LiminalDS {
             }
         };
         let t = Instant::now();
-        let decompressed = json_codec::decompress(&data, compression)?;
+        let decompressed = json_codec::decompress(data, compression)?;
         let value: serde_json::Value = serde_json::from_slice(&decompressed)?;
         debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
