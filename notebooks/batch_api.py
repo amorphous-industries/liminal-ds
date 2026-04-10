@@ -510,8 +510,7 @@ print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed / len(mixed_uris) * 100
 corpus = {
     "title": "Compression Demo",
     "paragraphs": [
-        f"Paragraph {i}: " + "The quick brown fox jumps over the lazy dog. " * 50
-        for i in range(40)
+        f"Paragraph {i}: " + "The quick brown fox jumps over the lazy dog. " * 50 for i in range(40)
     ],
 }
 raw_size = len(json.dumps(corpus).encode())
@@ -522,12 +521,16 @@ print(f"Uncompressed JSON size: {raw_size:,} bytes ({raw_size / 1024:.1f} KB)")
 
 # %%
 meta_none = await store.put_json("compress/none", corpus)
-meta_lz4  = await store.put_json("compress/lz4",  corpus, compression="lz4")
+meta_lz4 = await store.put_json("compress/lz4", corpus, compression="lz4")
 meta_zstd = await store.put_json("compress/zstd", corpus, compression="zstd")
 
 print(f"  none: {meta_none['size']:>8,} bytes")
-print(f"  lz4:  {meta_lz4['size']:>8,} bytes  ({meta_lz4['size'] / meta_none['size']:.1%} of original)")
-print(f"  zstd: {meta_zstd['size']:>8,} bytes  ({meta_zstd['size'] / meta_none['size']:.1%} of original)")
+print(
+    f"  lz4:  {meta_lz4['size']:>8,} bytes  ({meta_lz4['size'] / meta_none['size']:.1%} of original)"
+)
+print(
+    f"  zstd: {meta_zstd['size']:>8,} bytes  ({meta_zstd['size'] / meta_none['size']:.1%} of original)"
+)
 
 # %% [markdown]
 # ### Read back — decompression is automatic
@@ -537,7 +540,7 @@ print(f"  zstd: {meta_zstd['size']:>8,} bytes  ({meta_zstd['size'] / meta_none['
 
 # %%
 data_none, _ = await store.get_json("compress/none")
-data_lz4,  _ = await store.get_json("compress/lz4")
+data_lz4, _ = await store.get_json("compress/lz4")
 data_zstd, _ = await store.get_json("compress/zstd")
 
 assert data_none == data_lz4 == data_zstd == corpus
