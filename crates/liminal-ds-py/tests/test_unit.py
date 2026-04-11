@@ -215,7 +215,9 @@ class TestLayers:
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
         monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
-        store = await liminal_ds.LiminalDS.create(["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"])
+        store = await liminal_ds.LiminalDS.create(
+            ["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"]
+        )
         assert store.layers == ["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"]
 
     @pytest.mark.asyncio
