@@ -1,5 +1,5 @@
 .PHONY: help lint fmt fmt-fix typecheck check \
-       rust-test python-test integration-test notebook-test notebook-html test \
+       rust-test python-test integration-test notebook-test test \
        dev install clean
 
 PYTHON_DIR := crates/liminal-ds-py
@@ -49,13 +49,6 @@ notebook-test: ## Execute notebooks via jupytext
 		name=$$(basename "$$f" .py); \
 		echo "--- executing $$f ---"; \
 		jupytext --to notebook --execute "$$f" --output "_build/notebooks/$$name.ipynb"; \
-	done
-
-notebook-html: notebook-test ## Execute notebooks and convert to HTML
-	@set -e; \
-	for f in _build/notebooks/*.ipynb; do \
-		echo "--- converting $$f to HTML ---"; \
-		jupyter nbconvert --to html "$$f"; \
 	done
 
 test: rust-test python-test ## Run Rust + Python unit tests
