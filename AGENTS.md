@@ -66,7 +66,7 @@ cd crates/liminalds-py && maturin develop
 
 All methods live directly on `LiminalDS`. All accept bare item names or `lds://` URIs.
 
-- `put_json(name, data, user_metadata)` → metadata
+- `put_json(name, data, compression, user_metadata)` → metadata — in Python, `compression` is keyword-only with default `"none"`
 - `get_json(name, version?)` → (data, metadata)
 - `put_feather(name, batch, compression, user_metadata)` → metadata
 - `get_feather(name, version?)` → (RecordBatch, metadata)
