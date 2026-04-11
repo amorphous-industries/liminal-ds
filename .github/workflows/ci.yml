@@ -204,7 +204,7 @@ jobs:
 
     permissions:
       id-token: write
-      contents: read
+      contents: write
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -234,11 +234,17 @@ jobs:
       - name: Execute notebooks
         run: make notebook-test
 
-      - name: Upload notebooks to S3
+      - name: Publish notebooks to notebooks branch
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          aws s3 cp _build/notebooks/ s3://test-liminal-ds/notebooks/ \
-            --recursive --exclude "*" --include "*.ipynb"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan notebooks
+          git rm -rf .
+          cp _build/notebooks/*.ipynb .
+          git add *.ipynb
+          git commit -m "Update executed notebooks from ${{ github.sha }}"
+          git push --force origin notebooks
 
   # ---------------------------------------------------------------------------
   # Prerelease: publish a dev wheel on each push to main.

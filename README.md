@@ -344,18 +344,13 @@ jupytext --to notebook --execute notebooks/batch_api.py
 
 The `batch_api.py` notebook requires the `[arrow]` extra (pyarrow). The `lineage_demo.py` notebook only needs the base package plus `matplotlib` and `networkx`.
 
-**Pre-built notebooks** — CI executes all notebooks on each push to `main` and uploads the results to S3:
+**Pre-built notebooks** — CI executes all notebooks on each push to `main` and publishes the results to the [`notebooks`](https://github.com/amorphous-industries/liminal-ds/tree/notebooks) branch:
 
-| Notebook | S3 URI |
+| Notebook | Link |
 |---|---|
-| Batch API | `s3://test-liminal-ds/notebooks/batch_api.ipynb` |
-| Layering demo | `s3://test-liminal-ds/notebooks/layering_demo.ipynb` |
-| Lineage demo | `s3://test-liminal-ds/notebooks/lineage_demo.ipynb` |
-
-Download with the AWS CLI:
-```bash
-aws s3 cp s3://test-liminal-ds/notebooks/ ./notebooks/ --recursive
-```
+| Batch API | [batch_api.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/batch_api.ipynb) |
+| Layering demo | [layering_demo.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/layering_demo.ipynb) |
+| Lineage demo | [lineage_demo.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/lineage_demo.ipynb) |
 
 ### Integration Tests
 
