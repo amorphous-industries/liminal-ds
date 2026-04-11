@@ -348,13 +348,13 @@ The `batch_api.py` notebook requires the `[arrow]` extra (pyarrow). The `lineage
 
 | Notebook | S3 URI |
 |---|---|
-| Batch API | `s3://amorphous-industries/notebooks/liminal-ds/batch_api.ipynb` |
-| Layering demo | `s3://amorphous-industries/notebooks/liminal-ds/layering_demo.ipynb` |
-| Lineage demo | `s3://amorphous-industries/notebooks/liminal-ds/lineage_demo.ipynb` |
+| Batch API | `s3://test-liminal-ds/notebooks/batch_api.ipynb` |
+| Layering demo | `s3://test-liminal-ds/notebooks/layering_demo.ipynb` |
+| Lineage demo | `s3://test-liminal-ds/notebooks/lineage_demo.ipynb` |
 
 Download with the AWS CLI:
 ```bash
-aws s3 cp s3://amorphous-industries/notebooks/liminal-ds/ ./notebooks/ --recursive
+aws s3 cp s3://test-liminal-ds/notebooks/ ./notebooks/ --recursive
 ```
 
 ### Integration Tests
