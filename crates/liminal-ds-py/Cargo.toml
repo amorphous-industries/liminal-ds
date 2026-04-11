@@ -1,14 +1,14 @@
 [package]
-name = "liminalds-py"
+name = "liminal-ds-py"
 version = "0.0.0" # stamped by CI from VERSION file
 edition = "2021"
 
 [lib]
-name = "liminalds"
+name = "liminal_ds"
 crate-type = ["cdylib"]
 
 [dependencies]
-liminalds_core = { path = "../liminalds", package = "liminalds" }
+liminal_ds = { path = "../liminal-ds", package = "liminal-ds" }
 arrow = { version = "54", features = ["ffi"] }
 pyo3 = { version = "0.28", features = ["extension-module"] }
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }

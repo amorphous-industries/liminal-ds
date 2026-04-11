@@ -49,7 +49,7 @@ jobs:
         run: pip install maturin
 
       - name: Build wheel (ci profile)
-        working-directory: crates/liminalds-py
+        working-directory: crates/liminal-ds-py
         run: maturin build --profile ci
 
       - name: Show sccache stats
@@ -59,7 +59,7 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: liminalds-wheel
+          name: liminal-ds-wheel
           path: target/wheels/*.whl
           retention-days: 1
 
@@ -123,11 +123,11 @@ jobs:
       - name: Download wheel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: liminalds-wheel
+          name: liminal-ds-wheel
           path: target/wheels/
 
       - name: Install wheel and test deps
-        run: pip install --find-links target/wheels liminalds pytest pytest-asyncio
+        run: pip install --find-links target/wheels liminal-ds pytest pytest-asyncio
 
       - name: Python unit tests
         run: make python-test
@@ -178,11 +178,11 @@ jobs:
       - name: Download wheel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: liminalds-wheel
+          name: liminal-ds-wheel
           path: target/wheels/
 
       - name: Install wheel and test deps
-        run: pip install --find-links target/wheels 'liminalds[arrow]' pytest pytest-asyncio pytest-xdist pandas
+        run: pip install --find-links target/wheels 'liminal-ds[arrow]' pytest pytest-asyncio pytest-xdist pandas
 
       - name: Integration tests
         run: make integration-test
@@ -222,12 +222,12 @@ jobs:
       - name: Download wheel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: liminalds-wheel
+          name: liminal-ds-wheel
           path: target/wheels/
 
       - name: Install wheel and notebook deps
         run: |
-          pip install --find-links target/wheels 'liminalds[arrow]' \
+          pip install --find-links target/wheels 'liminal-ds[arrow]' \
             jupytext nbconvert ipykernel pandas matplotlib networkx
           python -m ipykernel install --user --name python3 --display-name "Python 3"
 
@@ -309,14 +309,14 @@ jobs:
           # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
           tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
           sed "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
-            crates/liminalds-py/pyproject.toml > "$tmp"
-          mv "$tmp" crates/liminalds-py/pyproject.toml
+            crates/liminal-ds-py/pyproject.toml > "$tmp"
+          mv "$tmp" crates/liminal-ds-py/pyproject.toml
 
           echo "--- Stamped version ---"
-          grep '^version' crates/liminalds-py/pyproject.toml
+          grep '^version' crates/liminal-ds-py/pyproject.toml
 
       - name: Build Python wheel
-        working-directory: crates/liminalds-py
+        working-directory: crates/liminal-ds-py
         run: maturin build --release
 
       - name: Publish prerelease to CodeArtifact
@@ -406,9 +406,9 @@ jobs:
           # Stamp Cargo.toml files and pyproject.toml.
           # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
           for f in \
-            crates/liminalds/Cargo.toml \
-            crates/liminalds-py/Cargo.toml \
-            crates/liminalds-py/pyproject.toml
+            crates/liminal-ds/Cargo.toml \
+            crates/liminal-ds-py/Cargo.toml \
+            crates/liminal-ds-py/pyproject.toml
           do
             tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
             sed "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" "$f" > "$tmp"
@@ -416,12 +416,12 @@ jobs:
           done
 
           echo "--- Stamped versions ---"
-          grep '^version' crates/liminalds/Cargo.toml
-          grep '^version' crates/liminalds-py/Cargo.toml
-          grep '^version' crates/liminalds-py/pyproject.toml
+          grep '^version' crates/liminal-ds/Cargo.toml
+          grep '^version' crates/liminal-ds-py/Cargo.toml
+          grep '^version' crates/liminal-ds-py/pyproject.toml
 
       - name: Build Python wheel
-        working-directory: crates/liminalds-py
+        working-directory: crates/liminal-ds-py
         run: maturin build --release
 
       - name: Publish to CodeArtifact

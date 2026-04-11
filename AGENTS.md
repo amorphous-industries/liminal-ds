@@ -7,7 +7,7 @@ Distributed, append-only data store built on S3 with versioned storage for Arrow
 ```
 Cargo.toml                  # Workspace root (resolver v2)
 crates/
-  liminalds/                # Core Rust library
+  liminal-ds/                # Core Rust library
     src/
       lib.rs                # Public API re-exports
       store.rs              # LiminalDS store (put/get/list/delete/put_feather/get_feather)
@@ -20,7 +20,7 @@ crates/
       feather.rs            # Feather v2 (Arrow IPC) encode+decode helpers
     tests/
       integration_*.rs      # Integration tests (require S3 bucket)
-  liminalds-py/             # Python bindings via PyO3/Maturin
+  liminal-ds-py/             # Python bindings via PyO3/Maturin
     src/lib.rs              # asyncio-compatible wrapper
 ```
 
@@ -46,7 +46,7 @@ cargo test --test integration_delete -- --ignored
 cargo test --test integration_list -- --ignored
 
 # Python bindings (dev mode)
-cd crates/liminalds-py && maturin develop
+cd crates/liminal-ds-py && maturin develop
 ```
 
 ## Dependencies
@@ -56,7 +56,7 @@ cd crates/liminalds-py && maturin develop
 
 ## Design References
 
-- `liminalds_design.md` — full design spec with rationale
+- `liminal_ds_design.md` — full design spec with rationale
 - `README.md` — S3 object schema, metadata format, API examples
 - `../plans/liminal_ds-*.md` — implementation plans (in shared plans directory)
 

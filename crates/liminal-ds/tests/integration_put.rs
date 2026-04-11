@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
+use liminal_ds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";

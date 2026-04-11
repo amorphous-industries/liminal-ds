@@ -1,5 +1,5 @@
 [package]
-name = "liminalds"
+name = "liminal-ds"
 version = "0.0.0" # stamped by CI from VERSION file
 edition = "2021"
 

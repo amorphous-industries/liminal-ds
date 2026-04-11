@@ -55,13 +55,13 @@ import logging.handlers
 import queue
 import uuid
 
-import liminalds
+import liminal_ds
 
 # %% [markdown]
 # ### Enable Rust telemetry
 #
 # LiminalDS emits structured log events from Rust via `pyo3-log`.
-# Setting the `liminalds` logger to `INFO` shows operation durations
+# Setting the `liminal_ds` logger to `INFO` shows operation durations
 # (`total_ms`). Set to `DEBUG` for per-step breakdowns (individual S3
 # calls, codec timing).
 #
@@ -79,7 +79,7 @@ _listener.start()
 
 logging.getLogger().addHandler(logging.handlers.QueueHandler(_log_queue))
 logging.getLogger().setLevel(logging.WARNING)
-logging.getLogger("liminalds").setLevel(logging.INFO)
+logging.getLogger("liminal_ds").setLevel(logging.INFO)
 
 # %%
 # --- Unique S3 prefixes for this run ------------------------------------------
@@ -96,10 +96,10 @@ overlay_root = f"s3://test-liminal-ds/layering-demo/{run_id}/experiment"
 
 # %%
 # Single-layer store — represents the "production" view
-base_store = await liminalds.LiminalDS.create([base_root])
+base_store = await liminal_ds.LiminalDS.create([base_root])
 
 # Two-layer store — production base + experiment overlay
-layered_store = await liminalds.LiminalDS.create([base_root, overlay_root])
+layered_store = await liminal_ds.LiminalDS.create([base_root, overlay_root])
 
 print(f"base_store layers:    {base_store.layers}")
 print(f"layered_store layers: {layered_store.layers}")
@@ -343,7 +343,7 @@ y_prod = 0.4 * x**2 + 1.0 + rng.normal(0, 0.4, len(x))
 # Experiment data: steep sigmoid-like curve (y ≈ 5·tanh(x))
 y_exp = 5.0 * np.tanh(1.5 * x) + rng.normal(0, 0.4, len(x))
 
-prod_store = await liminalds.LiminalDS.create([exp_base_root])
+prod_store = await liminal_ds.LiminalDS.create([exp_base_root])
 await prod_store.put_json("training/data", {"x": x.tolist(), "y": y_prod.tolist()})
 print(f"Production data written to base layer ({len(x)} points)")
 
@@ -354,7 +354,7 @@ print(f"Production data written to base layer ({len(x)} points)")
 # fitting code (below) doesn't change at all.
 
 # %%
-exp_store = await liminalds.LiminalDS.create([exp_base_root, exp_overlay_root])
+exp_store = await liminal_ds.LiminalDS.create([exp_base_root, exp_overlay_root])
 await exp_store.put_json("training/data", {"x": x.tolist(), "y": y_exp.tolist()})
 print("Experiment data written to overlay layer")
 
@@ -396,7 +396,7 @@ fig, axes = plt.subplots(1, len(views), figsize=(12, 4.5))
 
 for ax, (title, layer_roots, color) in zip(axes, views):
     # Only this line differs: which layers back the store
-    store = await liminalds.LiminalDS.create(layer_roots)
+    store = await liminal_ds.LiminalDS.create(layer_roots)
     data, _ = await store.get_json("training/data")
     fit_and_plot(ax, data, title, color)
 
@@ -424,7 +424,7 @@ fig, axes = plt.subplots(1, len(lifecycle), figsize=(17, 4.5))
 store_data = []
 
 for ax, (title, layer_roots, color) in zip(axes, lifecycle):
-    store = await liminalds.LiminalDS.create(layer_roots)
+    store = await liminal_ds.LiminalDS.create(layer_roots)
     data, _ = await store.get_json("training/data")
     fit_and_plot(ax, data, title, color)
     store_data.append(data)

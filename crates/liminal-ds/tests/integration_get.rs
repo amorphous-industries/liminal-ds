@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminalds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS};
+use liminal_ds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -234,7 +234,7 @@ async fn test_get_raw_feather_bytes() {
 
     // Fetch raw bytes via get() and decode manually
     let (data, _meta, _layer_idx) = store.get("feather/raw", None).await.expect("get should succeed");
-    let decoded = liminalds::feather::decode(&data).expect("manual decode should succeed");
+    let decoded = liminal_ds::feather::decode(&data).expect("manual decode should succeed");
     assert_eq!(decoded, batch);
 }
 
@@ -342,7 +342,7 @@ async fn test_batch_get_metadata_all_found() {
         .await
         .expect("put b should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("batch/a", None),
         ("batch/b", None),
     ];
@@ -377,7 +377,7 @@ async fn test_batch_get_metadata_partial_failure() {
         .await
         .expect("put should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("batch/exists", None),
         ("batch/missing", None),
         ("batch/also-missing", None),
@@ -422,7 +422,7 @@ async fn test_batch_get_metadata_ordering_preserved() {
     }
 
     let names: Vec<String> = (0..n).map(|i| format!("batch/item{i:02}")).collect();
-    let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
+    let items: Vec<(&str, Option<liminal_ds::LdsTimestamp>)> =
         names.iter().map(|name| (name.as_str(), None)).collect();
 
     let results = store.batch_get_metadata(&items, Some(4)).await;
@@ -465,7 +465,7 @@ async fn test_batch_get_raw_all_found() {
         .await
         .expect("put b should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("raw/a", None),
         ("raw/b", None),
     ];
@@ -500,7 +500,7 @@ async fn test_batch_get_raw_partial_failure() {
         .await
         .expect("put should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("raw/exists", None),
         ("raw/missing", None),
         ("raw/also-missing", None),
@@ -531,7 +531,7 @@ async fn test_batch_get_raw_ordering_preserved() {
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let n = 10usize;
-    let mut expected: Vec<(liminalds::LdsTimestamp, Vec<u8>)> = Vec::new();
+    let mut expected: Vec<(liminal_ds::LdsTimestamp, Vec<u8>)> = Vec::new();
     for i in 0..n {
         let payload = format!("payload-{i}").into_bytes();
         let meta = store
@@ -547,7 +547,7 @@ async fn test_batch_get_raw_ordering_preserved() {
     }
 
     let names: Vec<String> = (0..n).map(|i| format!("raw/item{i:02}")).collect();
-    let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
+    let items: Vec<(&str, Option<liminal_ds::LdsTimestamp>)> =
         names.iter().map(|name| (name.as_str(), None)).collect();
 
     let results = store.batch_get_raw(&items, Some(4)).await;
@@ -589,7 +589,7 @@ async fn test_batch_get_raw_versioned() {
         .await
         .expect("second put should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("raw/versioned", Some(v1.version)),
         ("raw/versioned", None),
     ];
@@ -634,7 +634,7 @@ async fn test_batch_get_metadata_versioned_uri() {
         .expect("second put should succeed");
 
     // Fetch both: pinned to v1, and latest (v2).
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("batch/versioned", Some(v1.version)),
         ("batch/versioned", None),
     ];
@@ -670,7 +670,7 @@ async fn test_batch_get_feather_all_found() {
         .await
         .expect("put_feather b should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("feather/a", None),
         ("feather/b", None),
     ];
@@ -700,7 +700,7 @@ async fn test_batch_get_feather_partial_failure() {
         .await
         .expect("put_feather should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("feather/exists", None),
         ("feather/missing", None),
     ];
@@ -741,7 +741,7 @@ async fn test_batch_get_feather_ordering_preserved() {
     }
 
     let names: Vec<String> = (0..n).map(|i| format!("feather/item{i:02}")).collect();
-    let items: Vec<(&str, Option<liminalds::LdsTimestamp>)> =
+    let items: Vec<(&str, Option<liminal_ds::LdsTimestamp>)> =
         names.iter().map(|name| (name.as_str(), None)).collect();
 
     let results = store.batch_get_feather(&items, Some(4)).await;
@@ -770,7 +770,7 @@ async fn test_batch_get_feather_wrong_content_type() {
         .await
         .expect("put should succeed");
 
-    let items: &[(&str, Option<liminalds::LdsTimestamp>)] = &[
+    let items: &[(&str, Option<liminal_ds::LdsTimestamp>)] = &[
         ("feather/binary-item", None),
     ];
     let results = store.batch_get_feather(items, None).await;

@@ -2,7 +2,7 @@
        rust-test python-test integration-test notebook-test test \
        dev install clean
 
-PYTHON_DIR := crates/liminalds-py
+PYTHON_DIR := crates/liminal-ds-py
 NOTEBOOKS  := notebooks
 
 help: ## Show this help
@@ -33,13 +33,13 @@ check: lint fmt typecheck ## Run all linters and type-checks
 # ---------------------------------------------------------------------------
 
 rust-test: ## Run Rust unit tests
-	cargo test -p liminalds --lib
+	cargo test -p liminal-ds --lib
 
 python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
 
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
-	cargo test -p liminalds --tests -- --ignored
+	cargo test -p liminal-ds --tests -- --ignored
 	cd $(PYTHON_DIR) && python -m pytest tests/test_integration.py -v -n auto
 
 notebook-test: ## Execute notebooks via jupytext

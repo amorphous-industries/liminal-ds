@@ -4,7 +4,7 @@ Uses the ``user_metadata.parents`` convention: derived items declare their
 inputs as a list of version-pinned ``lds://`` URIs stored under the
 ``"parents"`` key in ``user_metadata``.
 
-For building and inspecting lineage graphs, use :func:`liminalds.get_lineage`
+For building and inspecting lineage graphs, use :func:`liminal_ds.get_lineage`
 (a GIL-free Rust implementation that fetches metadata concurrently).
 """
 

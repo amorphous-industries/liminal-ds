@@ -1,4 +1,4 @@
-"""Type stubs for the liminalds._liminalds native extension module."""
+"""Type stubs for the liminal_ds._liminal_ds native extension module."""
 
 import datetime
 from typing import Any, Literal

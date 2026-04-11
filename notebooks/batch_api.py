@@ -14,7 +14,7 @@
 # %% [markdown]
 # # Batch API Benchmark
 #
-# **Install:** `pip install liminalds[arrow]` (the `[arrow]` extra pulls in pyarrow)
+# **Install:** `pip install liminal-ds[arrow]` (the `[arrow]` extra pulls in pyarrow)
 #
 # This notebook benchmarks the `batch_get_metadata` API against sequential
 # single-item calls, showing how concurrency reduces wall-clock time for
@@ -41,13 +41,13 @@ import queue
 import time
 import uuid
 
-import liminalds
+import liminal_ds
 
 # %% [markdown]
 # ### Enable Rust telemetry
 #
 # LiminalDS emits structured log events from Rust via `pyo3-log`.
-# Setting the `liminalds` logger to `INFO` shows operation durations
+# Setting the `liminal_ds` logger to `INFO` shows operation durations
 # (`total_ms`). Set to `DEBUG` for per-step breakdowns (individual S3
 # calls, codec timing).
 #
@@ -65,7 +65,7 @@ _listener.start()
 
 logging.getLogger().addHandler(logging.handlers.QueueHandler(_log_queue))
 logging.getLogger().setLevel(logging.WARNING)
-logging.getLogger("liminalds").setLevel(logging.INFO)
+logging.getLogger("liminal_ds").setLevel(logging.INFO)
 
 # %%
 # --- Configuration -----------------------------------------------------------
@@ -73,7 +73,7 @@ N_ITEMS = 50
 TEST_ROOT = f"s3://test-liminal-ds/batch-benchmark-{uuid.uuid4()}"
 
 # %%
-store = await liminalds.LiminalDS.create([TEST_ROOT])
+store = await liminal_ds.LiminalDS.create([TEST_ROOT])
 
 # %% [markdown]
 # ### Write N items

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from liminalds import lineage
-from liminalds._liminalds import (
+from liminal_ds import lineage
+from liminal_ds._liminal_ds import (
     LdsUri,
     LiminalDS,
     datetime_to_lds,

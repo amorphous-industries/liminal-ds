@@ -3,9 +3,9 @@ requires = ["maturin>=1.5,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "liminalds"
+name = "liminal-ds"
 version = "0.0.0" # stamped by CI from VERSION file
-description = "Python bindings for the liminalds S3-backed append-only data store"
+description = "Python bindings for the liminal-ds S3-backed append-only data store"
 requires-python = ">=3.13"
 classifiers = [
     "Programming Language :: Rust",
@@ -21,11 +21,11 @@ arrow = ["pyarrow>=14.0"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "liminalds._liminalds"
+module-name = "liminal_ds._liminal_ds"
 python-source = "python"
 include = [
-    { path = "python/liminalds/py.typed", format = "wheel" },
-    { path = "python/liminalds/_liminalds.pyi", format = "wheel" },
+    { path = "python/liminal_ds/py.typed", format = "wheel" },
+    { path = "python/liminal_ds/_liminal_ds.pyi", format = "wheel" },
 ]
 
 [tool.pytest.ini_options]
