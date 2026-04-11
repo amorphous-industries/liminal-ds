@@ -44,6 +44,7 @@ integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
 
 notebook-test: ## Execute notebooks via jupytext
 	@set -e; \
+	rm -rf _build/notebooks; \
 	mkdir -p _build/notebooks; \
 	for f in $(NOTEBOOKS)/*.py; do \
 		name=$$(basename "$$f" .py); \
