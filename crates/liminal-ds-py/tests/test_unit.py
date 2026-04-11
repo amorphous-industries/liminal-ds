@@ -1,4 +1,4 @@
-"""Unit tests for the liminalds Python bindings.
+"""Unit tests for the liminal_ds Python bindings.
 
 These tests exercise the module-level functions (lds_to_datetime,
 datetime_to_lds) and stub-level validation. They do not require AWS
@@ -10,10 +10,10 @@ import logging
 
 import pytest
 
-import liminalds
-from liminalds import LdsUri
-from liminalds._liminalds import _reset_log_filter_cache, _resolve_uri
-from liminalds.lineage import parents_from
+import liminal_ds
+from liminal_ds import LdsUri
+from liminal_ds._liminal_ds import _reset_log_filter_cache, _resolve_uri
+from liminal_ds.lineage import parents_from
 
 # ---------------------------------------------------------------------------
 # LdsUri
@@ -133,7 +133,7 @@ class TestLdsUri:
 class TestCdsToDatetime:
     def test_round_trip_fixed_timestamp(self):
         cds = "LDS20260307.191028.123456Z"
-        dt = liminalds.lds_to_datetime(cds)
+        dt = liminal_ds.lds_to_datetime(cds)
         assert dt.year == 2026
         assert dt.month == 3
         assert dt.day == 7
@@ -143,17 +143,17 @@ class TestCdsToDatetime:
         assert dt.microsecond == 123456
 
     def test_returns_utc_aware_datetime(self):
-        dt = liminalds.lds_to_datetime("LDS20260307.191028.123456Z")
+        dt = liminal_ds.lds_to_datetime("LDS20260307.191028.123456Z")
         assert dt.tzinfo is not None
         assert dt.utcoffset() == datetime.timedelta(0)
 
     def test_invalid_cds_raises_value_error(self):
         with pytest.raises(ValueError):
-            liminalds.lds_to_datetime("not-an-lds-timestamp")
+            liminal_ds.lds_to_datetime("not-an-lds-timestamp")
 
     def test_missing_prefix_raises_value_error(self):
         with pytest.raises(ValueError):
-            liminalds.lds_to_datetime("20260307.191028.123456Z")
+            liminal_ds.lds_to_datetime("20260307.191028.123456Z")
 
 
 # ---------------------------------------------------------------------------
@@ -164,20 +164,20 @@ class TestCdsToDatetime:
 class TestDatetimeToCds:
     def test_round_trip_utc_datetime(self):
         dt = datetime.datetime(2026, 3, 7, 19, 10, 28, 123456, tzinfo=datetime.timezone.utc)
-        cds = liminalds.datetime_to_lds(dt)
+        cds = liminal_ds.datetime_to_lds(dt)
         assert cds == "LDS20260307.191028.123456Z"
 
     def test_non_utc_timezone_converted(self):
         # +01:00 — should be converted to UTC before formatting
         tz = datetime.timezone(datetime.timedelta(hours=1))
         dt = datetime.datetime(2026, 3, 7, 20, 10, 28, 123456, tzinfo=tz)
-        cds = liminalds.datetime_to_lds(dt)
+        cds = liminal_ds.datetime_to_lds(dt)
         assert cds == "LDS20260307.191028.123456Z"
 
     def test_naive_datetime_raises_value_error(self):
         dt = datetime.datetime(2026, 3, 7, 19, 10, 28)  # no tzinfo
         with pytest.raises(ValueError, match="timezone-aware"):
-            liminalds.datetime_to_lds(dt)
+            liminal_ds.datetime_to_lds(dt)
 
 
 # ---------------------------------------------------------------------------
@@ -188,14 +188,14 @@ class TestDatetimeToCds:
 class TestRoundTrip:
     def test_lds_to_datetime_to_lds(self):
         original = "LDS20260307.191028.123456Z"
-        dt = liminalds.lds_to_datetime(original)
-        back = liminalds.datetime_to_lds(dt)
+        dt = liminal_ds.lds_to_datetime(original)
+        back = liminal_ds.datetime_to_lds(dt)
         assert back == original
 
     def test_datetime_to_lds_to_datetime(self):
         original = datetime.datetime(2026, 3, 7, 19, 10, 28, 123456, tzinfo=datetime.timezone.utc)
-        cds = liminalds.datetime_to_lds(original)
-        back = liminalds.lds_to_datetime(cds)
+        cds = liminal_ds.datetime_to_lds(original)
+        back = liminal_ds.lds_to_datetime(cds)
         assert back == original
 
 
@@ -206,7 +206,7 @@ class TestRoundTrip:
 
 class TestLayers:
     def test_layers_attribute_exists(self):
-        assert hasattr(liminalds.LiminalDS, "layers")
+        assert hasattr(liminal_ds.LiminalDS, "layers")
 
     @pytest.mark.asyncio
     async def test_layers_returns_configured_roots(self, monkeypatch):
@@ -215,7 +215,9 @@ class TestLayers:
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
         monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
-        store = await liminalds.LiminalDS.create(["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"])
+        store = await liminal_ds.LiminalDS.create(
+            ["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"]
+        )
         assert store.layers == ["s3://bucket-a/prefix1", "s3://bucket-b/prefix2"]
 
     @pytest.mark.asyncio
@@ -225,7 +227,7 @@ class TestLayers:
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "dummy")
         monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
-        store = await liminalds.LiminalDS.create(["s3://bucket/prefix"])
+        store = await liminal_ds.LiminalDS.create(["s3://bucket/prefix"])
         with pytest.raises(AttributeError):
             store.layers = []  # type: ignore[misc]  # intentionally testing read-only property
 
@@ -319,5 +321,5 @@ class TestLogging:
 
         with caplog.at_level(logging.DEBUG):
             _reset_log_filter_cache()
-            await liminalds.LiminalDS.create(["s3://nonexistent/bucket"])
+            await liminal_ds.LiminalDS.create(["s3://nonexistent/bucket"])
         assert any("store created" in r.message for r in caplog.records)

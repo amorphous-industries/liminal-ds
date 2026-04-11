@@ -1,7 +1,7 @@
 mod common;
 
 use bytes::Bytes;
-use liminalds::{ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError};
+use liminal_ds::{ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -48,7 +48,7 @@ async fn test_lineage_single_store_full_chain() {
     let uri_c = put_with_parents(&store, "items/c", &[&uri_b]).await;
 
     // Full traversal from C.
-    let graph = liminalds::get_lineage(&[&store], &uri_c, None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store], &uri_c, None, None, false, None)
         .await
         .expect("get_lineage should succeed");
 
@@ -88,14 +88,14 @@ async fn test_lineage_depth_limited() {
     let uri_c = put_with_parents(&store, "items/c", &[&uri_b]).await;
 
     // depth=0: seed only.
-    let graph = liminalds::get_lineage(&[&store], &uri_c, None, Some(0), false, None)
+    let graph = liminal_ds::get_lineage(&[&store], &uri_c, None, Some(0), false, None)
         .await
         .expect("depth=0");
     assert_eq!(graph.len(), 1);
     assert!(graph.contains_key(&uri_c));
 
     // depth=1: seed + immediate parents.
-    let graph = liminalds::get_lineage(&[&store], &uri_c, None, Some(1), false, None)
+    let graph = liminal_ds::get_lineage(&[&store], &uri_c, None, Some(1), false, None)
         .await
         .expect("depth=1");
     assert_eq!(graph.len(), 2);
@@ -124,7 +124,7 @@ async fn test_lineage_multi_store() {
     let uri_c = put_with_parents(&store2, "items/c", &[&uri_b]).await;
 
     // Traverse from C with both stores.
-    let graph = liminalds::get_lineage(&[&store1, &store2], &uri_c, None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store1, &store2], &uri_c, None, None, false, None)
         .await
         .expect("get_lineage multi-store");
 
@@ -154,7 +154,7 @@ async fn test_lineage_check_fresh() {
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let _uri_a_v2 = put_with_parents(&store, "items/a", &[]).await;
 
-    let graph = liminalds::get_lineage(&[&store], &uri_b, None, None, true, None)
+    let graph = liminal_ds::get_lineage(&[&store], &uri_b, None, None, true, None)
         .await
         .expect("check_fresh");
 
@@ -182,7 +182,7 @@ async fn test_lineage_unversioned_seed_resolves_latest() {
     let layer = store.write_layer().unwrap();
     let unversioned_uri = LdsUri::absolute_unversioned(layer, "items/a").to_string();
 
-    let graph = liminalds::get_lineage(&[&store], &unversioned_uri, None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store], &unversioned_uri, None, None, false, None)
         .await
         .expect("unversioned seed should resolve to latest");
     assert_eq!(graph.len(), 1);
@@ -204,7 +204,7 @@ async fn test_lineage_seed_only() {
 
     let uri_a = put_with_parents(&store, "items/a", &[]).await;
 
-    let graph = liminalds::get_lineage(&[&store], &uri_a, None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store], &uri_a, None, None, false, None)
         .await
         .expect("seed only");
     assert_eq!(graph.len(), 1);
@@ -229,7 +229,7 @@ async fn test_lineage_bare_name() {
     let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
 
     // Use bare name instead of full URI — should resolve to latest version.
-    let graph = liminalds::get_lineage(&[&store], "items/b", None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store], "items/b", None, None, false, None)
         .await
         .expect("bare name should resolve");
 
@@ -253,7 +253,7 @@ async fn test_lineage_bare_name_with_version() {
     let v1_ts = parsed.version.unwrap();
 
     // Use bare name + explicit version to pin to v1.
-    let graph = liminalds::get_lineage(&[&store], "items/a", Some(&v1_ts), None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store], "items/a", Some(&v1_ts), None, false, None)
         .await
         .expect("bare name + version should resolve");
 
@@ -273,7 +273,7 @@ async fn test_lineage_bare_name_multi_store() {
     let uri_a = put_with_parents(&store2, "items/a", &[]).await;
 
     // Bare name should find it in store2 (store_idx=1).
-    let graph = liminalds::get_lineage(&[&store1, &store2], "items/a", None, None, false, None)
+    let graph = liminal_ds::get_lineage(&[&store1, &store2], "items/a", None, None, false, None)
         .await
         .expect("bare name multi-store");
 
@@ -288,7 +288,7 @@ async fn test_lineage_bare_name_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
-    let result = liminalds::get_lineage(&[&store], "nonexistent/item", None, None, false, None)
+    let result = liminal_ds::get_lineage(&[&store], "nonexistent/item", None, None, false, None)
         .await;
 
     assert!(result.is_err());

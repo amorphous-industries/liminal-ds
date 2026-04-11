@@ -207,7 +207,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminalds::{LiminalDS, FeatherCompression, JsonCompression, ContentType};
+use liminal_ds::{LiminalDS, FeatherCompression, JsonCompression, ContentType};
 use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
@@ -251,7 +251,7 @@ The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin
 
 ```python
 import asyncio
-from liminalds import LiminalDS, lds_to_datetime, datetime_to_lds
+from liminal_ds import LiminalDS, lds_to_datetime, datetime_to_lds
 
 # Two ways to create a store:
 #   store = LiminalDS(["s3://..."])                # synchronous — blocks until ready
@@ -326,7 +326,7 @@ All version parameters accept either an LDS timestamp string or a timezone-aware
 cargo test
 
 # Build the Python extension (development mode).
-cd crates/liminalds-py
+cd crates/liminal-ds-py
 maturin develop
 ```
 
@@ -335,7 +335,7 @@ maturin develop
 Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them:
 
 ```bash
-pip install liminalds[arrow] jupytext nbconvert ipykernel pandas matplotlib networkx
+pip install liminal-ds[arrow] jupytext nbconvert ipykernel pandas matplotlib networkx
 python -m ipykernel install --user --name python3
 
 # Execute a notebook
@@ -356,6 +356,6 @@ cargo test --test integration_delete -- --ignored
 cargo test --test integration_list -- --ignored
 
 # Python integration tests
-cd crates/liminalds-py
+cd crates/liminal-ds-py
 pytest tests/test_integration.py
 ```

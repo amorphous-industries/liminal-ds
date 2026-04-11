@@ -43,15 +43,15 @@ import uuid
 import matplotlib.pyplot as plt
 import networkx as nx
 
-import liminalds
-from liminalds import get_lineage
-from liminalds.lineage import parents_from
+import liminal_ds
+from liminal_ds import get_lineage
+from liminal_ds.lineage import parents_from
 
 # %% [markdown]
 # ### Enable Rust telemetry
 #
 # LiminalDS emits structured log events from Rust via `pyo3-log`.
-# Setting the `liminalds` logger to `INFO` shows operation durations
+# Setting the `liminal_ds` logger to `INFO` shows operation durations
 # (`total_ms`). Set to `DEBUG` for per-step breakdowns (individual S3
 # calls, codec timing).
 #
@@ -69,7 +69,7 @@ _listener.start()
 
 logging.getLogger().addHandler(logging.handlers.QueueHandler(_log_queue))
 logging.getLogger().setLevel(logging.WARNING)
-logging.getLogger("liminalds").setLevel(logging.INFO)
+logging.getLogger("liminal_ds").setLevel(logging.INFO)
 
 
 # %%
@@ -80,7 +80,7 @@ def draw_lineage(graph, stale_uris=None, title="Lineage Graph"):
     G = nx.DiGraph()
     labels = {}
     for uri, node in graph.items():
-        parsed = liminalds.LdsUri.parse(uri)
+        parsed = liminal_ds.LdsUri.parse(uri)
         # Use the last path segment as a short label
         short = parsed.name.rsplit("/", 1)[-1]
         labels[uri] = short
@@ -132,8 +132,8 @@ shared_root = f"s3://test-liminal-ds/lineage-demo/{run_id}/shared"
 project_base = f"s3://test-liminal-ds/lineage-demo/{run_id}/project-base"
 project_overlay = f"s3://test-liminal-ds/lineage-demo/{run_id}/project-overlay"
 
-shared_store = await liminalds.LiminalDS.create([shared_root])
-project_store = await liminalds.LiminalDS.create([project_base, project_overlay])
+shared_store = await liminal_ds.LiminalDS.create([shared_root])
+project_store = await liminal_ds.LiminalDS.create([project_base, project_overlay])
 
 print(f"shared_store layers: {shared_store.layers}")
 print(f"project_store layers: {project_store.layers}")
@@ -218,13 +218,13 @@ graph = await get_lineage(all_stores, training_meta["uri"])
 print(f"Nodes in graph: {len(graph)}\n")
 for uri, node in graph.items():
     # Extract the post-bucket path from the URI for readability
-    parsed = liminalds.LdsUri.parse(uri)
+    parsed = liminal_ds.LdsUri.parse(uri)
     print(f"  {parsed.name}")
     if node["parents"]:
-        parent_names = [liminalds.LdsUri.parse(p).name for p in node["parents"]]
+        parent_names = [liminal_ds.LdsUri.parse(p).name for p in node["parents"]]
         print(f"    parents:  {parent_names}")
     if node["children"]:
-        child_names = [liminalds.LdsUri.parse(c).name for c in node["children"]]
+        child_names = [liminal_ds.LdsUri.parse(c).name for c in node["children"]]
         print(f"    children: {child_names}")
     print()
 
@@ -304,7 +304,7 @@ stale_uris = {
 print(f"Stale nodes found: {len(stale_uris)}\n")
 for uri in stale_uris:
     node = stale_graph[uri]
-    parsed = liminalds.LdsUri.parse(uri)
+    parsed = liminal_ds.LdsUri.parse(uri)
     print(f"  {parsed.name}")
     print(f"    used version:   {node['metadata']['version']}")
     print(f"    latest version: {node['latest_version']}")

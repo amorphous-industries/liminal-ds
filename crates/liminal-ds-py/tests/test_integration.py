@@ -1,4 +1,4 @@
-"""Integration tests for the liminalds Python bindings.
+"""Integration tests for the liminal_ds Python bindings.
 
 These tests exercise the full LiminalDS API against a real S3 bucket.
 They require AWS credentials in the environment and are skipped otherwise.
@@ -15,9 +15,9 @@ import uuid
 import pytest
 import pytest_asyncio
 
-import liminalds
-from liminalds import get_lineage
-from liminalds.lineage import parents_from
+import liminal_ds
+from liminal_ds import get_lineage
+from liminal_ds.lineage import parents_from
 
 try:
     import pyarrow as pa
@@ -43,7 +43,7 @@ def make_test_root() -> str:
 
 @pytest_asyncio.fixture
 async def store():
-    ds = await liminalds.LiminalDS.create([make_test_root()])
+    ds = await liminal_ds.LiminalDS.create([make_test_root()])
     return ds
 
 
@@ -55,7 +55,7 @@ async def store():
 class TestDirectInstantiation:
     async def test_sync_constructor_works(self):
         """LiminalDS(layers) should create a working store."""
-        store = liminalds.LiminalDS([make_test_root()])
+        store = liminal_ds.LiminalDS([make_test_root()])
         meta = await store.put("sync/test", b'{"ok": true}', "json")
         assert meta["name"] == "sync/test"
         data, meta2 = await store.get("sync/test")
@@ -115,7 +115,7 @@ class TestPutGet:
         meta_v1 = await store.put("v/item", b"v1", "binary")
         await store.put("v/item", b"v2", "binary")
 
-        dt = liminalds.lds_to_datetime(meta_v1["version"])
+        dt = liminal_ds.lds_to_datetime(meta_v1["version"])
         data, _ = await store.get("v/item", version=dt)
         assert data == b"v1"
 
@@ -620,7 +620,7 @@ class TestMetadataUri:
 
     async def test_uri_round_trips_through_parse(self, store):
         meta = await store.put("items/foo", b"data", "binary")
-        parsed = liminalds.LdsUri.parse(meta["uri"])
+        parsed = liminal_ds.LdsUri.parse(meta["uri"])
         assert parsed.is_absolute is True
         assert parsed.is_versioned is True
 
@@ -850,8 +850,8 @@ class TestLineage:
 
     async def test_cross_store_lineage(self):
         """Two stores with different S3 roots, items referencing each other."""
-        store_a = await liminalds.LiminalDS.create([make_test_root()])
-        store_b = await liminalds.LiminalDS.create([make_test_root()])
+        store_a = await liminal_ds.LiminalDS.create([make_test_root()])
+        store_b = await liminal_ds.LiminalDS.create([make_test_root()])
 
         parent = await store_a.put("shared/input", b"data", "binary")
         child = await store_b.put(
@@ -912,8 +912,8 @@ class TestLineage:
 
     async def test_check_fresh_cross_store_same_item_name(self):
         """check_fresh must not confuse items with the same name in different stores."""
-        store_a = await liminalds.LiminalDS.create([make_test_root()])
-        store_b = await liminalds.LiminalDS.create([make_test_root()])
+        store_a = await liminal_ds.LiminalDS.create([make_test_root()])
+        store_b = await liminal_ds.LiminalDS.create([make_test_root()])
 
         # Both stores have an item called "shared/data"
         parent_a = await store_a.put("shared/data", b"a_v1", "binary")
@@ -947,8 +947,8 @@ class TestLineage:
         the order stores are passed in.
         """
         bucket = f"test-liminal-ds/lineage-overlap/{uuid.uuid4()}"
-        store_short = await liminalds.LiminalDS.create([f"s3://{bucket}/app"])
-        store_long = await liminalds.LiminalDS.create([f"s3://{bucket}/app/data"])
+        store_short = await liminal_ds.LiminalDS.create([f"s3://{bucket}/app"])
+        store_long = await liminal_ds.LiminalDS.create([f"s3://{bucket}/app/data"])
 
         parent = await store_long.put("items/parent", b"p", "binary")
         child = await store_short.put(
@@ -977,15 +977,15 @@ class TestLineage:
 def assert_all_uris_versioned(graph):
     """Every key, parent, and child URI must be absolute + versioned."""
     for uri_key, node in graph.items():
-        parsed = liminalds.LdsUri.parse(uri_key)
+        parsed = liminal_ds.LdsUri.parse(uri_key)
         assert parsed.is_absolute, f"graph key not absolute: {uri_key}"
         assert parsed.is_versioned, f"graph key not versioned: {uri_key}"
         for p in node["parents"]:
-            pp = liminalds.LdsUri.parse(p)
+            pp = liminal_ds.LdsUri.parse(p)
             assert pp.is_absolute, f"parent not absolute: {p}"
             assert pp.is_versioned, f"parent not versioned: {p}"
         for c in node["children"]:
-            cp = liminalds.LdsUri.parse(c)
+            cp = liminal_ds.LdsUri.parse(c)
             assert cp.is_absolute, f"child not absolute: {c}"
             assert cp.is_versioned, f"child not versioned: {c}"
 

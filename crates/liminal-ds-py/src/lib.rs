@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
-use liminalds_core::{
+use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS,
     LiminalDsError, SystemMetadata, json_codec,
 };
@@ -353,7 +353,7 @@ fn py_arrow_to_feather_bytes(
 
     // Phase 2: GIL-free Rust encoding
     let bytes = py.detach(move || {
-        liminalds_core::feather::encode_batches(&schema, &batches, compression)
+        liminal_ds::feather::encode_batches(&schema, &batches, compression)
     }).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
     Ok(bytes.to_vec())
@@ -552,8 +552,8 @@ where
 // Python class
 // ---------------------------------------------------------------------------
 
-/// Python wrapper around `liminalds::LiminalDS`.
-#[pyclass(name = "LiminalDS", module = "liminalds")]
+/// Python wrapper around `liminal_ds::LiminalDS`.
+#[pyclass(name = "LiminalDS", module = "liminal_ds")]
 pub struct PyLiminalDS {
     inner: Arc<LiminalDS>,
 }
@@ -801,7 +801,7 @@ impl PyLiminalDS {
                     ParsedItem::Json(value)
                 }
                 ContentType::Feather { .. } => {
-                    let batch = liminalds_core::feather::decode(&data)
+                    let batch = liminal_ds::feather::decode(&data)
                         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                     ParsedItem::Feather(batch)
                 }
@@ -1168,7 +1168,7 @@ impl PyLiminalDS {
                                     ParsedItem::Json(value)
                                 }
                                 ContentType::Feather { .. } => {
-                                    let batch = liminalds_core::feather::decode(&data)?;
+                                    let batch = liminal_ds::feather::decode(&data)?;
                                     ParsedItem::Feather(batch)
                                 }
                                 ContentType::Binary { .. } => ParsedItem::Binary(data),
@@ -1246,7 +1246,7 @@ impl PyLiminalDS {
             }
 
             // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
-            let batch = liminalds_core::feather::decode(&data)
+            let batch = liminal_ds::feather::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
             let layer = get_layer(&inner, layer_idx)?;
@@ -1346,7 +1346,7 @@ impl PyLiminalDS {
             }
 
             // Decode Feather → Arrow RecordBatch in Rust (no GIL needed)
-            let batch = liminalds_core::feather::decode(&data)
+            let batch = liminal_ds::feather::decode(&data)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
             let layer = get_layer(&inner, layer_idx)?;
@@ -1558,7 +1558,7 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 /// relative (`{name}?version=...`) forms.
 ///
 /// ```python
-/// from liminalds import LdsUri
+/// from liminal_ds import LdsUri
 ///
 /// # Parse
 /// uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
@@ -1574,7 +1574,7 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
 /// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
 /// ```
-#[pyclass(name = "LdsUri", module = "liminalds")]
+#[pyclass(name = "LdsUri", module = "liminal_ds")]
 pub struct PyLdsUri {
     inner: LdsUri,
 }
@@ -1616,7 +1616,7 @@ impl PyLdsUri {
     /// ```
     #[staticmethod]
     fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
-        let layer = liminalds_core::Layer::new(s3_root);
+        let layer = liminal_ds::Layer::new(s3_root);
         match layer.bucket_and_prefix() {
             Some((bucket, _)) if !bucket.is_empty() => {}
             _ => {
@@ -1636,7 +1636,7 @@ impl PyLdsUri {
     /// Create an absolute URI referring to the latest version (no version pinned).
     #[staticmethod]
     fn absolute_unversioned(s3_root: &str, name: &str) -> PyResult<Self> {
-        let layer = liminalds_core::Layer::new(s3_root);
+        let layer = liminal_ds::Layer::new(s3_root);
         match layer.bucket_and_prefix() {
             Some((bucket, _)) if !bucket.is_empty() => {}
             _ => {
@@ -1773,7 +1773,7 @@ fn get_lineage<'py>(
         // Build references slice for the core function.
         let refs: Vec<&LiminalDS> = arcs.iter().map(|a| a.as_ref()).collect();
 
-        let graph = liminalds_core::get_lineage(&refs, &name, version_ts.as_ref(), depth, check_fresh, concurrency)
+        let graph = liminal_ds::get_lineage(&refs, &name, version_ts.as_ref(), depth, check_fresh, concurrency)
             .await
             .map_err(map_err)?;
 
@@ -1823,9 +1823,9 @@ fn get_lineage<'py>(
 
 static LOG_RESET_HANDLE: OnceLock<pyo3_log::ResetHandle> = OnceLock::new();
 
-/// The `liminalds._liminalds` native extension module.
-#[pymodule(name = "_liminalds")]
-fn liminalds(m: &Bound<'_, PyModule>) -> PyResult<()> {
+/// The `liminal_ds._liminal_ds` native extension module.
+#[pymodule(name = "_liminal_ds")]
+fn liminal_ds_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // install() only fails with SetLoggerError when a logger is already
     // registered — safe to ignore since another logger is handling output.
     if let Ok(handle) = pyo3_log::Logger::default().install() {
