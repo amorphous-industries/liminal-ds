@@ -506,7 +506,9 @@ print(f"Wall-clock: {mixed_elapsed:.3f}s ({mixed_elapsed / len(mixed_uris) * 100
 # harder at slightly more cost.
 
 # %%
-# --- Build a representative JSON payload (~100 KB of text) -------------------
+# --- Build a repetitive JSON payload (~100 KB of text) -----------------------
+# Note: this payload is intentionally repetitive to show compression in action.
+# Real-world JSON (mixed keys, unique values, UUIDs) will see more modest ratios.
 corpus = {
     "title": "Compression Demo",
     "paragraphs": [

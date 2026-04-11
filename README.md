@@ -149,7 +149,7 @@ The `content_type` field is a flat JSON object whose shape depends on the `conte
 }
 ```
 
-JSON items may optionally include a `compression` field. When absent, the data is uncompressed (backward-compatible with older versions):
+JSON items may optionally include a `compression` field. When absent (or `"none"`), the data is uncompressed (backward-compatible with older versions):
 ```json
 {
   "content_type": "json",
