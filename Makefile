@@ -44,11 +44,12 @@ integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
 
 notebook-test: ## Execute notebooks via jupytext
 	@set -e; \
-	tmp=$$(mktemp --suffix=.ipynb 2>/dev/null || mktemp -t nb.XXXXXX.ipynb); \
-	trap 'rm -f "$$tmp"' EXIT; \
+	rm -rf _build/notebooks; \
+	mkdir -p _build/notebooks; \
 	for f in $(NOTEBOOKS)/*.py; do \
+		name=$$(basename "$$f" .py); \
 		echo "--- executing $$f ---"; \
-		jupytext --to notebook --execute "$$f" --output "$$tmp"; \
+		jupytext --to notebook --execute "$$f" --output "_build/notebooks/$$name.ipynb"; \
 	done
 
 test: rust-test python-test ## Run Rust + Python unit tests

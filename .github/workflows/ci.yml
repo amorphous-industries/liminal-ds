@@ -234,6 +234,44 @@ jobs:
       - name: Execute notebooks
         run: make notebook-test
 
+      - name: Upload executed notebooks
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: executed-notebooks
+          path: _build/notebooks/*.ipynb
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Publish executed notebooks to the `notebooks` branch (main only)
+  # ---------------------------------------------------------------------------
+  publish-notebooks:
+    runs-on: ubuntu-latest
+    needs: notebook-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Download executed notebooks
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: executed-notebooks
+          path: _build/notebooks/
+
+      - name: Push to notebooks branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan notebooks
+          git rm -rf .
+          cp _build/notebooks/*.ipynb .
+          git add *.ipynb
+          git commit -m "Update executed notebooks from ${{ github.sha }}"
+          git push --force origin notebooks
+
   # ---------------------------------------------------------------------------
   # Prerelease: publish a dev wheel on each push to main.
   # Builds its own wheel with --release since it ships to users.

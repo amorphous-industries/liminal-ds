@@ -332,7 +332,7 @@ maturin develop
 
 ### Notebooks
 
-Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them:
+Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them locally:
 
 ```bash
 pip install liminal-ds[arrow] jupytext nbconvert ipykernel pandas matplotlib networkx
@@ -343,6 +343,14 @@ jupytext --to notebook --execute notebooks/batch_api.py
 ```
 
 The `batch_api.py` notebook requires the `[arrow]` extra (pyarrow). The `lineage_demo.py` notebook only needs the base package plus `matplotlib` and `networkx`.
+
+**Pre-built notebooks** — CI executes all notebooks on each push to `main` and publishes the results to the [`notebooks`](https://github.com/amorphous-industries/liminal-ds/tree/notebooks) branch:
+
+| Notebook | Link |
+|---|---|
+| Batch API | [batch_api.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/batch_api.ipynb) |
+| Layering demo | [layering_demo.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/layering_demo.ipynb) |
+| Lineage demo | [lineage_demo.ipynb](https://github.com/amorphous-industries/liminal-ds/blob/notebooks/lineage_demo.ipynb) |
 
 ### Integration Tests
 
