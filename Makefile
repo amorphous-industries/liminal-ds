@@ -1,5 +1,5 @@
 .PHONY: help lint fmt fmt-fix typecheck check \
-       rust-test python-test integration-test notebook-test test \
+       rust-test python-test integration-test notebook-test notebook-html test \
        dev install clean
 
 PYTHON_DIR := crates/liminal-ds-py
@@ -44,11 +44,18 @@ integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
 
 notebook-test: ## Execute notebooks via jupytext
 	@set -e; \
-	tmp=$$(mktemp --suffix=.ipynb 2>/dev/null || mktemp -t nb.XXXXXX.ipynb); \
-	trap 'rm -f "$$tmp"' EXIT; \
+	mkdir -p _build/notebooks; \
 	for f in $(NOTEBOOKS)/*.py; do \
+		name=$$(basename "$$f" .py); \
 		echo "--- executing $$f ---"; \
-		jupytext --to notebook --execute "$$f" --output "$$tmp"; \
+		jupytext --to notebook --execute "$$f" --output "_build/notebooks/$$name.ipynb"; \
+	done
+
+notebook-html: notebook-test ## Execute notebooks and convert to HTML
+	@set -e; \
+	for f in _build/notebooks/*.ipynb; do \
+		echo "--- converting $$f to HTML ---"; \
+		jupyter nbconvert --to html "$$f"; \
 	done
 
 test: rust-test python-test ## Run Rust + Python unit tests
