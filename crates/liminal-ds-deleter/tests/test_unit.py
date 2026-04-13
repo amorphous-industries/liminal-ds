@@ -1,0 +1,256 @@
+"""Unit tests for liminal_ds_deleter with mocked LiminalDS and boto3."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from liminal_ds_deleter._s3 import (
+    NIL_UUID,
+    collect_s3_keys,
+    parse_lds_uri,
+    parse_s3_root,
+    s3_keys_for_version,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+BUCKET = "test-bucket"
+PREFIX = "myapp"
+ROOT = f"s3://{BUCKET}/{PREFIX}"
+
+
+def _meta(
+    name: str,
+    version: str,
+    *,
+    item_id: str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    content_type: str = "json",
+    deleted: bool = False,
+) -> dict:
+    ct = {"type": "deleted"} if deleted else {"type": content_type}
+    uid = NIL_UUID if deleted else item_id
+    return {
+        "name": name,
+        "version": version,
+        "id": uid,
+        "content_type": ct,
+        "uri": f"lds://{BUCKET}/{PREFIX}/{name}?version={version}",
+    }
+
+
+def _make_store(
+    *,
+    list_results: list[dict] | None = None,
+    list_versions_results: dict[str, list[dict]] | None = None,
+) -> AsyncMock:
+    store = AsyncMock()
+    store.layers = [ROOT]
+
+    if list_results is not None:
+        store.list = AsyncMock(return_value=list_results)
+    else:
+        store.list = AsyncMock(return_value=[])
+
+    if list_versions_results is not None:
+        async def _list_versions(name):
+            return list_versions_results.get(name, [])
+
+        store.list_versions = AsyncMock(side_effect=_list_versions)
+    else:
+        store.list_versions = AsyncMock(return_value=[])
+
+    store.delete = AsyncMock(return_value=None)
+    return store
+
+
+# ---------------------------------------------------------------------------
+# _s3 module tests
+# ---------------------------------------------------------------------------
+
+
+class TestParseS3Root:
+    def test_with_prefix(self):
+        assert parse_s3_root("s3://mybucket/my/prefix") == ("mybucket", "my/prefix")
+
+    def test_no_prefix(self):
+        assert parse_s3_root("s3://mybucket") == ("mybucket", "")
+
+    def test_trailing_slash(self):
+        assert parse_s3_root("s3://mybucket/prefix/") == ("mybucket", "prefix")
+
+
+class TestParseLdsUri:
+    def test_versioned(self):
+        bucket, path, version = parse_lds_uri(
+            "lds://mybucket/prefix/sensors/temp?version=LDS20260307.191028.123456Z"
+        )
+        assert bucket == "mybucket"
+        assert path == "prefix/sensors/temp"
+        assert version == "LDS20260307.191028.123456Z"
+
+    def test_unversioned(self):
+        bucket, path, version = parse_lds_uri("lds://mybucket/prefix/sensors/temp")
+        assert bucket == "mybucket"
+        assert path == "prefix/sensors/temp"
+        assert version is None
+
+
+class TestS3KeysForVersion:
+    def test_live_version(self):
+        meta = _meta("sensors/temp", "LDS20260307.191028.123456Z")
+        bucket, keys = s3_keys_for_version(meta, [ROOT])
+        assert bucket == BUCKET
+        assert f"{PREFIX}/objects/sensors/temp.LDS20260307.191028.123456Z" in keys
+        assert f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
+        assert f"{PREFIX}/metadata/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
+        assert len(keys) == 3
+
+    def test_deletion_marker(self):
+        meta = _meta("sensors/temp", "LDS20260308.120000.000000Z", deleted=True)
+        bucket, keys = s3_keys_for_version(meta, [ROOT])
+        assert bucket == BUCKET
+        assert keys == [f"{PREFIX}/objects/sensors/temp.LDS20260308.120000.000000Z.DELETED"]
+
+    def test_nil_uuid_skips_data_metadata(self):
+        meta = _meta("x", "LDS20260307.000000.000000Z", item_id=NIL_UUID)
+        _, keys = s3_keys_for_version(meta, [ROOT])
+        assert len(keys) == 1  # only the objects/ key
+        assert any("objects/" in k for k in keys)
+        assert not any("data/" in k for k in keys)
+
+
+class TestCollectS3Keys:
+    def test_groups_by_bucket(self):
+        versions = [
+            _meta("a", "LDS20260307.000000.000000Z"),
+            _meta("a", "LDS20260308.000000.000000Z", deleted=True),
+        ]
+        result = collect_s3_keys(versions, [ROOT])
+        assert BUCKET in result
+        assert len(result[BUCKET]) == 4  # 3 for live + 1 for deletion marker
+
+
+# ---------------------------------------------------------------------------
+# hard_delete tests
+# ---------------------------------------------------------------------------
+
+
+class TestHardDelete:
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_prefix_enumeration(self):
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("sensors/temp", "LDS20260307.000000.000000Z")
+        v2 = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
+        store = _make_store(
+            list_results=[v1, v2],
+            list_versions_results={
+                "sensors/temp": [v1],
+                "sensors/humidity": [v2],
+            },
+        )
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "sensors")
+
+        assert len(result.items) == 2
+        store.list.assert_called_once()
+        assert store.delete.call_count == 2  # both items are live
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_exact_name_fallback(self):
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("myitem", "LDS20260307.000000.000000Z")
+        store = _make_store(
+            list_results=[],  # list(prefix=...) misses exact match
+            list_versions_results={"myitem": [v1]},
+        )
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "myitem")
+
+        assert len(result.items) == 1
+        assert result.items[0].name == "myitem"
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_skips_logical_delete_for_already_deleted(self):
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        store = _make_store(
+            list_results=[v1, v2],
+            list_versions_results={"item": [v1, v2]},
+        )
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            await hard_delete(store, "item")
+
+        store.delete.assert_not_called()
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_dry_run(self):
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        store = _make_store(
+            list_results=[v1],
+            list_versions_results={"item": [v1]},
+        )
+
+        result = await hard_delete(store, "item", dry_run=True)
+
+        assert result.dry_run is True
+        assert result.total_s3_keys_deleted == 3  # objects + data + metadata
+        store.delete.assert_not_called()
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_partial_s3_failure(self):
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        store = _make_store(
+            list_results=[v1, v2],
+            list_versions_results={"item": [v1, v2]},
+        )
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {
+                "Errors": [{"Key": f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]
+            }
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "item")
+
+        assert result.total_s3_keys_failed == 1
+        assert len(result.failed_keys) == 1
+        assert "data/aaaaaaaa" in result.failed_keys[0]
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_empty_target(self):
+        from liminal_ds_deleter import hard_delete
+
+        store = _make_store(list_results=[], list_versions_results={})
+        result = await hard_delete(store, "nonexistent")
+
+        assert result.items == []
+        assert result.total_s3_keys_deleted == 0
