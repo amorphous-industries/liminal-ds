@@ -444,9 +444,9 @@ impl LiminalDS {
     /// round-trips). Concurrent fetching is a future improvement (see batch
     /// API future work).
     ///
-    /// Deletion markers are included; callers can detect them via
-    /// `content_type == ContentType::Deleted`.  Results are sorted
-    /// lexicographically by `(name, version)`.
+    /// Deletion markers are excluded by default.  Pass `include_deleted = true`
+    /// to include them (detectable via `content_type == ContentType::Deleted`).
+    /// Results are sorted lexicographically by `(name, version)`.
     ///
     /// Each result includes the index of the layer the item was found on.
     #[instrument(level = "debug", skip(self), fields(prefix))]
