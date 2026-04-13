@@ -376,7 +376,7 @@ jobs:
         run: maturin build --release
 
       - name: Build liminal-ds-deleter wheel
-        run: python -m build crates/liminal-ds-deleter --outdir target/wheels/
+        run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
 
       - name: Publish prerelease to CodeArtifact
         run: |
@@ -492,7 +492,7 @@ jobs:
         run: maturin build --release
 
       - name: Build liminal-ds-deleter wheel
-        run: python -m build crates/liminal-ds-deleter --outdir target/wheels/
+        run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
 
       - name: Publish to CodeArtifact
         run: |
