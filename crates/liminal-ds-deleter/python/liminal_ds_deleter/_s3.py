@@ -113,11 +113,11 @@ async def batch_delete_s3_keys(
     deleted = 0
     failed: list[str] = []
 
+    s3 = boto3.client("s3")
     for bucket, keys in keys_by_bucket.items():
         if dry_run:
             deleted += len(keys)
             continue
-        s3 = boto3.client("s3")
         for i in range(0, len(keys), 1000):
             batch = keys[i : i + 1000]
             objects = [{"Key": k} for k in batch]

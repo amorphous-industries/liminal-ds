@@ -9,7 +9,7 @@ class ItemDeleteDetail:
 
     name: str
     versions_found: int
-    s3_keys_deleted: int
+    s3_keys_targeted: int
     logical_delete_performed: bool
 
 

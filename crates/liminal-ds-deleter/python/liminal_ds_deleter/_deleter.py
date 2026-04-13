@@ -76,8 +76,10 @@ async def _enumerate_items(
         versions = await store.list_versions(resolved_target)
         if versions:
             names.add(versions[0]["name"])
-    except Exception:
-        pass  # Not found or invalid — fine, list() may have found items
+    except KeyError:
+        pass  # Item not found — fine, list() may have found items
+    except Exception as exc:
+        result.errors.append(f"list_versions({resolved_target!r}) failed: {exc}")
 
     return sorted(names)
 
@@ -159,7 +161,7 @@ async def _physical_delete(
             ItemDeleteDetail(
                 name=name,
                 versions_found=len(versions),
-                s3_keys_deleted=item_key_count,
+                s3_keys_targeted=item_key_count,
                 logical_delete_performed=name in logically_deleted,
             )
         )
