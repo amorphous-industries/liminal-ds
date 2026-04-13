@@ -18,6 +18,9 @@ test = ["pytest", "pytest-asyncio"]
 [tool.setuptools.packages.find]
 where = ["python"]
 
+[tool.setuptools.package-data]
+liminal_ds_deleter = ["py.typed"]
+
 [tool.ruff]
 target-version = "py313"
 line-length = 100

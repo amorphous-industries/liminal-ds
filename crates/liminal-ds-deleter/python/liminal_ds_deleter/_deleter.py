@@ -39,10 +39,10 @@ async def hard_delete(
         return result
 
     # --- Phase 2: Logical deletion ---
-    await _logical_delete(store, item_names, dry_run, result)
+    logically_deleted = await _logical_delete(store, item_names, dry_run, result)
 
     # --- Phase 3: Collect S3 keys and physically delete ---
-    await _physical_delete(store, item_names, dry_run, result)
+    await _physical_delete(store, item_names, logically_deleted, dry_run, result)
 
     return result
 
@@ -87,8 +87,12 @@ async def _logical_delete(
     item_names: list[str],
     dry_run: bool,
     result: HardDeleteResult,
-) -> None:
-    """Write deletion markers for items that aren't already logically deleted."""
+) -> set[str]:
+    """Write deletion markers for items that aren't already logically deleted.
+
+    Returns the set of item names for which ``store.delete()`` was called.
+    """
+    deleted_names: set[str] = set()
     for name in item_names:
         try:
             versions = await store.list_versions(name)
@@ -99,13 +103,16 @@ async def _logical_delete(
             if already_deleted or dry_run:
                 continue
             await store.delete(name)
+            deleted_names.add(name)
         except Exception as exc:
             result.errors.append(f"Logical delete of {name!r} failed: {exc}")
+    return deleted_names
 
 
 async def _physical_delete(
     store: LiminalDS,
     item_names: list[str],
+    logically_deleted: set[str],
     dry_run: bool,
     result: HardDeleteResult,
 ) -> None:
@@ -115,7 +122,10 @@ async def _physical_delete(
 
     async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
         async with sem:
-            versions = await store.list_versions(name)
+            try:
+                versions = await store.list_versions(name)
+            except Exception as exc:
+                raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
             return name, versions
 
     tasks = [_get_versions(name) for name in item_names]
@@ -126,7 +136,7 @@ async def _physical_delete(
 
     for entry in all_results:
         if isinstance(entry, Exception):
-            result.errors.append(f"list_versions failed: {entry}")
+            result.errors.append(str(entry))
             continue
         name, versions = entry
         versions_by_name[name] = versions
@@ -144,22 +154,14 @@ async def _physical_delete(
 
     for name in item_names:
         versions = versions_by_name.get(name, [])
-        # Count keys for this item
         item_keys = collect_s3_keys(versions, layer_roots)
         item_key_count = sum(len(keys) for keys in item_keys.values())
-        # Determine if we performed logical delete (not already deleted before we ran)
-        logical_performed = False
-        if len(versions) >= 2:
-            # If the second-to-last version was not a deletion marker,
-            # we performed the logical delete (the last one is our new marker).
-            second_to_last = versions[-2]
-            logical_performed = second_to_last["content_type"]["type"] != "deleted"
 
         result.items.append(
             ItemDeleteDetail(
                 name=name,
                 versions_found=len(versions),
-                s3_keys_deleted=item_key_count if not failed_keys else item_key_count,
-                logical_delete_performed=logical_performed,
+                s3_keys_deleted=item_key_count,
+                logical_delete_performed=name in logically_deleted,
             )
         )
