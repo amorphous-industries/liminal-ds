@@ -33,10 +33,7 @@ def make_test_root() -> str:
 @pytest_asyncio.fixture
 async def store():
     ds = await liminal_ds.LiminalDS.create([make_test_root()])
-    yield ds
-    # Clean up all S3 keys under this store's prefix on teardown.
-    _, prefix = parse_s3_root(ds.layers[0])
-    _delete_all_under_prefix(TEST_BUCKET, prefix)
+    return ds
 
 
 def _delete_s3_keys(bucket: str, keys: list[str]) -> None:
@@ -56,12 +53,6 @@ def _list_s3_keys(bucket: str, prefix: str) -> list[str]:
         for obj in page.get("Contents", []):
             keys.append(obj["Key"])
     return keys
-
-
-def _delete_all_under_prefix(bucket: str, prefix: str) -> None:
-    keys = _list_s3_keys(bucket, prefix)
-    for i in range(0, len(keys), 1000):
-        _delete_s3_keys(bucket, keys[i : i + 1000])
 
 
 async def test_orphaned_tombstones(store):
