@@ -15,6 +15,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 - [API](#api)
   - [Rust](#rust)
   - [Python](#python)
+  - [Hard Deletion (`liminal-ds-deleter`)](#hard-deletion-liminal-ds-deleter)
 - [Development](#development)
 
 ---
@@ -307,6 +308,35 @@ asyncio.run(main())
 ```
 
 All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+
+### Hard Deletion (`liminal-ds-deleter`)
+
+LiminalDS is append-only — `delete()` writes a deletion marker but never removes S3 objects. The `liminal-ds-deleter` package provides a `hard_delete` utility that physically removes all S3 objects for matched items.
+
+```bash
+pip install liminal-ds-deleter
+```
+
+```python
+from liminal_ds import LiminalDS
+from liminal_ds_deleter import hard_delete
+
+store = await LiminalDS.create(["s3://mybucket/myapp/store"])
+
+# Hard-delete all items under a prefix (logical delete + physical S3 removal).
+result = await hard_delete(store, "sensors/temperature")
+
+# Hard-delete a single item by exact name.
+result = await hard_delete(store, "config/old-settings")
+
+# Dry run — report what would be deleted without mutating anything.
+result = await hard_delete(store, "sensors", dry_run=True)
+
+print(result.total_s3_keys_deleted)  # number of S3 keys removed
+print(result.items)                  # per-item details
+```
+
+`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `data/`, `metadata/`) via boto3. Partial failures are reported in `result.failed_keys`.
 
 ---
 
