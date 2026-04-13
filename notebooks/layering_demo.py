@@ -276,7 +276,7 @@ await layered_store.put_json("experiment/notes", {"trial": 1, "status": "running
 layered_items = await layered_store.list()
 base_items = await base_store.list()
 
-layered_names = sorted({m["name"] for m in layered_items if m["content_type"]["type"] != "deleted"})
+layered_names = sorted({m["name"] for m in layered_items})
 base_names = sorted({m["name"] for m in base_items})
 
 print(f"Layered store items: {layered_names}")
