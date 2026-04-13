@@ -34,7 +34,7 @@ async fn test_list_all() {
         .await
         .expect("put c/three");
 
-    let results = store.list(None).await.expect("list should succeed");
+    let results = store.list(None, false).await.expect("list should succeed");
     assert_eq!(results.len(), 3, "expected 3 results, got: {}", results.len());
 
     // Lexicographic order by name.
@@ -67,7 +67,7 @@ async fn test_list_prefix() {
         .await
         .expect("put logs/error");
 
-    let results = store.list(Some("sensors")).await.expect("list with prefix should succeed");
+    let results = store.list(Some("sensors"), false).await.expect("list with prefix should succeed");
     assert_eq!(results.len(), 2, "expected 2 results under 'sensors', got: {}", results.len());
     for (meta, _layer_idx) in &results {
         assert!(
@@ -94,7 +94,7 @@ async fn test_list_includes_all_versions() {
         .await
         .expect("second put");
 
-    let results = store.list(None).await.expect("list should succeed");
+    let results = store.list(None, false).await.expect("list should succeed");
     let sensor_entries: Vec<_> = results.iter().filter(|(m, _)| m.name == "data/sensor").collect();
     assert_eq!(
         sensor_entries.len(),
@@ -174,7 +174,7 @@ async fn test_list_mixed_feather_and_json() {
         .await
         .expect("put_feather");
 
-    let results = store.list(Some("data")).await.expect("list should succeed");
+    let results = store.list(Some("data"), false).await.expect("list should succeed");
     assert_eq!(results.len(), 2, "expected 2 items");
 
     let (feather_item, _) = results.iter().find(|(m, _)| m.name == "data/feather").expect("should find feather item");
@@ -233,4 +233,38 @@ async fn test_list_versions_dot_prefix_overlap() {
     let csv_versions = store.list_versions("data.csv").await.expect("list_versions data.csv");
     assert_eq!(csv_versions.len(), 1, "expected 1 version of 'data.csv', got: {}", csv_versions.len());
     assert_eq!(csv_versions[0].0.name, "data.csv");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_list_excludes_deleted_by_default() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put("keep/this", Bytes::from_static(b"alive"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
+        .await
+        .expect("put keep/this");
+    store
+        .put("delete/this", Bytes::from_static(b"gone"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
+        .await
+        .expect("put delete/this");
+
+    store.delete("delete/this").await.expect("delete should succeed");
+
+    // Default: deletion markers excluded
+    let results = store.list(None, false).await.expect("list should succeed");
+    assert!(
+        results.iter().all(|(m, _)| m.content_type != ContentType::Deleted),
+        "default list should not contain deletion markers"
+    );
+    let names: Vec<_> = results.iter().map(|(m, _)| m.name.as_str()).collect();
+    assert!(names.contains(&"keep/this"), "live item should be present");
+
+    // include_deleted=true: deletion markers included
+    let results_all = store.list(None, true).await.expect("list with include_deleted should succeed");
+    assert!(
+        results_all.iter().any(|(m, _)| m.content_type == ContentType::Deleted),
+        "include_deleted=true should contain deletion markers"
+    );
 }

@@ -1451,12 +1451,12 @@ impl PyLiminalDS {
     }
 
     /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
-    #[pyo3(signature = (prefix=None))]
-    fn list<'py>(&self, py: Python<'py>, prefix: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (prefix=None, include_deleted=false))]
+    fn list<'py>(&self, py: Python<'py>, prefix: Option<String>, include_deleted: bool) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let results = inner.list(prefix.as_deref()).await.map_err(map_err)?;
+            let results = inner.list(prefix.as_deref(), include_deleted).await.map_err(map_err)?;
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);

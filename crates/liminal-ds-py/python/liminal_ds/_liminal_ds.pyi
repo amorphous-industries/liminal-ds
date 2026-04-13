@@ -287,8 +287,13 @@ class LiminalDS:
     async def list(
         self,
         prefix: str | None = None,
+        include_deleted: bool = False,
     ) -> list[MetadataDict]:
-        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts."""
+        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts.
+
+        By default, deletion markers are excluded. Pass ``include_deleted=True``
+        to include them.
+        """
         ...
 
     async def list_versions(self, name: str) -> list[MetadataDict]:

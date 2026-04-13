@@ -78,7 +78,7 @@ All methods live directly on `LiminalDS`. All accept bare item names or `lds://`
 - `put(name, data, content_type, user_metadata, mime_type, compression)` → metadata — auto-serializes based on content_type
 - `get(name, version?)` → (data, metadata) — auto-deserializes based on stored content_type
 - `batch_get(uris, concurrency?)` → list of (data, metadata) or Exception — batch auto-deserialize
-- `list(prefix?)` → all versions including deletion markers
+- `list(prefix?, include_deleted=false)` → all versions; deletion markers excluded by default
 - `list_versions(name)` → all versions of a single item
 - `delete(name)` → writes a deletion marker
 

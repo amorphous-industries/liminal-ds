@@ -237,7 +237,7 @@ let meta = store.put(
 ).await?;
 
 let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
-let items = store.list(Some("sensors")).await?;
+let items = store.list(Some("sensors"), false).await?;
 let versions = store.list_versions("config/settings").await?;
 store.delete("sensors/temperature/station42").await?;
 

@@ -453,6 +453,7 @@ impl LiminalDS {
     pub async fn list(
         &self,
         prefix: Option<&str>,
+        include_deleted: bool,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let t = Instant::now();
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
@@ -472,8 +473,11 @@ impl LiminalDS {
         }
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        if !include_deleted {
+            results.retain(|(meta, _)| meta.content_type != ContentType::Deleted);
+        }
         results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        info!(prefix = ?prefix, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
+        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
         Ok(results)
     }
 

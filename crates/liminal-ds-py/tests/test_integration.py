@@ -157,11 +157,19 @@ class TestList:
         assert all(n.startswith("sensors/") for n in names)
         assert "logs/app" not in names
 
-    async def test_list_includes_deletion_markers(self, store):
+    async def test_list_excludes_deletion_markers_by_default(self, store):
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
         results = await store.list()
+        content_types = [m["content_type"]["type"] for m in results]
+        assert "deleted" not in content_types
+
+    async def test_list_include_deleted(self, store):
+        await store.put("item", b"data", "binary")
+        await store.delete("item")
+
+        results = await store.list(include_deleted=True)
         content_types = [m["content_type"]["type"] for m in results]
         assert "deleted" in content_types
 
