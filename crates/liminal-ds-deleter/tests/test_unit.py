@@ -56,6 +56,7 @@ def _make_store(
         store.list = AsyncMock(return_value=[])
 
     if list_versions_results is not None:
+
         async def _list_versions(name):
             return list_versions_results.get(name, [])
 

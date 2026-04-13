@@ -40,9 +40,7 @@ def _delete_s3_keys(bucket: str, keys: list[str]) -> None:
     s3 = boto3.client("s3")
     if not keys:
         return
-    s3.delete_objects(
-        Bucket=bucket, Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True}
-    )
+    s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": k} for k in keys], "Quiet": True})
 
 
 def _list_s3_keys(bucket: str, prefix: str) -> list[str]:

@@ -19,7 +19,7 @@ def parse_s3_root(s3_url: str) -> tuple[str, str]:
     slash = rest.find("/")
     if slash == -1:
         return rest, ""
-    return rest[:slash], rest[slash + 1:].rstrip("/")
+    return rest[:slash], rest[slash + 1 :].rstrip("/")
 
 
 def parse_lds_uri(uri: str) -> tuple[str, str, str | None]:
@@ -29,7 +29,7 @@ def parse_lds_uri(uri: str) -> tuple[str, str, str | None]:
     path = parsed.path.lstrip("/")
     version = None
     if parsed.query.startswith("version="):
-        version = parsed.query[len("version="):]
+        version = parsed.query[len("version=") :]
     return bucket, path, version
 
 

@@ -144,9 +144,7 @@ async def _physical_delete(
 
     keys_by_bucket = collect_s3_keys(all_versions_flat, layer_roots)
 
-    deleted_count, failed_keys = await batch_delete_s3_keys(
-        keys_by_bucket, dry_run=dry_run
-    )
+    deleted_count, failed_keys = await batch_delete_s3_keys(keys_by_bucket, dry_run=dry_run)
 
     result.total_s3_keys_deleted = deleted_count
     result.total_s3_keys_failed = len(failed_keys)
