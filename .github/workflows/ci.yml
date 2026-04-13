@@ -331,7 +331,7 @@ jobs:
           python-version: "3.14"
 
       - name: Install build tools
-        run: pip install maturin twine
+        run: pip install maturin twine build
 
       - name: Stamp prerelease version
         run: |
@@ -354,17 +354,29 @@ jobs:
           # Cargo.toml files stay at 0.0.0 (PEP 440 prerelease format is not
           # valid semver, and we don't publish the Rust crates).
           # Use a temp file instead of sed -i to avoid BSD/GNU sed incompatibility.
+          # Stamp liminal-ds-py
           tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
           sed "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
             crates/liminal-ds-py/pyproject.toml > "$tmp"
           mv "$tmp" crates/liminal-ds-py/pyproject.toml
 
-          echo "--- Stamped version ---"
-          grep '^version' crates/liminal-ds-py/pyproject.toml
+          # Stamp liminal-ds-deleter version and pin its liminal-ds dependency
+          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+          sed -e "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
+              -e "s/\"liminal-ds\"/\"liminal-ds==${PY_VERSION}\"/" \
+            crates/liminal-ds-deleter/pyproject.toml > "$tmp"
+          mv "$tmp" crates/liminal-ds-deleter/pyproject.toml
 
-      - name: Build Python wheel
+          echo "--- Stamped versions ---"
+          grep '^version' crates/liminal-ds-py/pyproject.toml
+          grep '^version' crates/liminal-ds-deleter/pyproject.toml
+
+      - name: Build liminal-ds wheel
         working-directory: crates/liminal-ds-py
         run: maturin build --release
+
+      - name: Build liminal-ds-deleter wheel
+        run: python -m build crates/liminal-ds-deleter --outdir target/wheels/
 
       - name: Publish prerelease to CodeArtifact
         run: |
@@ -441,7 +453,7 @@ jobs:
           python-version: "3.14"
 
       - name: Install build tools
-        run: pip install maturin twine
+        run: pip install maturin twine build
 
       - name: Stamp release version
         run: |
@@ -455,21 +467,32 @@ jobs:
           for f in \
             crates/liminal-ds/Cargo.toml \
             crates/liminal-ds-py/Cargo.toml \
-            crates/liminal-ds-py/pyproject.toml
+            crates/liminal-ds-py/pyproject.toml \
+            crates/liminal-ds-deleter/pyproject.toml
           do
             tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
             sed "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" "$f" > "$tmp"
             mv "$tmp" "$f"
           done
 
+          # Pin deleter's liminal-ds dependency to the exact release version
+          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
+          sed "s/\"liminal-ds\"/\"liminal-ds==${VERSION}\"/" \
+            crates/liminal-ds-deleter/pyproject.toml > "$tmp"
+          mv "$tmp" crates/liminal-ds-deleter/pyproject.toml
+
           echo "--- Stamped versions ---"
           grep '^version' crates/liminal-ds/Cargo.toml
           grep '^version' crates/liminal-ds-py/Cargo.toml
           grep '^version' crates/liminal-ds-py/pyproject.toml
+          grep '^version' crates/liminal-ds-deleter/pyproject.toml
 
-      - name: Build Python wheel
+      - name: Build liminal-ds wheel
         working-directory: crates/liminal-ds-py
         run: maturin build --release
+
+      - name: Build liminal-ds-deleter wheel
+        run: python -m build crates/liminal-ds-deleter --outdir target/wheels/
 
       - name: Publish to CodeArtifact
         run: |
