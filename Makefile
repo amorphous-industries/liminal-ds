@@ -1,8 +1,10 @@
 .PHONY: help lint fmt fmt-fix typecheck check \
-       rust-test python-test integration-test notebook-test test \
+       rust-test python-test deleter-test deleter-integration-test \
+       integration-test notebook-test test \
        dev install clean
 
 PYTHON_DIR := crates/liminal-ds-py
+DELETER_DIR := crates/liminal-ds-deleter
 NOTEBOOKS  := notebooks
 
 help: ## Show this help
@@ -15,13 +17,17 @@ help: ## Show this help
 
 lint: ## Run ruff linter
 	cd $(PYTHON_DIR) && ruff check python/ tests/ ../../$(NOTEBOOKS)/
+	cd $(DELETER_DIR) && ruff check python/ tests/
 
 fmt: ## Check formatting (ruff)
 	cd $(PYTHON_DIR) && ruff format --check python/ tests/ ../../$(NOTEBOOKS)/
+	cd $(DELETER_DIR) && ruff format --check python/ tests/
 
 fmt-fix: ## Auto-fix formatting
 	cd $(PYTHON_DIR) && ruff format python/ tests/ ../../$(NOTEBOOKS)/
 	cd $(PYTHON_DIR) && ruff check --fix python/ tests/ ../../$(NOTEBOOKS)/
+	cd $(DELETER_DIR) && ruff format python/ tests/
+	cd $(DELETER_DIR) && ruff check --fix python/ tests/
 
 typecheck: ## Run pyright type-checker
 	cd $(PYTHON_DIR) && pyright
@@ -38,9 +44,16 @@ rust-test: ## Run Rust unit tests
 python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
 
+deleter-test: ## Run deleter unit tests
+	cd $(DELETER_DIR) && python -m pytest tests/test_unit.py -v
+
+deleter-integration-test: ## Run deleter integration tests (requires AWS creds + S3 bucket)
+	cd $(DELETER_DIR) && python -m pytest tests/test_integration.py -v
+
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
 	cargo test -p liminal-ds --tests -- --ignored
 	cd $(PYTHON_DIR) && python -m pytest tests/test_integration.py -v -n auto
+	$(MAKE) deleter-integration-test
 
 notebook-test: ## Execute notebooks via jupytext
 	@set -e; \
@@ -52,7 +65,7 @@ notebook-test: ## Execute notebooks via jupytext
 		jupytext --to notebook --execute "$$f" --output "_build/notebooks/$$name.ipynb"; \
 	done
 
-test: rust-test python-test ## Run Rust + Python unit tests
+test: rust-test python-test deleter-test ## Run Rust + Python unit tests
 
 # ---------------------------------------------------------------------------
 # Build & install
