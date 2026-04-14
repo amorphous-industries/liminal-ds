@@ -16,7 +16,7 @@ use crate::json_codec;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{reject_non_lds_scheme, resolve_read_target, validate_write_target, LdsUri};
@@ -137,13 +137,28 @@ impl LiminalDS {
             })?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put data blob");
 
-        // Step 2: write object index key (commit point).
+        // Step 2: write metadata blob.
+        let t = Instant::now();
+        self.client
+            .put_object()
+            .bucket(&bucket)
+            .key(layer.full_key(&metadata_key(&id)))
+            .body(ByteStream::from(metadata_bytes))
+            .send()
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "S3 PutObject failed (metadata blob)");
+                LiminalDsError::S3(e.to_string())
+            })?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put metadata blob");
+
+        // Step 3: write 0-size object index key (commit point).
         let t = Instant::now();
         self.client
             .put_object()
             .bucket(&bucket)
             .key(layer.full_key(&object_key(&name, &version, &id)))
-            .body(ByteStream::from(metadata_bytes))
+            .body(ByteStream::from(Bytes::new()))
             .send()
             .await
             .map_err(|e| {
@@ -263,8 +278,8 @@ impl LiminalDS {
                 if duplicate_match {
                     warn!(name = %name, version = %v, "multiple objects found for exact version; using max UUID tie-break");
                 }
-                if let Some((ver, id)) = matching {
-                    let full_key = layer.full_key(&object_key(&name, &ver, &id));
+                if let Some((_ver, id)) = matching {
+                    let full_key = layer.full_key(&metadata_key(&id));
                     match self.get_object_bytes(&bucket, &full_key, &name).await {
                         Ok(metadata_bytes) => {
                             debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
@@ -320,16 +335,16 @@ impl LiminalDS {
                     debug!(name = %name, "latest version is a deletion marker");
                     Err(LiminalDsError::ItemNotFound { name })
                 }
-                ParsedObjectKey::Version { version, id, .. } => {
+                ParsedObjectKey::Version { id, .. } => {
                     let layer = &self.layers[layer_idx];
                     let (bucket, _) = layer
                         .bucket_and_prefix()
                         .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
-                    let obj_full_key = layer.full_key(&object_key(&name, &version, &id));
+                    let meta_full_key = layer.full_key(&metadata_key(&id));
                     let t_fetch = Instant::now();
                     let metadata_bytes =
-                        self.get_object_bytes(&bucket, &obj_full_key, &name).await?;
+                        self.get_object_bytes(&bucket, &meta_full_key, &name).await?;
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
                     debug!(elapsed_ms = t_fetch.elapsed().as_millis() as u64, "fetch winning metadata");
                     Ok((metadata, layer_idx))
@@ -430,7 +445,7 @@ impl LiminalDS {
         Ok(results)
     }
 
-    /// For a Version key, fetches and deserialises the object-index blob.
+    /// For a Version key, fetches the metadata blob from `metadata/{id}`.
     /// For a Deletion key, constructs a synthetic `SystemMetadata` with
     /// `content_type: ContentType::Deleted` and sentinel zero values.
     #[instrument(level = "debug", skip(self, layer, parsed))]
@@ -440,12 +455,12 @@ impl LiminalDS {
         parsed: &ParsedObjectKey,
     ) -> Result<SystemMetadata, LiminalDsError> {
         match parsed {
-            ParsedObjectKey::Version { name, version, id } => {
+            ParsedObjectKey::Version { name, id, .. } => {
                 let (bucket, _) = layer
                     .bucket_and_prefix()
                     .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                 let bucket = bucket.to_string();
-                let full_key = layer.full_key(&object_key(name, version, id));
+                let full_key = layer.full_key(&metadata_key(id));
                 let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
                 let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
                 Ok(metadata)
