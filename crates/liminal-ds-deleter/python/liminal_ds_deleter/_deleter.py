@@ -21,8 +21,8 @@ async def hard_delete(
 ) -> HardDeleteResult:
     """Perform a hard deletion of items matching *target*.
 
-    1. Bulk-enumerates all item versions matching *target* with a single
-       ``list()`` call (plus one ``list_versions()`` for exact-name match).
+    1. Bulk-enumerates all item versions matching *target* using
+       ``list()``-based enumeration.
     2. Writes a logical deletion marker for each live item.
     3. Physically removes all associated S3 objects (index keys, data blobs,
        metadata blobs) via boto3.
@@ -174,14 +174,17 @@ async def _logical_delete(
             except Exception as exc:
                 raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
 
-    tasks = [_delete_one(name) for name in names_to_delete]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    for entry in results:
-        if isinstance(entry, Exception):
-            result.errors.append(str(entry))
-        elif entry is not None:
-            deleted_names.add(entry)
+    # Process in chunks to avoid creating O(N) tasks at once.
+    chunk_size = 1000
+    for i in range(0, len(names_to_delete), chunk_size):
+        chunk = names_to_delete[i : i + chunk_size]
+        tasks = [_delete_one(name) for name in chunk]
+        chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
+        for entry in chunk_results:
+            if isinstance(entry, Exception):
+                result.errors.append(str(entry))
+            elif entry is not None:
+                deleted_names.add(entry)
 
     return deleted_names
 
@@ -211,15 +214,19 @@ async def _physical_delete(
                     raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
                 return name, versions
 
-        tasks = [_get_versions(name) for name in logically_deleted]
-        all_results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        for entry in all_results:
-            if isinstance(entry, Exception):
-                result.errors.append(str(entry))
-                continue
-            name, versions = entry
-            versions_by_name[name] = versions
+        # Process in chunks to avoid creating O(N) tasks at once.
+        deleted_list = list(logically_deleted)
+        chunk_size = 1000
+        for i in range(0, len(deleted_list), chunk_size):
+            chunk = deleted_list[i : i + chunk_size]
+            tasks = [_get_versions(name) for name in chunk]
+            chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for entry in chunk_results:
+                if isinstance(entry, Exception):
+                    result.errors.append(str(entry))
+                    continue
+                name, versions = entry
+                versions_by_name[name] = versions
 
     all_versions_flat: list[dict[str, Any]] = []
     for name in sorted(versions_by_name):
