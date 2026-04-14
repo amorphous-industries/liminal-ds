@@ -936,7 +936,7 @@ impl LiminalDS {
         self.client
             .put_object()
             .bucket(bucket)
-            .key(&full_key)
+            .key(full_key.clone())
             .body(ByteStream::from(Bytes::new()))
             .send()
             .await
