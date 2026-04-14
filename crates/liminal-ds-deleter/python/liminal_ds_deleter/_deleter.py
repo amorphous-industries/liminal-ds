@@ -12,7 +12,7 @@ from liminal_ds_deleter._types import HardDeleteResult, ItemDeleteDetail
 if TYPE_CHECKING:
     from liminal_ds import LiminalDS
 
-_CHUNK_SIZE = 1008  # multiple of semaphore concurrency (16)
+_CHUNK_SIZE = 1008  # limits task creation in _physical_delete
 
 
 async def hard_delete(

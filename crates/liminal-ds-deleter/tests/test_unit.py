@@ -95,7 +95,6 @@ def _make_store(
         return {"deleted": list(names), "errors": []}
 
     store.batch_delete = AsyncMock(side_effect=_batch_delete)
-    store.delete = AsyncMock(return_value=None)
     return store
 
 
