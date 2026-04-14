@@ -38,11 +38,23 @@ async def hard_delete(
     if not item_names:
         return result
 
-    # --- Phase 2: Logical deletion ---
-    logically_deleted = await _logical_delete(store, item_names, dry_run, result)
+    # --- Phase 2: Logical deletion (also caches versions for phase 3) ---
+    logically_deleted, versions_by_name = await _logical_delete(
+        store,
+        item_names,
+        dry_run,
+        result,
+    )
 
     # --- Phase 3: Collect S3 keys and physically delete ---
-    await _physical_delete(store, item_names, logically_deleted, dry_run, result)
+    await _physical_delete(
+        store,
+        item_names,
+        logically_deleted,
+        dry_run,
+        result,
+        versions_by_name,
+    )
 
     return result
 
@@ -89,26 +101,46 @@ async def _logical_delete(
     item_names: list[str],
     dry_run: bool,
     result: HardDeleteResult,
-) -> set[str]:
+) -> tuple[set[str], dict[str, list[dict[str, Any]]]]:
     """Write deletion markers for items that aren't already logically deleted.
 
-    Returns the set of item names for which ``store.delete()`` was called.
+    Returns ``(deleted_names, versions_by_name)`` where *versions_by_name*
+    caches the ``list_versions`` results so phase 3 can skip re-fetching.
     """
     deleted_names: set[str] = set()
-    for name in item_names:
-        try:
-            versions = await store.list_versions(name)
-            if not versions:
-                continue
-            latest = versions[-1]  # sorted ascending by timestamp
-            already_deleted = latest["content_type"]["type"] == "deleted"
-            if already_deleted or dry_run:
-                continue
-            await store.delete(name)
-            deleted_names.add(name)
-        except Exception as exc:
-            result.errors.append(f"Logical delete of {name!r} failed: {exc}")
-    return deleted_names
+    versions_by_name: dict[str, list[dict[str, Any]]] = {}
+    sem = asyncio.Semaphore(16)
+
+    async def _delete_one(
+        name: str,
+    ) -> tuple[str | None, str, list[dict[str, Any]]]:
+        async with sem:
+            try:
+                versions = await store.list_versions(name)
+                if not versions:
+                    return None, name, versions
+                latest = versions[-1]  # sorted ascending by timestamp
+                already_deleted = latest["content_type"]["type"] == "deleted"
+                if already_deleted or dry_run:
+                    return None, name, versions
+                await store.delete(name)
+                return name, name, versions
+            except Exception as exc:
+                raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
+
+    tasks = [_delete_one(name) for name in item_names]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for entry in results:
+        if isinstance(entry, Exception):
+            result.errors.append(str(entry))
+        else:
+            deleted_name, name, versions = entry
+            versions_by_name[name] = versions
+            if deleted_name is not None:
+                deleted_names.add(deleted_name)
+
+    return deleted_names, versions_by_name
 
 
 async def _physical_delete(
@@ -117,10 +149,21 @@ async def _physical_delete(
     logically_deleted: set[str],
     dry_run: bool,
     result: HardDeleteResult,
+    cached_versions: dict[str, list[dict[str, Any]]],
 ) -> None:
-    """Collect all S3 keys for every version of each item and delete them."""
+    """Collect all S3 keys for every version of each item and delete them.
+
+    *cached_versions* from phase 2 is reused where possible.  Items that
+    were logically deleted in phase 2 are re-fetched so the new deletion
+    marker is included.
+    """
     layer_roots: list[str] = store.layers
     sem = asyncio.Semaphore(16)
+
+    # Re-fetch items whose version list changed (new deletion marker), and
+    # also any items missing from the phase-2 cache so physical deletion can
+    # still attempt best-effort cleanup after earlier errors.
+    names_to_fetch = [n for n in item_names if n in logically_deleted or n not in cached_versions]
 
     async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
         async with sem:
@@ -130,19 +173,20 @@ async def _physical_delete(
                 raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
             return name, versions
 
-    tasks = [_get_versions(name) for name in item_names]
+    tasks = [_get_versions(name) for name in names_to_fetch]
     all_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    all_versions_flat: list[dict[str, Any]] = []
-    versions_by_name: dict[str, list[dict[str, Any]]] = {}
-
+    versions_by_name: dict[str, list[dict[str, Any]]] = dict(cached_versions)
     for entry in all_results:
         if isinstance(entry, Exception):
             result.errors.append(str(entry))
             continue
         name, versions = entry
         versions_by_name[name] = versions
-        all_versions_flat.extend(versions)
+
+    all_versions_flat: list[dict[str, Any]] = []
+    for name in item_names:
+        all_versions_flat.extend(versions_by_name.get(name, []))
 
     keys_by_bucket = collect_s3_keys(all_versions_flat, layer_roots)
 

@@ -6,6 +6,7 @@ use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -438,11 +439,13 @@ impl LiminalDS {
         }
     }
 
+    /// Concurrency limit for metadata fetches in `list` / `list_versions`.
+    const LIST_METADATA_CONCURRENCY: usize = 64;
+
     /// Lists item metadata across all layers, optionally filtered by name prefix.
     ///
-    /// **Performance:** makes one `GetObject` call per version entry (O(n) S3
-    /// round-trips). Concurrent fetching is a future improvement (see batch
-    /// API future work).
+    /// Metadata for each version entry is fetched concurrently (up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight S3 GETs).
     ///
     /// Deletion markers are excluded by default.  Pass `include_deleted = true`
     /// to include them (detectable via `content_type == ContentType::Deleted`).
@@ -462,17 +465,31 @@ impl LiminalDS {
             _ => "objects/".to_string(),
         };
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        // Collect all (layer_idx, parsed_key) pairs across layers, then fetch
+        // metadata concurrently.
+        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
-                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+                work.push((layer_idx, layer.clone(), parsed));
             }
         }
 
-        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        let store = self.clone();
+        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
+            .map(|(layer_idx, layer, parsed)| {
+                let store = store.clone();
+                async move {
+                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
+                    Ok((metadata, layer_idx))
+                }
+            })
+            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
+            .collect()
+            .await;
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut results = dedup_by_layer(results)?;
         if !include_deleted {
             results.retain(|(meta, _)| meta.content_type != ContentType::Deleted);
         }
@@ -500,8 +517,9 @@ impl LiminalDS {
         let name = resolved_name;
         let prefix = objects_prefix(&name);
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        // Collect matching parsed keys across layers, then fetch metadata
+        // concurrently.
+        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
@@ -511,12 +529,25 @@ impl LiminalDS {
                 if parsed.name() != name {
                     continue;
                 }
-                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+                work.push((layer_idx, layer.clone(), parsed));
             }
         }
 
-        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        let store = self.clone();
+        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
+            .map(|(layer_idx, layer, parsed)| {
+                let store = store.clone();
+                async move {
+                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
+                    Ok((metadata, layer_idx))
+                }
+            })
+            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
+            .collect()
+            .await;
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut results = dedup_by_layer(results)?;
         results.sort_by_key(|(m, _)| m.version);
         info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
         Ok(results)
@@ -873,6 +904,29 @@ impl LiminalDS {
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
+}
+
+/// Deduplicate metadata results by (name, version), keeping the entry from
+/// the highest-precedence layer (highest `layer_idx` wins).
+fn dedup_by_layer(
+    results: Vec<Result<(SystemMetadata, usize), LiminalDsError>>,
+) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+    let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+    for result in results {
+        let (metadata, layer_idx) = result?;
+        let key = (metadata.name.clone(), metadata.version);
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((metadata, layer_idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if layer_idx > entry.get().1 {
+                    entry.insert((metadata, layer_idx));
+                }
+            }
+        }
+    }
+    Ok(map.into_values().collect())
 }
 
 /// Validate that `user_metadata["parents"]`, if present, is an array of
@@ -1249,8 +1303,6 @@ pub async fn get_lineage(
 
     // 8. Freshness check.
     if check_fresh {
-        use futures_util::stream::{self, StreamExt};
-
         // Collect unique (store_idx, item_name) → [node_uris].
         let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
         for (uri, node) in &graph {
@@ -1370,5 +1422,70 @@ mod tests {
     fn layer_roots_empty() {
         let store = LiminalDS::with_client(dummy_client(), vec![]);
         assert!(store.layer_roots().is_empty());
+    }
+
+    /// Helper to build a minimal SystemMetadata for dedup tests.
+    fn dummy_metadata(name: &str, version: &str, id_byte: u8) -> SystemMetadata {
+        SystemMetadata {
+            metadata_version: 1,
+            id: Uuid::from_bytes([id_byte; 16]),
+            name: name.to_string(),
+            version: version.parse().unwrap(),
+            size: 100,
+            content_type: ContentType::Json {
+                compression: JsonCompression::None,
+            },
+            written_at: chrono::Utc::now(),
+            user_metadata: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn dedup_by_layer_keeps_highest_layer_idx() {
+        // Simulate buffer_unordered returning results in arbitrary order:
+        // layer 0 arrives after layer 1 — layer 1 must still win.
+        let ts = "LDS20260307.191028.123456Z";
+        let from_layer_1 = dummy_metadata("item", ts, 0xBB);
+        let from_layer_0 = dummy_metadata("item", ts, 0xAA);
+
+        // Arrival order: layer 1 first, then layer 0
+        let results = vec![
+            Ok((from_layer_1.clone(), 1)),
+            Ok((from_layer_0.clone(), 0)),
+        ];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].1, 1, "layer 1 should win");
+        assert_eq!(deduped[0].0.id, from_layer_1.id);
+
+        // Reversed arrival order: layer 0 first, then layer 1
+        let results = vec![
+            Ok((from_layer_0.clone(), 0)),
+            Ok((from_layer_1.clone(), 1)),
+        ];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].1, 1, "layer 1 should win regardless of order");
+        assert_eq!(deduped[0].0.id, from_layer_1.id);
+    }
+
+    #[test]
+    fn dedup_by_layer_distinct_items_kept() {
+        let meta_a = dummy_metadata("a", "LDS20260307.000000.000000Z", 0xAA);
+        let meta_b = dummy_metadata("b", "LDS20260307.000000.000001Z", 0xBB);
+
+        let results = vec![Ok((meta_a, 0)), Ok((meta_b, 0))];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn dedup_by_layer_propagates_error() {
+        let meta = dummy_metadata("item", "LDS20260307.000000.000000Z", 0xAA);
+        let results = vec![
+            Ok((meta, 0)),
+            Err(LiminalDsError::S3("boom".to_string())),
+        ];
+        assert!(dedup_by_layer(results).is_err());
     }
 }

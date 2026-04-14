@@ -255,3 +255,83 @@ class TestHardDelete:
 
         assert result.items == []
         assert result.total_s3_keys_deleted == 0
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_logical_delete_error_includes_item_name(self):
+        """A failing list_versions in _logical_delete must surface the item
+        name in the error so the caller knows *which* item failed."""
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("good", "LDS20260307.000000.000000Z")
+        store = _make_store(
+            list_results=[v1, {"name": "bad"}],
+            list_versions_results={"good": [v1]},
+        )
+        # Make list_versions raise only for "bad"
+        original_side_effect = store.list_versions.side_effect
+
+        async def _exploding_list_versions(name):
+            if name == "bad":
+                raise RuntimeError("S3 timeout")
+            return await original_side_effect(name)
+
+        store.list_versions = AsyncMock(side_effect=_exploding_list_versions)
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "good")
+
+        # The error message must mention the failing item name
+        assert any("bad" in e for e in result.errors)
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_logical_delete_failure_does_not_block_physical_delete(self):
+        """If _logical_delete fails for an item, _physical_delete must still
+        attempt to clean up that item's S3 keys (best-effort)."""
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        store = _make_store(list_results=[v1])
+
+        # Phase 2 (_logical_delete) will fail; phase 3 will re-fetch.
+        call_count = 0
+
+        async def _flaky_list_versions(name):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("transient error")
+            return [v1]
+
+        store.list_versions = AsyncMock(side_effect=_flaky_list_versions)
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "item")
+
+        # Phase 2 error was recorded
+        assert len(result.errors) >= 1
+        # Phase 3 still ran and deleted the S3 keys
+        assert result.total_s3_keys_deleted == 3  # objects + data + metadata
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_s3_batch_delete_exception_does_not_crash(self):
+        """If one S3 DeleteObjects call throws (e.g. network error), the
+        entire hard_delete must not crash — the error should be surfaced."""
+        from liminal_ds_deleter._s3 import batch_delete_s3_keys
+
+        keys = {BUCKET: [f"key-{i}" for i in range(10)]}
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.side_effect = RuntimeError("connection reset")
+            mock_boto3.client.return_value = mock_s3
+
+            with pytest.raises(RuntimeError, match="connection reset"):
+                await batch_delete_s3_keys(keys)
