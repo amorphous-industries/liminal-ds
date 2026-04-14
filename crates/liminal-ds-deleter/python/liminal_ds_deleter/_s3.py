@@ -56,11 +56,12 @@ def s3_keys_for_version(
     bucket, path_after_bucket, _ = parse_lds_uri(uri)
     prefix = _find_prefix_for_uri(bucket, path_after_bucket, name, layer_roots)
 
+    id_hex = item_id.replace("-", "")
     keys: list[str] = []
     if is_deleted:
-        keys.append(_join_prefix(prefix, f"objects/{name}.{version}.DELETED"))
+        keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}.DELETED"))
     else:
-        keys.append(_join_prefix(prefix, f"objects/{name}.{version}"))
+        keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}"))
         if item_id != NIL_UUID:
             keys.append(_join_prefix(prefix, f"data/{item_id}"))
 
