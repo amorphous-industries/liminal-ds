@@ -103,17 +103,11 @@ def collect_s3_keys(
 
 async def batch_delete_s3_keys(
     keys_by_bucket: dict[str, list[str]],
-    *,
-    dry_run: bool = False,
 ) -> tuple[int, list[str]]:
     """Delete S3 keys in batches of 1000 per bucket, concurrently.
 
     Returns ``(deleted_count, list_of_failed_key_urls)``.
     """
-    if dry_run:
-        total = sum(len(keys) for keys in keys_by_bucket.values())
-        return total, []
-
     s3 = boto3.client("s3")
     sem = asyncio.Semaphore(16)
 

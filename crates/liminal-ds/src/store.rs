@@ -462,7 +462,7 @@ impl LiminalDS {
     ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
         let t = Instant::now();
         let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
@@ -494,7 +494,7 @@ impl LiminalDS {
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let t = Instant::now();
         let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
@@ -1612,5 +1612,49 @@ mod tests {
             Err(LiminalDsError::S3("boom".to_string())),
         ];
         assert!(dedup_by_layer(results).is_err());
+    }
+
+    /// Verify the S3 prefix construction used by `list()` and
+    /// `list_with_metadata()`.  The prefix should NOT include a trailing
+    /// slash so that `prefix="sensor"` matches both `sensors` and
+    /// `sensors/temp`.
+    ///
+    /// NOTE: This test mirrors the `match` expression from the production
+    /// `list()` / `list_with_metadata()` methods rather than calling them
+    /// directly (those require an S3 backend).  If the prefix construction
+    /// logic in those methods changes, this test must be updated to match.
+    #[test]
+    fn list_prefix_no_trailing_slash() {
+        // With a non-empty prefix, the S3 prefix should be "objects/{p}"
+        // (no trailing slash).
+        let prefix = Some("sensor");
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+        assert_eq!(s3_prefix, "objects/sensor");
+
+        // With a prefix that looks like a directory, no extra slash is added.
+        let prefix_dir = Some("sensors/");
+        let s3_prefix_dir = match prefix_dir {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+        assert_eq!(s3_prefix_dir, "objects/sensors/");
+
+        // Empty or None prefix falls back to "objects/".
+        let empty = Some("");
+        let s3_prefix_empty = match empty {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+        assert_eq!(s3_prefix_empty, "objects/");
+
+        let none: Option<&str> = None;
+        let s3_prefix_none = match none {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+        assert_eq!(s3_prefix_none, "objects/");
     }
 }

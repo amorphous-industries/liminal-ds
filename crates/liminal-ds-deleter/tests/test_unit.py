@@ -57,24 +57,29 @@ def _lightweight(name: str, version: str, *, deleted: bool = False) -> dict:
 def _make_store(
     *,
     list_results: list[dict] | None = None,
+    list_full_results: list[dict] | None = None,
     list_versions_results: dict[str, list[dict]] | None = None,
     list_versions_full_results: dict[str, list[dict]] | None = None,
 ) -> AsyncMock:
     """Build a mock store.
 
-    *list_versions_results* provides lightweight dicts (``fetch_metadata=False``).
-    *list_versions_full_results* provides full metadata dicts
-    (``fetch_metadata=True``).  When *list_versions_full_results* is ``None``
-    it defaults to *list_versions_results* (tests that don't distinguish can
-    pass one dict for both).
+    *list_results* provides lightweight dicts for ``list(fetch_metadata=False)``.
+    *list_full_results* provides full metadata dicts for
+    ``list(fetch_metadata=True)``.  Defaults to *list_results*.
+
+    *list_versions_results* / *list_versions_full_results* work the same way
+    for ``list_versions()``.
     """
     store = AsyncMock()
     store.layers = [ROOT]
 
-    if list_results is not None:
-        store.list = AsyncMock(return_value=list_results)
-    else:
-        store.list = AsyncMock(return_value=[])
+    lr = list_results if list_results is not None else []
+    lr_full = list_full_results if list_full_results is not None else lr
+
+    async def _list(prefix=None, include_deleted=False, fetch_metadata=False):
+        return lr_full if fetch_metadata else lr
+
+    store.list = AsyncMock(side_effect=_list)
 
     lv = list_versions_results or {}
     lv_full = list_versions_full_results or lv
@@ -165,21 +170,9 @@ class TestHardDelete:
     async def test_prefix_enumeration(self):
         from liminal_ds_deleter import hard_delete
 
-        v1_lw = _lightweight("sensors/temp", "LDS20260307.000000.000000Z")
-        v2_lw = _lightweight("sensors/humidity", "LDS20260307.000000.000001Z")
-        v1_full = _meta("sensors/temp", "LDS20260307.000000.000000Z")
-        v2_full = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
-        store = _make_store(
-            list_results=[v1_lw, v2_lw],
-            list_versions_results={
-                "sensors/temp": [v1_lw],
-                "sensors/humidity": [v2_lw],
-            },
-            list_versions_full_results={
-                "sensors/temp": [v1_full],
-                "sensors/humidity": [v2_full],
-            },
-        )
+        v1 = _meta("sensors/temp", "LDS20260307.000000.000000Z")
+        v2 = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
+        store = _make_store(list_full_results=[v1, v2])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -193,16 +186,12 @@ class TestHardDelete:
         assert store.delete.call_count == 2  # both items are live
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_exact_name_fallback(self):
+    async def test_exact_name_match(self):
+        """list(prefix=target) now includes exact-name matches, not just children."""
         from liminal_ds_deleter import hard_delete
 
-        v1_lw = _lightweight("myitem", "LDS20260307.000000.000000Z")
-        v1_full = _meta("myitem", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_results=[],  # list(prefix=...) misses exact match
-            list_versions_results={"myitem": [v1_lw]},
-            list_versions_full_results={"myitem": [v1_full]},
-        )
+        v1 = _meta("myitem", "LDS20260307.000000.000000Z")
+        store = _make_store(list_full_results=[v1])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -218,15 +207,9 @@ class TestHardDelete:
     async def test_skips_logical_delete_for_already_deleted(self):
         from liminal_ds_deleter import hard_delete
 
-        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
-        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
-        v1_full = _meta("item", "LDS20260307.000000.000000Z")
-        v2_full = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
-        store = _make_store(
-            list_results=[v1_lw, v2_lw],
-            list_versions_results={"item": [v1_lw, v2_lw]},
-            list_versions_full_results={"item": [v1_full, v2_full]},
-        )
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        store = _make_store(list_full_results=[v1, v2])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -239,35 +222,30 @@ class TestHardDelete:
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_dry_run(self):
+        """Dry run uses lightweight listing and skips phase 3 entirely."""
         from liminal_ds_deleter import hard_delete
 
         v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
-        v1_full = _meta("item", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_results=[v1_lw],
-            list_versions_results={"item": [v1_lw]},
-            list_versions_full_results={"item": [v1_full]},
-        )
+        store = _make_store(list_results=[v1_lw])
 
         result = await hard_delete(store, "item", dry_run=True)
 
         assert result.dry_run is True
-        assert result.total_s3_keys_deleted == 3  # objects + data + metadata
+        assert len(result.items) == 1
+        assert result.items[0].logical_delete_performed is True
+        assert result.items[0].versions_found == 1
+        # 1 live version = 3 keys + 1 new deletion marker = 4
+        assert result.items[0].s3_keys_targeted == 4
+        assert result.total_s3_keys_deleted == 4
         store.delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_partial_s3_failure(self):
         from liminal_ds_deleter import hard_delete
 
-        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
-        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
-        v1_full = _meta("item", "LDS20260307.000000.000000Z")
-        v2_full = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
-        store = _make_store(
-            list_results=[v1_lw, v2_lw],
-            list_versions_results={"item": [v1_lw, v2_lw]},
-            list_versions_full_results={"item": [v1_full, v2_full]},
-        )
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        store = _make_store(list_full_results=[v1, v2])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -286,66 +264,20 @@ class TestHardDelete:
     async def test_empty_target(self):
         from liminal_ds_deleter import hard_delete
 
-        store = _make_store(list_results=[], list_versions_results={})
+        store = _make_store()
         result = await hard_delete(store, "nonexistent")
 
         assert result.items == []
         assert result.total_s3_keys_deleted == 0
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_logical_delete_error_includes_item_name(self):
-        """A failing list_versions in _logical_delete must surface the item
-        name in the error so the caller knows *which* item failed."""
+    async def test_logical_delete_error_surfaces(self):
+        """A failing store.delete() must surface the item name in errors."""
         from liminal_ds_deleter import hard_delete
 
-        v1_lw = _lightweight("good", "LDS20260307.000000.000000Z")
-        v1_full = _meta("good", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_results=[v1_lw, {"name": "bad"}],
-            list_versions_results={"good": [v1_lw]},
-            list_versions_full_results={"good": [v1_full]},
-        )
-        # Make list_versions raise only for "bad"
-        original_side_effect = store.list_versions.side_effect
-
-        async def _exploding_list_versions(name, fetch_metadata=False):
-            if name == "bad":
-                raise RuntimeError("S3 timeout")
-            return await original_side_effect(name, fetch_metadata=fetch_metadata)
-
-        store.list_versions = AsyncMock(side_effect=_exploding_list_versions)
-
-        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
-            mock_s3 = MagicMock()
-            mock_s3.delete_objects.return_value = {"Errors": []}
-            mock_boto3.client.return_value = mock_s3
-
-            result = await hard_delete(store, "good")
-
-        # The error message must mention the failing item name
-        assert any("bad" in e for e in result.errors)
-
-    @pytest.mark.asyncio(loop_scope="function")
-    async def test_logical_delete_failure_does_not_block_physical_delete(self):
-        """If _logical_delete fails for an item, _physical_delete must still
-        attempt to clean up that item's S3 keys (best-effort)."""
-        from liminal_ds_deleter import hard_delete
-
-        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
-        v1_full = _meta("item", "LDS20260307.000000.000000Z")
-        store = _make_store(list_results=[v1_lw])
-
-        # Phase 2 (_logical_delete) will fail; phase 3 will re-fetch.
-        call_count = 0
-
-        async def _flaky_list_versions(name, fetch_metadata=False):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise RuntimeError("transient error")
-            return [v1_full] if fetch_metadata else [v1_lw]
-
-        store.list_versions = AsyncMock(side_effect=_flaky_list_versions)
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        store = _make_store(list_full_results=[v1])
+        store.delete = AsyncMock(side_effect=RuntimeError("S3 timeout"))
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -354,9 +286,28 @@ class TestHardDelete:
 
             result = await hard_delete(store, "item")
 
-        # Phase 2 error was recorded
+        assert any("item" in e for e in result.errors)
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_logical_delete_failure_does_not_block_physical_delete(self):
+        """If store.delete() fails for an item, _physical_delete must still
+        attempt to clean up that item's S3 keys (best-effort)."""
+        from liminal_ds_deleter import hard_delete
+
+        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        store = _make_store(list_full_results=[v1])
+        store.delete = AsyncMock(side_effect=RuntimeError("transient error"))
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "item")
+
+        # Logical delete error was recorded
         assert len(result.errors) >= 1
-        # Phase 3 still ran and deleted the S3 keys
+        # Physical delete still ran — the item's existing version keys were cleaned up
         assert result.total_s3_keys_deleted == 3  # objects + data + metadata
 
     @pytest.mark.asyncio(loop_scope="function")
