@@ -11,6 +11,7 @@ pub mod uri;
 pub use error::LiminalDsError;
 pub use layer::Layer;
 pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
+pub use object_key::ListEntry;
 pub use store::{get_lineage, LineageNode, LiminalDS};
 pub use timestamp::LdsTimestamp;
 pub use uri::LdsUri;

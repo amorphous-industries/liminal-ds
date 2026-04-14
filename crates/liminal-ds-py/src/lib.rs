@@ -10,8 +10,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
 use liminal_ds::{
-    FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, LiminalDS,
-    LiminalDsError, SystemMetadata, json_codec,
+    FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
+    LiminalDS, LiminalDsError, SystemMetadata, json_codec,
 };
 
 // ---------------------------------------------------------------------------
@@ -168,10 +168,25 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyRe
     let user_meta = json_to_py(py, &meta.user_metadata)?;
     dict.set_item("user_metadata", user_meta)?;
 
+    let is_deleted = matches!(meta.content_type, ContentType::Deleted);
+    dict.set_item("is_deleted", is_deleted)?;
+
     // Absolute versioned URI for this item.
     let uri = LdsUri::absolute(layer, &meta.name, &meta.version);
     dict.set_item("uri", uri.to_string())?;
 
+    Ok(dict.into_any().unbind())
+}
+
+/// Convert a lightweight `ListEntry` to a Python dict with keys:
+/// `name`, `version`, `is_deleted`, `uri`.
+fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("name", &entry.name)?;
+    dict.set_item("version", entry.version.to_string())?;
+    dict.set_item("is_deleted", entry.is_deleted)?;
+    let uri = LdsUri::absolute(layer, &entry.name, &entry.version);
+    dict.set_item("uri", uri.to_string())?;
     Ok(dict.into_any().unbind())
 }
 
@@ -1450,46 +1465,93 @@ impl PyLiminalDS {
         })
     }
 
-    /// List items, optionally filtered by `prefix`. Returns a list of metadata dicts.
-    #[pyo3(signature = (prefix=None, include_deleted=false))]
-    fn list<'py>(&self, py: Python<'py>, prefix: Option<String>, include_deleted: bool) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let results = inner.list(prefix.as_deref(), include_deleted).await.map_err(map_err)?;
-
-            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let list = PyList::empty(py);
-                for (meta, layer_idx) in results {
-                    let layer = get_layer(&inner, layer_idx)?;
-                    list.append(metadata_to_dict(py, meta, layer)?)?;
-                }
-                Ok(list.into_any().unbind())
-            })
-        })
-    }
-
-    /// List all versions of `name`. Returns a list of metadata dicts.
+    /// List items, optionally filtered by `prefix`.
     ///
-    /// `name` may be a bare item name or an `lds://` URI.
-    fn list_versions<'py>(
+    /// When `fetch_metadata` is ``False`` (default), returns lightweight dicts
+    /// with keys ``name``, ``version``, ``is_deleted``, ``uri`` — no extra S3
+    /// round-trips.  When ``True``, returns full metadata dicts (adds ``id``,
+    /// ``size``, ``content_type``, ``written_at``, ``user_metadata``).
+    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false))]
+    fn list<'py>(
         &self,
         py: Python<'py>,
-        name: String,
+        prefix: Option<String>,
+        include_deleted: bool,
+        fetch_metadata: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let results = inner.list_versions(&name).await.map_err(map_err)?;
+            if fetch_metadata {
+                let results = inner
+                    .list_with_metadata(prefix.as_deref(), include_deleted)
+                    .await
+                    .map_err(map_err)?;
+                Python::attach(|py| -> PyResult<Py<PyAny>> {
+                    let list = PyList::empty(py);
+                    for (meta, layer_idx) in results {
+                        let layer = get_layer(&inner, layer_idx)?;
+                        list.append(metadata_to_dict(py, meta, layer)?)?;
+                    }
+                    Ok(list.into_any().unbind())
+                })
+            } else {
+                let results = inner
+                    .list(prefix.as_deref(), include_deleted)
+                    .await
+                    .map_err(map_err)?;
+                Python::attach(|py| -> PyResult<Py<PyAny>> {
+                    let list = PyList::empty(py);
+                    for (entry, layer_idx) in results {
+                        let layer = get_layer(&inner, layer_idx)?;
+                        list.append(list_entry_to_dict(py, entry, layer)?)?;
+                    }
+                    Ok(list.into_any().unbind())
+                })
+            }
+        })
+    }
 
-            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let list = PyList::empty(py);
-                for (meta, layer_idx) in results {
-                    let layer = get_layer(&inner, layer_idx)?;
-                    list.append(metadata_to_dict(py, meta, layer)?)?;
-                }
-                Ok(list.into_any().unbind())
-            })
+    /// List all versions of `name`.
+    ///
+    /// `name` may be a bare item name or an `lds://` URI.
+    ///
+    /// When `fetch_metadata` is ``False`` (default), returns lightweight dicts.
+    /// When ``True``, returns full metadata dicts.
+    #[pyo3(signature = (name, fetch_metadata=false))]
+    fn list_versions<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        fetch_metadata: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if fetch_metadata {
+                let results = inner
+                    .list_versions_with_metadata(&name)
+                    .await
+                    .map_err(map_err)?;
+                Python::attach(|py| -> PyResult<Py<PyAny>> {
+                    let list = PyList::empty(py);
+                    for (meta, layer_idx) in results {
+                        let layer = get_layer(&inner, layer_idx)?;
+                        list.append(metadata_to_dict(py, meta, layer)?)?;
+                    }
+                    Ok(list.into_any().unbind())
+                })
+            } else {
+                let results = inner.list_versions(&name).await.map_err(map_err)?;
+                Python::attach(|py| -> PyResult<Py<PyAny>> {
+                    let list = PyList::empty(py);
+                    for (entry, layer_idx) in results {
+                        let layer = get_layer(&inner, layer_idx)?;
+                        list.append(list_entry_to_dict(py, entry, layer)?)?;
+                    }
+                    Ok(list.into_any().unbind())
+                })
+            }
         })
     }
 

@@ -1,7 +1,7 @@
 """Type stubs for the liminal_ds._liminal_ds native extension module."""
 
 import datetime
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict, overload
 
 # ---------------------------------------------------------------------------
 # Shared type aliases
@@ -36,9 +36,25 @@ Compression = Literal["lz4", "zstd", "none"]
 #   content_type     : dict[str, str]  – {"type": "json"|"feather"|"binary"|"deleted", ...}
 #   written_at       : datetime.datetime  (timezone-aware UTC)
 #   user_metadata    : dict[str, Any] | None
+#   is_deleted       : bool
 #   uri              : str  (lds:// URI)
 
 MetadataDict = dict[str, Any]
+
+# ---------------------------------------------------------------------------
+# Lightweight list-entry dict
+# ---------------------------------------------------------------------------
+#
+# Returned by ``list`` / ``list_versions`` when ``fetch_metadata=False``
+# (the default).  No extra S3 round-trips beyond ``ListObjectsV2``.
+
+class ListEntryDict(TypedDict):
+    """Lightweight listing entry returned when ``fetch_metadata=False``."""
+
+    name: str
+    version: str
+    is_deleted: bool
+    uri: str
 
 # ---------------------------------------------------------------------------
 # LdsUri
@@ -284,22 +300,66 @@ class LiminalDS:
         """
         ...
 
+    @overload
     async def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
-    ) -> list[MetadataDict]:
-        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts.
+        fetch_metadata: Literal[False] = False,
+    ) -> list[ListEntryDict]: ...
+    @overload
+    async def list(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        *,
+        fetch_metadata: Literal[True],
+    ) -> list[MetadataDict]: ...
+    async def list(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        fetch_metadata: bool = False,
+    ) -> list[ListEntryDict] | list[MetadataDict]:
+        """List items, optionally filtered by *prefix*.
+
+        When *fetch_metadata* is ``False`` (default), returns lightweight dicts
+        with keys ``name``, ``version``, ``is_deleted``, ``uri`` — no extra S3
+        round-trips beyond ``ListObjectsV2`` pagination.
+
+        When *fetch_metadata* is ``True``, returns full metadata dicts (adds
+        ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
+        ``is_deleted``).
 
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
         """
         ...
 
-    async def list_versions(self, name: str) -> list[MetadataDict]:
-        """List all versions of *name*. Returns a list of metadata dicts.
+    @overload
+    async def list_versions(
+        self,
+        name: str,
+        fetch_metadata: Literal[False] = False,
+    ) -> list[ListEntryDict]: ...
+    @overload
+    async def list_versions(
+        self,
+        name: str,
+        *,
+        fetch_metadata: Literal[True],
+    ) -> list[MetadataDict]: ...
+    async def list_versions(
+        self,
+        name: str,
+        fetch_metadata: bool = False,
+    ) -> list[ListEntryDict] | list[MetadataDict]:
+        """List all versions of *name*.
 
         *name* may be a bare item name or an ``lds://`` URI.
+
+        When *fetch_metadata* is ``False`` (default), returns lightweight dicts.
+        When ``True``, returns full metadata dicts.
         """
         ...
 

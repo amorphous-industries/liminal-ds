@@ -16,7 +16,7 @@ use crate::json_codec;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, ParsedObjectKey,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{reject_non_lds_scheme, resolve_read_target, validate_write_target, LdsUri};
@@ -439,16 +439,18 @@ impl LiminalDS {
         }
     }
 
-    /// Concurrency limit for metadata fetches in `list` / `list_versions`.
+    /// Concurrency limit for metadata fetches in
+    /// `list_with_metadata` / `list_versions_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
-    /// Lists item metadata across all layers, optionally filtered by name prefix.
+    /// Lists items across all layers, optionally filtered by name prefix.
     ///
-    /// Metadata for each version entry is fetched concurrently (up to
-    /// [`LIST_METADATA_CONCURRENCY`] in-flight S3 GETs).
+    /// Returns lightweight [`ListEntry`] values derived from S3 object keys
+    /// — no per-item `GetObject` calls.  Use [`list_with_metadata`] when
+    /// full [`SystemMetadata`] is needed.
     ///
     /// Deletion markers are excluded by default.  Pass `include_deleted = true`
-    /// to include them (detectable via `content_type == ContentType::Deleted`).
+    /// to include them.
     /// Results are sorted lexicographically by `(name, version)`.
     ///
     /// Each result includes the index of the layer the item was found on.
@@ -457,16 +459,45 @@ impl LiminalDS {
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
-    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+    ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
         let t = Instant::now();
-        // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}/"),
             _ => "objects/".to_string(),
         };
 
-        // Collect all (layer_idx, parsed_key) pairs across layers, then fetch
-        // metadata concurrently.
+        let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
+            for parsed in parsed_keys {
+                entries.push(Ok((ListEntry::from(parsed), layer_idx)));
+            }
+        }
+
+        let mut results = dedup_by_layer(entries)?;
+        if !include_deleted {
+            results.retain(|(entry, _)| !entry.is_deleted);
+        }
+        results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
+        Ok(results)
+    }
+
+    /// Like [`list`], but fetches the full [`SystemMetadata`] for each item
+    /// via concurrent S3 `GetObject` calls (up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight).
+    #[instrument(level = "debug", skip(self), fields(prefix))]
+    pub async fn list_with_metadata(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+        let t = Instant::now();
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            _ => "objects/".to_string(),
+        };
+
         let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
@@ -488,22 +519,59 @@ impl LiminalDS {
             .collect()
             .await;
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
         let mut results = dedup_by_layer(results)?;
         if !include_deleted {
             results.retain(|(meta, _)| meta.content_type != ContentType::Deleted);
         }
         results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
+        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_with_metadata succeeded");
         Ok(results)
     }
 
     /// Lists all versions of a specific item across all layers, ordered by
     /// LDS timestamp (oldest first).  Deletion markers are included.
     ///
+    /// Returns lightweight [`ListEntry`] values — no per-item `GetObject`
+    /// calls.  Use [`list_versions_with_metadata`] when full
+    /// [`SystemMetadata`] is needed.
+    ///
     /// Each result includes the index of the layer the item was found on.
     #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn list_versions(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
+        let t = Instant::now();
+        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
+        if effective_version.is_some() {
+            return Err(LiminalDsError::VersionedUriNotAccepted {
+                uri: name.to_string(),
+            });
+        }
+        let name = resolved_name;
+        let prefix = objects_prefix(&name);
+
+        let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+            for parsed in parsed_keys {
+                if parsed.name() != name {
+                    continue;
+                }
+                entries.push(Ok((ListEntry::from(parsed), layer_idx)));
+            }
+        }
+
+        let mut results = dedup_by_layer(entries)?;
+        results.sort_by_key(|(entry, _)| entry.version);
+        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
+        Ok(results)
+    }
+
+    /// Like [`list_versions`], but fetches the full [`SystemMetadata`] for
+    /// each version via concurrent S3 `GetObject` calls.
+    #[instrument(level = "debug", skip(self), fields(name))]
+    pub async fn list_versions_with_metadata(
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
@@ -517,15 +585,10 @@ impl LiminalDS {
         let name = resolved_name;
         let prefix = objects_prefix(&name);
 
-        // Collect matching parsed keys across layers, then fetch metadata
-        // concurrently.
         let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
-                // The prefix `objects/{name}.` may over-match items whose names
-                // share a dot-prefix (e.g. "data" vs "data.csv"). Filter to
-                // exact name match after parsing.
                 if parsed.name() != name {
                     continue;
                 }
@@ -546,10 +609,9 @@ impl LiminalDS {
             .collect()
             .await;
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
         let mut results = dedup_by_layer(results)?;
         results.sort_by_key(|(m, _)| m.version);
-        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
+        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions_with_metadata succeeded");
         Ok(results)
     }
 
@@ -906,22 +968,40 @@ impl LiminalDS {
     }
 }
 
-/// Deduplicate metadata results by (name, version), keeping the entry from
+/// Trait for types that carry a (name, version) dedup key.
+trait HasNameVersion {
+    fn dedup_key(&self) -> (&str, LdsTimestamp);
+}
+
+impl HasNameVersion for SystemMetadata {
+    fn dedup_key(&self) -> (&str, LdsTimestamp) {
+        (&self.name, self.version)
+    }
+}
+
+impl HasNameVersion for ListEntry {
+    fn dedup_key(&self) -> (&str, LdsTimestamp) {
+        (&self.name, self.version)
+    }
+}
+
+/// Deduplicate results by (name, version), keeping the entry from
 /// the highest-precedence layer (highest `layer_idx` wins).
-fn dedup_by_layer(
-    results: Vec<Result<(SystemMetadata, usize), LiminalDsError>>,
-) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-    let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+fn dedup_by_layer<T: HasNameVersion>(
+    results: Vec<Result<(T, usize), LiminalDsError>>,
+) -> Result<Vec<(T, usize)>, LiminalDsError> {
+    let mut map: HashMap<(String, LdsTimestamp), (T, usize)> = HashMap::new();
     for result in results {
-        let (metadata, layer_idx) = result?;
-        let key = (metadata.name.clone(), metadata.version);
+        let (item, layer_idx) = result?;
+        let (name, version) = item.dedup_key();
+        let key = (name.to_string(), version);
         match map.entry(key) {
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((metadata, layer_idx));
+                entry.insert((item, layer_idx));
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if layer_idx > entry.get().1 {
-                    entry.insert((metadata, layer_idx));
+                    entry.insert((item, layer_idx));
                 }
             }
         }
@@ -1340,8 +1420,8 @@ pub async fn get_lineage(
                 let latest = versions
                     .iter()
                     .rev()
-                    .find(|(m, _)| !matches!(m.content_type, ContentType::Deleted))
-                    .map(|(m, _)| m.version);
+                    .find(|(entry, _)| !entry.is_deleted)
+                    .map(|(entry, _)| entry.version);
                 for node_uri in &node_uris {
                     if let Some(node) = graph.get_mut(node_uri) {
                         node.latest_version = latest;
@@ -1484,6 +1564,51 @@ mod tests {
         let meta = dummy_metadata("item", "LDS20260307.000000.000000Z", 0xAA);
         let results = vec![
             Ok((meta, 0)),
+            Err(LiminalDsError::S3("boom".to_string())),
+        ];
+        assert!(dedup_by_layer(results).is_err());
+    }
+
+    // --- ListEntry dedup tests ---
+
+    fn dummy_list_entry(name: &str, version: &str, is_deleted: bool) -> ListEntry {
+        ListEntry {
+            name: name.to_string(),
+            version: version.parse().unwrap(),
+            is_deleted,
+        }
+    }
+
+    #[test]
+    fn dedup_by_layer_list_entry_keeps_highest_layer_idx() {
+        let ts = "LDS20260307.191028.123456Z";
+        let from_layer_1 = dummy_list_entry("item", ts, false);
+        let from_layer_0 = dummy_list_entry("item", ts, false);
+
+        let results = vec![
+            Ok((from_layer_1.clone(), 1)),
+            Ok((from_layer_0.clone(), 0)),
+        ];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].1, 1, "layer 1 should win");
+    }
+
+    #[test]
+    fn dedup_by_layer_list_entry_distinct_items_kept() {
+        let entry_a = dummy_list_entry("a", "LDS20260307.000000.000000Z", false);
+        let entry_b = dummy_list_entry("b", "LDS20260307.000000.000001Z", false);
+
+        let results = vec![Ok((entry_a, 0)), Ok((entry_b, 0))];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn dedup_by_layer_list_entry_propagates_error() {
+        let entry = dummy_list_entry("item", "LDS20260307.000000.000000Z", false);
+        let results: Vec<Result<(ListEntry, usize), LiminalDsError>> = vec![
+            Ok((entry, 0)),
             Err(LiminalDsError::S3("boom".to_string())),
         ];
         assert!(dedup_by_layer(results).is_err());

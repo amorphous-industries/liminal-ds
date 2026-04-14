@@ -38,8 +38,8 @@ async def hard_delete(
     if not item_names:
         return result
 
-    # --- Phase 2: Logical deletion (also caches versions for phase 3) ---
-    logically_deleted, versions_by_name = await _logical_delete(
+    # --- Phase 2: Logical deletion ---
+    logically_deleted = await _logical_delete(
         store,
         item_names,
         dry_run,
@@ -53,7 +53,6 @@ async def hard_delete(
         logically_deleted,
         dry_run,
         result,
-        versions_by_name,
     )
 
     return result
@@ -101,30 +100,26 @@ async def _logical_delete(
     item_names: list[str],
     dry_run: bool,
     result: HardDeleteResult,
-) -> tuple[set[str], dict[str, list[dict[str, Any]]]]:
+) -> set[str]:
     """Write deletion markers for items that aren't already logically deleted.
 
-    Returns ``(deleted_names, versions_by_name)`` where *versions_by_name*
-    caches the ``list_versions`` results so phase 3 can skip re-fetching.
+    Returns the set of item names that were logically deleted in this call.
     """
     deleted_names: set[str] = set()
-    versions_by_name: dict[str, list[dict[str, Any]]] = {}
     sem = asyncio.Semaphore(16)
 
-    async def _delete_one(
-        name: str,
-    ) -> tuple[str | None, str, list[dict[str, Any]]]:
+    async def _delete_one(name: str) -> str | None:
         async with sem:
             try:
                 versions = await store.list_versions(name)
                 if not versions:
-                    return None, name, versions
+                    return None
                 latest = versions[-1]  # sorted ascending by timestamp
-                already_deleted = latest["content_type"]["type"] == "deleted"
+                already_deleted = latest["is_deleted"]
                 if already_deleted or dry_run:
-                    return None, name, versions
+                    return None
                 await store.delete(name)
-                return name, name, versions
+                return name
             except Exception as exc:
                 raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
 
@@ -134,13 +129,10 @@ async def _logical_delete(
     for entry in results:
         if isinstance(entry, Exception):
             result.errors.append(str(entry))
-        else:
-            deleted_name, name, versions = entry
-            versions_by_name[name] = versions
-            if deleted_name is not None:
-                deleted_names.add(deleted_name)
+        elif entry is not None:
+            deleted_names.add(entry)
 
-    return deleted_names, versions_by_name
+    return deleted_names
 
 
 async def _physical_delete(
@@ -149,34 +141,27 @@ async def _physical_delete(
     logically_deleted: set[str],
     dry_run: bool,
     result: HardDeleteResult,
-    cached_versions: dict[str, list[dict[str, Any]]],
 ) -> None:
     """Collect all S3 keys for every version of each item and delete them.
 
-    *cached_versions* from phase 2 is reused where possible.  Items that
-    were logically deleted in phase 2 are re-fetched so the new deletion
-    marker is included.
+    Full metadata (``fetch_metadata=True``) is required here to obtain the
+    ``id`` and ``content_type`` fields needed for S3 key construction.
     """
     layer_roots: list[str] = store.layers
     sem = asyncio.Semaphore(16)
 
-    # Re-fetch items whose version list changed (new deletion marker), and
-    # also any items missing from the phase-2 cache so physical deletion can
-    # still attempt best-effort cleanup after earlier errors.
-    names_to_fetch = [n for n in item_names if n in logically_deleted or n not in cached_versions]
-
     async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
         async with sem:
             try:
-                versions = await store.list_versions(name)
+                versions = await store.list_versions(name, fetch_metadata=True)
             except Exception as exc:
                 raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
             return name, versions
 
-    tasks = [_get_versions(name) for name in names_to_fetch]
+    tasks = [_get_versions(name) for name in item_names]
     all_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    versions_by_name: dict[str, list[dict[str, Any]]] = dict(cached_versions)
+    versions_by_name: dict[str, list[dict[str, Any]]] = {}
     for entry in all_results:
         if isinstance(entry, Exception):
             result.errors.append(str(entry))

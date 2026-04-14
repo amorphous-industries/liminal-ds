@@ -99,13 +99,13 @@ async def test_orphaned_tombstones(store):
     # include_deleted: orphaned tombstones are visible
     all_items = await store.list(prefix="orphan", include_deleted=True)
     assert {m["name"] for m in all_items} == set(item_names)
-    assert all(m["content_type"]["type"] == "deleted" for m in all_items)
+    assert all(m["is_deleted"] for m in all_items)
 
     # list_versions: each item shows only its tombstone
     for name in item_names:
         versions = await store.list_versions(name)
         assert len(versions) == 1
-        assert versions[0]["content_type"]["type"] == "deleted"
+        assert versions[0]["is_deleted"]
 
     # --- Deleter cleans up the orphaned tombstones ---
     result = await hard_delete(store, "orphan")

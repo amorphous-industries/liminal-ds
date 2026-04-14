@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use liminal_ds::{FeatherCompression, JsonCompression, ContentType, LiminalDS};
+use liminal_ds::{ContentType, FeatherCompression, JsonCompression, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -152,7 +152,7 @@ async fn test_list_versions_not_found() {
 
 #[tokio::test]
 #[ignore]
-async fn test_list_mixed_feather_and_json() {
+async fn test_list_with_metadata_mixed_feather_and_json() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -174,7 +174,7 @@ async fn test_list_mixed_feather_and_json() {
         .await
         .expect("put_feather");
 
-    let results = store.list(Some("data"), false).await.expect("list should succeed");
+    let results = store.list_with_metadata(Some("data"), false).await.expect("list_with_metadata should succeed");
     assert_eq!(results.len(), 2, "expected 2 items");
 
     let (feather_item, _) = results.iter().find(|(m, _)| m.name == "data/feather").expect("should find feather item");
@@ -255,16 +255,16 @@ async fn test_list_excludes_deleted_by_default() {
     // Default: deletion markers excluded
     let results = store.list(None, false).await.expect("list should succeed");
     assert!(
-        results.iter().all(|(m, _)| m.content_type != ContentType::Deleted),
+        results.iter().all(|(entry, _)| !entry.is_deleted),
         "default list should not contain deletion markers"
     );
-    let names: Vec<_> = results.iter().map(|(m, _)| m.name.as_str()).collect();
+    let names: Vec<_> = results.iter().map(|(entry, _)| entry.name.as_str()).collect();
     assert!(names.contains(&"keep/this"), "live item should be present");
 
     // include_deleted=true: deletion markers included
     let results_all = store.list(None, true).await.expect("list with include_deleted should succeed");
     assert!(
-        results_all.iter().any(|(m, _)| m.content_type == ContentType::Deleted),
+        results_all.iter().any(|(entry, _)| entry.is_deleted),
         "include_deleted=true should contain deletion markers"
     );
 }

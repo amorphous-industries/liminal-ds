@@ -162,16 +162,14 @@ class TestList:
         await store.delete("item")
 
         results = await store.list()
-        content_types = [m["content_type"]["type"] for m in results]
-        assert "deleted" not in content_types
+        assert all(not m["is_deleted"] for m in results)
 
     async def test_list_include_deleted(self, store):
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
         results = await store.list(include_deleted=True)
-        content_types = [m["content_type"]["type"] for m in results]
-        assert "deleted" in content_types
+        assert any(m["is_deleted"] for m in results)
 
     async def test_list_empty_store(self, store):
         results = await store.list()
@@ -201,7 +199,7 @@ class TestListVersions:
 
         versions = await store.list_versions("item")
         assert len(versions) == 2
-        assert versions[-1]["content_type"]["type"] == "deleted"
+        assert versions[-1]["is_deleted"]
 
 
 # ---------------------------------------------------------------------------

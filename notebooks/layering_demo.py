@@ -204,10 +204,10 @@ print("✓ Last-writer-wins: overlay version returned")
 config_versions = await layered_store.list_versions("config")
 print(f"config versions: {len(config_versions)}")
 for v in config_versions:
-    print(f"  version={v['version']}  content_type={v['content_type']['type']}")
+    print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
 
 assert len(config_versions) == 2
-assert all(v["content_type"]["type"] == "json" for v in config_versions)
+assert all(not v["is_deleted"] for v in config_versions)
 print("✓ Both versions visible in version history")
 
 # %% [markdown]
@@ -247,11 +247,11 @@ except KeyError:
 dataset_versions = await layered_store.list_versions("dataset")
 print(f"\ndataset versions: {len(dataset_versions)}")
 for v in dataset_versions:
-    print(f"  version={v['version']}  type={v['content_type']['type']}")
+    print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
 
 assert len(dataset_versions) == 2
-assert dataset_versions[0]["content_type"]["type"] == "json"
-assert dataset_versions[-1]["content_type"]["type"] == "deleted"
+assert not dataset_versions[0]["is_deleted"]
+assert dataset_versions[-1]["is_deleted"]
 print("✓ Deletion marker visible in version history")
 
 # %%

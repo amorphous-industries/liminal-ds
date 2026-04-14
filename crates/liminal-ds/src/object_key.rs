@@ -66,6 +66,19 @@ impl ParsedObjectKey {
         }
     }
 
+    /// Returns the version timestamp for this key.
+    pub fn version(&self) -> &LdsTimestamp {
+        match self {
+            ParsedObjectKey::Version { version, .. } => version,
+            ParsedObjectKey::Deletion { version, .. } => version,
+        }
+    }
+
+    /// Returns `true` if this key represents a deletion marker.
+    pub fn is_deleted(&self) -> bool {
+        matches!(self, ParsedObjectKey::Deletion { .. })
+    }
+
     /// Parses an S3 object key (relative to a store root) into a `ParsedObjectKey`.
     ///
     /// Expects keys of the form:
@@ -94,6 +107,25 @@ impl ParsedObjectKey {
                 name: name.to_string(),
                 version,
             })
+        }
+    }
+}
+
+/// A lightweight listing entry derived from an S3 object key, without
+/// fetching the full [`crate::SystemMetadata`] blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub name: String,
+    pub version: LdsTimestamp,
+    pub is_deleted: bool,
+}
+
+impl From<ParsedObjectKey> for ListEntry {
+    fn from(key: ParsedObjectKey) -> Self {
+        ListEntry {
+            is_deleted: key.is_deleted(),
+            name: key.name().to_string(),
+            version: *key.version(),
         }
     }
 }

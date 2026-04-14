@@ -238,8 +238,16 @@ let meta = store.put(
 ).await?;
 
 let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
+
+// Lightweight listing — returns (ListEntry, layer_idx) with name, version, is_deleted.
+// No per-item S3 GetObject calls beyond ListObjectsV2 pagination.
 let items = store.list(Some("sensors"), false).await?;
 let versions = store.list_versions("config/settings").await?;
+
+// Full metadata listing — fetches SystemMetadata per item (id, size, content_type, etc.)
+let items = store.list_with_metadata(Some("sensors"), false).await?;
+let versions = store.list_versions_with_metadata("config/settings").await?;
+
 store.delete("sensors/temperature/station42").await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
@@ -293,8 +301,14 @@ async def main():
         user_metadata={"source": "iot"},
     )
     data, meta = await store.get("sensors/temperature/station42")  # data is dict
+    # Lightweight listing — returns dicts with name, version, is_deleted, uri.
     items = await store.list(prefix="sensors")
     versions = await store.list_versions("config/settings")
+
+    # Full metadata listing — adds id, size, content_type, written_at, user_metadata.
+    items = await store.list(prefix="sensors", fetch_metadata=True)
+    versions = await store.list_versions("config/settings", fetch_metadata=True)
+
     await store.delete("sensors/temperature/station42")
 
     # All methods accept lds:// URIs in addition to bare item names.
