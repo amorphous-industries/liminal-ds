@@ -126,9 +126,7 @@ async def _logical_delete(
                 await store.delete(name)
                 return name, name, versions
             except Exception as exc:
-                raise RuntimeError(
-                    f"Logical delete of {name!r} failed: {exc}"
-                ) from exc
+                raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
 
     tasks = [_delete_one(name) for name in item_names]
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -165,9 +163,7 @@ async def _physical_delete(
     # Re-fetch items whose version list changed (new deletion marker), and
     # also any items missing from the phase-2 cache so physical deletion can
     # still attempt best-effort cleanup after earlier errors.
-    names_to_fetch = [
-        n for n in item_names if n in logically_deleted or n not in cached_versions
-    ]
+    names_to_fetch = [n for n in item_names if n in logically_deleted or n not in cached_versions]
 
     async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
         async with sem:
