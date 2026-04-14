@@ -384,12 +384,7 @@ jobs:
             --domain amorphous-industries \
             --domain-owner 907366600011 \
             --repository pypi-internal
-          upload_output=$(twine upload --repository codeartifact target/wheels/* 2>&1)
-          upload_exit=$?
-          echo "$upload_output"
-          if [ $upload_exit -ne 0 ] && ! echo "$upload_output" | grep -q "already exists"; then
-            exit $upload_exit
-          fi
+          twine upload --repository codeartifact target/wheels/*
 
       - name: Show sccache stats
         if: always()
@@ -500,12 +495,7 @@ jobs:
             --domain amorphous-industries \
             --domain-owner 907366600011 \
             --repository pypi-internal
-          upload_output=$(twine upload --repository codeartifact target/wheels/* 2>&1)
-          upload_exit=$?
-          echo "$upload_output"
-          if [ $upload_exit -ne 0 ] && ! echo "$upload_output" | grep -q "already exists"; then
-            exit $upload_exit
-          fi
+          twine upload --repository codeartifact target/wheels/*
 
       - name: Show sccache stats
         if: always()
