@@ -493,7 +493,17 @@ impl LiminalDS {
         let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
         for result in results {
             let (metadata, layer_idx) = result?;
-            map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+            let key = (metadata.name.clone(), metadata.version);
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((metadata, layer_idx));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if layer_idx > entry.get().1 {
+                        entry.insert((metadata, layer_idx));
+                    }
+                }
+            }
         }
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
@@ -555,11 +565,22 @@ impl LiminalDS {
             .collect()
             .await;
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        // same (name, version) can appear in multiple layers during migration;
+        // deterministically preserve the highest-precedence layer (last layer wins)
         let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
         for result in results {
             let (metadata, layer_idx) = result?;
-            map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+            let key = (metadata.name.clone(), metadata.version);
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((metadata, layer_idx));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if layer_idx > entry.get().1 {
+                        entry.insert((metadata, layer_idx));
+                    }
+                }
+            }
         }
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();

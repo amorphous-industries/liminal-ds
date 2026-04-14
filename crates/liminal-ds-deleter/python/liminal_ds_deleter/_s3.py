@@ -115,20 +115,22 @@ async def batch_delete_s3_keys(
         return total, []
 
     s3 = boto3.client("s3")
+    sem = asyncio.Semaphore(16)
 
     async def _delete_batch(
         bucket: str,
         batch: list[str],
     ) -> tuple[int, list[str]]:
-        objects = [{"Key": k} for k in batch]
-        response = await asyncio.to_thread(
-            s3.delete_objects,
-            Bucket=bucket,
-            Delete={"Objects": objects, "Quiet": True},
-        )
-        errors = response.get("Errors", [])
-        batch_failed = [f"s3://{bucket}/{e['Key']}" for e in errors]
-        return len(batch) - len(errors), batch_failed
+        async with sem:
+            objects = [{"Key": k} for k in batch]
+            response = await asyncio.to_thread(
+                s3.delete_objects,
+                Bucket=bucket,
+                Delete={"Objects": objects, "Quiet": True},
+            )
+            errors = response.get("Errors", [])
+            batch_failed = [f"s3://{bucket}/{e['Key']}" for e in errors]
+            return len(batch) - len(errors), batch_failed
 
     tasks = [
         _delete_batch(bucket, keys[i : i + 1000])
