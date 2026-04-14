@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -806,9 +806,30 @@ impl LiminalDS {
             return result;
         }
 
-        // Collect all targets with their version info, deduplicating by name.
-        // Targets from prefix expansion already have (version, id) from list().
-        // Explicit names need a lookup via resolve_latest_version_key().
+        // Resolve write layer once for the whole batch.
+        let layer = match self.layers.last() {
+            Some(l) => l,
+            None => {
+                let msg = "no layers configured".to_string();
+                result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
+                return result;
+            }
+        };
+
+        let (bucket, _) = match layer.bucket_and_prefix() {
+            Some(bp) => bp,
+            None => {
+                let msg = "invalid layer root URL".to_string();
+                result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
+                return result;
+            }
+        };
+        let bucket = bucket.to_string();
+
+        // Collect all targets with their version info, deduplicating by
+        // canonical name.  Targets from prefix expansion already have
+        // (version, id) from list().  Explicit names are validated/
+        // canonicalized first, then resolved concurrently.
         let mut targets: HashMap<String, (LdsTimestamp, Uuid)> = HashMap::new();
 
         for prefix in prefixes {
@@ -826,20 +847,47 @@ impl LiminalDS {
             }
         }
 
-        // Resolve explicit names not already covered by prefix expansion.
+        // Validate/canonicalize explicit names, then resolve their latest
+        // version keys concurrently (bounded by `concurrency`).
+        let mut name_lookups: Vec<String> = Vec::new();
         for name_str in names {
-            let name = name_str.to_string();
-            if !targets.contains_key(&name) {
-                match self.resolve_latest_version_key(&name).await {
-                    Ok(Some((version, id))) => {
-                        targets.insert(name, (version, id));
+            let raw = name_str.to_string();
+            match validate_write_target(&raw, layer) {
+                Ok(canonical) => {
+                    if !targets.contains_key(&canonical) {
+                        name_lookups.push(canonical);
                     }
-                    Ok(None) => {
-                        targets.insert(name, (LdsTimestamp::now(), Uuid::nil()));
+                }
+                Err(e) => {
+                    result.errors.push((raw, e));
+                }
+            }
+        }
+
+        let store = self.clone();
+        let lookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
+            stream::iter(name_lookups)
+                .map(|canonical| {
+                    let store = store.clone();
+                    async move {
+                        let res = store.resolve_latest_version_key(&canonical).await;
+                        (canonical, res)
                     }
-                    Err(e) => {
-                        result.errors.push((name, e));
-                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+
+        for (canonical, res) in lookup_results {
+            match res {
+                Ok(Some((version, id))) => {
+                    targets.insert(canonical, (version, id));
+                }
+                Ok(None) => {
+                    targets.insert(canonical, (LdsTimestamp::now(), Uuid::nil()));
+                }
+                Err(e) => {
+                    result.errors.push((canonical, e));
                 }
             }
         }
@@ -848,46 +896,11 @@ impl LiminalDS {
             return result;
         }
 
-        // Resolve write layer once for the whole batch.
-        let layer = match self.layers.last() {
-            Some(l) => l,
-            None => {
-                let msg = "no layers configured".to_string();
-                for (name, _) in &targets {
-                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
-                }
-                return result;
-            }
-        };
-
-        let (bucket, _) = match layer.bucket_and_prefix() {
-            Some(bp) => bp,
-            None => {
-                let msg = "invalid layer root URL".to_string();
-                for (name, _) in &targets {
-                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
-                }
-                return result;
-            }
-        };
-        let bucket = bucket.to_string();
-
-        // Validate names and split into valid targets vs validation errors.
-        // Deduplicate on the validated/canonical name so equivalent inputs
-        // (e.g. a bare name and an absolute `lds://…` URI) produce only one
-        // deletion marker and one success entry.
-        let mut valid_targets: Vec<(String, LdsTimestamp, Uuid)> = Vec::with_capacity(targets.len());
-        let mut seen_valid: HashSet<String> = HashSet::with_capacity(targets.len());
-        for (name, (version, id)) in targets {
-            match validate_write_target(&name, layer) {
-                Ok(validated) => {
-                    if seen_valid.insert(validated.clone()) {
-                        valid_targets.push((validated, version, id));
-                    }
-                }
-                Err(e) => result.errors.push((name, e)),
-            }
-        }
+        // All targets are already validated/canonical — collect them directly.
+        let valid_targets: Vec<(String, LdsTimestamp, Uuid)> = targets
+            .into_iter()
+            .map(|(name, (version, id))| (name, version, id))
+            .collect();
 
         // Write deletion markers concurrently.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
@@ -1210,11 +1223,16 @@ impl LiminalDS {
 /// Trait for types that carry a (name, version) dedup key.
 trait HasNameVersion {
     fn dedup_key(&self) -> (&str, LdsTimestamp);
+    /// Returns `true` if this entry represents a deletion marker.
+    fn is_deletion(&self) -> bool;
 }
 
 impl HasNameVersion for SystemMetadata {
     fn dedup_key(&self) -> (&str, LdsTimestamp) {
         (&self.name, self.version)
+    }
+    fn is_deletion(&self) -> bool {
+        self.content_type == ContentType::Deleted
     }
 }
 
@@ -1222,16 +1240,19 @@ impl HasNameVersion for ListEntry {
     fn dedup_key(&self) -> (&str, LdsTimestamp) {
         (&self.name, self.version)
     }
+    fn is_deletion(&self) -> bool {
+        self.is_deleted
+    }
 }
 
 /// Deduplicate results by (name, version), keeping the entry from
 /// the highest-precedence layer (highest `layer_idx` wins).
 ///
-/// Within the same layer, the last-encountered entry wins. This is
-/// important for deletion markers that share the same `(name, version)`
-/// as the live version they delete: since S3 lists keys lexicographically
-/// and `.DELETED` sorts after the UUID suffix, the deletion marker is
-/// encountered after the live version and replaces it.
+/// Within the same layer, deletion markers win over live versions.
+/// Across layers, higher `layer_idx` wins. This ensures that a deletion
+/// marker sharing the same `(name, version)` as a live version
+/// deterministically replaces it, regardless of iteration order (which
+/// can be nondeterministic when results come from `buffer_unordered`).
 fn dedup_by_layer<T: HasNameVersion>(
     results: Vec<Result<(T, usize), LiminalDsError>>,
 ) -> Result<Vec<(T, usize)>, LiminalDsError> {
@@ -1245,7 +1266,14 @@ fn dedup_by_layer<T: HasNameVersion>(
                 entry.insert((item, layer_idx));
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if layer_idx >= entry.get().1 {
+                let dominated = if layer_idx != entry.get().1 {
+                    // Different layers: higher layer_idx wins.
+                    layer_idx > entry.get().1
+                } else {
+                    // Same layer: deletion markers win over live versions.
+                    item.is_deletion() && !entry.get().0.is_deletion()
+                };
+                if dominated {
                     entry.insert((item, layer_idx));
                 }
             }
