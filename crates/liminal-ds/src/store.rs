@@ -1423,4 +1423,69 @@ mod tests {
         let store = LiminalDS::with_client(dummy_client(), vec![]);
         assert!(store.layer_roots().is_empty());
     }
+
+    /// Helper to build a minimal SystemMetadata for dedup tests.
+    fn dummy_metadata(name: &str, version: &str, id_byte: u8) -> SystemMetadata {
+        SystemMetadata {
+            metadata_version: 1,
+            id: Uuid::from_bytes([id_byte; 16]),
+            name: name.to_string(),
+            version: version.parse().unwrap(),
+            size: 100,
+            content_type: ContentType::Json {
+                compression: JsonCompression::None,
+            },
+            written_at: chrono::Utc::now(),
+            user_metadata: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn dedup_by_layer_keeps_highest_layer_idx() {
+        // Simulate buffer_unordered returning results in arbitrary order:
+        // layer 0 arrives after layer 1 — layer 1 must still win.
+        let ts = "LDS20260307.191028.123456Z";
+        let from_layer_1 = dummy_metadata("item", ts, 0xBB);
+        let from_layer_0 = dummy_metadata("item", ts, 0xAA);
+
+        // Arrival order: layer 1 first, then layer 0
+        let results = vec![
+            Ok((from_layer_1.clone(), 1)),
+            Ok((from_layer_0.clone(), 0)),
+        ];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].1, 1, "layer 1 should win");
+        assert_eq!(deduped[0].0.id, from_layer_1.id);
+
+        // Reversed arrival order: layer 0 first, then layer 1
+        let results = vec![
+            Ok((from_layer_0.clone(), 0)),
+            Ok((from_layer_1.clone(), 1)),
+        ];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].1, 1, "layer 1 should win regardless of order");
+        assert_eq!(deduped[0].0.id, from_layer_1.id);
+    }
+
+    #[test]
+    fn dedup_by_layer_distinct_items_kept() {
+        let meta_a = dummy_metadata("a", "LDS20260307.000000.000000Z", 0xAA);
+        let meta_b = dummy_metadata("b", "LDS20260307.000000.000001Z", 0xBB);
+
+        let results = vec![Ok((meta_a, 0)), Ok((meta_b, 0))];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn dedup_by_layer_propagates_error() {
+        let meta = dummy_metadata("item", "LDS20260307.000000.000000Z", 0xAA);
+        let results = vec![
+            Ok((meta, 0)),
+            Err(LiminalDsError::S3("boom".to_string())),
+        ];
+        assert!(dedup_by_layer(results).is_err());
+    }
 }
