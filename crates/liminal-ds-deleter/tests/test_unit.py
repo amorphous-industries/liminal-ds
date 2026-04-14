@@ -89,6 +89,7 @@ def _make_store(
         return source.get(name, [])
 
     store.list_versions = AsyncMock(side_effect=_list_versions)
+
     async def _batch_delete(names=None, prefixes=None, concurrency=None):
         names = names or []
         return {"deleted": list(names), "errors": []}
