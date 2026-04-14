@@ -67,10 +67,12 @@ async fn test_delete_appears_in_list_versions() {
         .await
         .expect("list_versions should succeed");
 
-    assert_eq!(versions.len(), 2, "expected 1 version + 1 deletion marker");
+    // The deletion marker reuses the same (version, uuid) as the live version,
+    // so dedup collapses them into one entry — the deletion marker wins.
+    assert_eq!(versions.len(), 1, "expected 1 entry (deletion replaces live version via dedup)");
     assert!(
-        versions.last().unwrap().0.is_deleted,
-        "last entry should be a deletion marker"
+        versions[0].0.is_deleted,
+        "entry should be a deletion marker"
     );
 }
 
@@ -231,4 +233,85 @@ async fn test_batch_delete_deduplicates_names_and_prefixes() {
     assert_eq!(result.deleted.len(), 1);
     assert_eq!(result.deleted[0], "dup/item");
     assert!(result.errors.is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_removes_from_list() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "vanish",
+            Bytes::from_static(b"data"),
+            binary_ct(),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store.delete("vanish").await.expect("delete should succeed");
+
+    // Default list should NOT show the deleted item.
+    let results = store.list(None, false).await.expect("list should succeed");
+    assert!(
+        !results.iter().any(|(e, _)| e.name == "vanish"),
+        "deleted item should not appear in list(include_deleted=false)"
+    );
+
+    // With include_deleted, it should appear as deleted.
+    let results = store.list(None, true).await.expect("list should succeed");
+    let deleted_entries: Vec<_> = results.iter().filter(|(e, _)| e.name == "vanish").collect();
+    assert_eq!(deleted_entries.len(), 1, "deleted item should appear once in list(include_deleted=true)");
+    assert!(deleted_entries[0].0.is_deleted, "entry should be marked as deleted");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_already_deleted_is_idempotent() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "idem",
+            Bytes::from_static(b"data"),
+            binary_ct(),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store.delete("idem").await.expect("first delete should succeed");
+    store.delete("idem").await.expect("second delete should succeed");
+
+    let results = store.list(None, false).await.expect("list should succeed");
+    assert!(
+        !results.iter().any(|(e, _)| e.name == "idem"),
+        "item should not appear in list after double delete"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_removes_from_list() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    for name in ["bl/a", "bl/b", "bl/keep"] {
+        store
+            .put(name, Bytes::from_static(b"v"), binary_ct(), serde_json::Value::Null)
+            .await
+            .unwrap();
+    }
+
+    let result = store.batch_delete(&["bl/a"], &["bl/b"], None).await;
+    assert!(result.errors.is_empty());
+
+    let results = store.list(Some("bl/"), false).await.expect("list should succeed");
+    let names: Vec<&str> = results.iter().map(|(e, _)| e.name.as_str()).collect();
+    assert!(!names.contains(&"bl/a"), "bl/a should not appear after batch delete");
+    assert!(!names.contains(&"bl/b"), "bl/b should not appear after batch delete");
+    assert!(names.contains(&"bl/keep"), "bl/keep should still appear");
 }
