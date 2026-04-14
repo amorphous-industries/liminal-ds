@@ -450,9 +450,9 @@ impl LiminalDS {
                 let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
                 Ok(metadata)
             }
-            ParsedObjectKey::Deletion { name, version, .. } => Ok(SystemMetadata {
+            ParsedObjectKey::Deletion { name, version, id } => Ok(SystemMetadata {
                 metadata_version: 1,
-                id: Uuid::nil(),
+                id: *id,
                 name: name.clone(),
                 version: *version,
                 size: 0,
