@@ -92,9 +92,9 @@ impl ParsedObjectKey {
         let rest = key.strip_prefix("objects/")?;
 
         // Strategy: find the `LDS` marker that starts the timestamp.
-        let cds_pos = rest.find(".LDS")?;
-        let name = &rest[..cds_pos];
-        let after_name = &rest[cds_pos + 1..]; // strip the leading dot
+        let lds_pos = rest.find(".LDS")?;
+        let name = &rest[..lds_pos];
+        let after_name = &rest[lds_pos + 1..]; // strip the leading dot
 
         // The LDS timestamp is fixed-width: `LDS{YYYYMMDD}.{HHmmss}.{µs}Z` = 26 chars
         let ts_len = 26; // LDS(3) + 8 + .(1) + 6 + .(1) + 6 + Z(1)
@@ -263,8 +263,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_returns_none_for_no_cds_component() {
-        let key = "objects/my/item.notacdskey";
+    fn parse_returns_none_for_no_lds_component() {
+        let key = "objects/my/item.notaldskey";
         assert!(ParsedObjectKey::parse(key).is_none());
     }
 

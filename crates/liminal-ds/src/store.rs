@@ -239,10 +239,31 @@ impl LiminalDS {
 
                 let parsed_keys = self.list_objects_prefix(layer, &version_prefix).await?;
                 // Find the Version key matching our exact version (skip deletions).
-                let matching = parsed_keys.into_iter().find(|pk| {
-                    matches!(pk, ParsedObjectKey::Version { version: ver, .. } if ver == v)
-                });
-                if let Some(ParsedObjectKey::Version { version: ver, id, .. }) = matching {
+                // If multiple concrete keys exist for the same logical
+                // version, select deterministically by choosing the maximum
+                // UUID so this path does not depend on listing order.
+                let mut duplicate_match = false;
+                let matching = parsed_keys
+                    .into_iter()
+                    .filter_map(|pk| match pk {
+                        ParsedObjectKey::Version { version: ver, id, .. } if ver == *v => {
+                            Some((ver, id))
+                        }
+                        _ => None,
+                    })
+                    .fold(None, |best: Option<(LdsTimestamp, Uuid)>, candidate| {
+                        if best.is_some() {
+                            duplicate_match = true;
+                        }
+                        match best {
+                            Some(current) if current.1 >= candidate.1 => Some(current),
+                            _ => Some(candidate),
+                        }
+                    });
+                if duplicate_match {
+                    warn!(name = %name, version = %v, "multiple objects found for exact version; using max UUID tie-break");
+                }
+                if let Some((ver, id)) = matching {
                     let full_key = layer.full_key(&object_key(&name, &ver, &id));
                     match self.get_object_bytes(&bucket, &full_key, &name).await {
                         Ok(metadata_bytes) => {
