@@ -51,7 +51,7 @@ def s3_keys_for_version(
     name: str = version_meta["name"]
     version: str = version_meta["version"]
     item_id: str = version_meta["id"]
-    is_deleted = version_meta["content_type"]["type"] == "deleted"
+    is_deleted = version_meta["is_deleted"]
 
     bucket, path_after_bucket, _ = parse_lds_uri(uri)
     prefix = _find_prefix_for_uri(bucket, path_after_bucket, name, layer_roots)
