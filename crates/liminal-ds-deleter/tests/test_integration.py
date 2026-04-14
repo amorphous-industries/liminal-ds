@@ -75,10 +75,11 @@ async def test_orphaned_tombstones(store):
     # This leaves orphaned tombstones: deletion markers under objects/ with
     # no corresponding live-version objects/ key or data/ blob.
     for name, meta in zip(item_names, put_metas):
+        id_hex = meta["id"].replace("-", "")
         _delete_s3_keys(
             TEST_BUCKET,
             [
-                f"{prefix}/objects/{name}.{meta['version']}",
+                f"{prefix}/objects/{name}.{meta['version']}.{id_hex}",
                 f"{prefix}/data/{meta['id']}",
             ],
         )

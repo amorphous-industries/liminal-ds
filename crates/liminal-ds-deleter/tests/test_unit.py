@@ -134,16 +134,19 @@ class TestS3KeysForVersion:
     def test_live_version(self):
         meta = _meta("sensors/temp", "LDS20260307.191028.123456Z")
         bucket, keys = s3_keys_for_version(meta, [ROOT])
+        id_hex = "aaaaaaaabbbbccccddddeeeeeeeeeeee"
         assert bucket == BUCKET
-        assert f"{PREFIX}/objects/sensors/temp.LDS20260307.191028.123456Z" in keys
+        assert f"{PREFIX}/objects/sensors/temp.LDS20260307.191028.123456Z.{id_hex}" in keys
         assert f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
         assert len(keys) == 2
 
     def test_deletion_marker(self):
         meta = _meta("sensors/temp", "LDS20260308.120000.000000Z", deleted=True)
         bucket, keys = s3_keys_for_version(meta, [ROOT])
+        nil_hex = "0" * 32
         assert bucket == BUCKET
-        assert keys == [f"{PREFIX}/objects/sensors/temp.LDS20260308.120000.000000Z.DELETED"]
+        expected = f"{PREFIX}/objects/sensors/temp.LDS20260308.120000.000000Z.{nil_hex}.DELETED"
+        assert keys == [expected]
 
     def test_nil_uuid_skips_data_metadata(self):
         meta = _meta("x", "LDS20260307.000000.000000Z", item_id=NIL_UUID)

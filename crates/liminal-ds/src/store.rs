@@ -142,7 +142,7 @@ impl LiminalDS {
         self.client
             .put_object()
             .bucket(&bucket)
-            .key(layer.full_key(&object_key(&name, &version)))
+            .key(layer.full_key(&object_key(&name, &version, &id)))
             .body(ByteStream::from(metadata_bytes))
             .send()
             .await
@@ -221,8 +221,12 @@ impl LiminalDS {
         if let Some(v) = version {
             // Specific version: scan layers from last to first so that the
             // returned layer_idx reflects last-layer-wins semantics.
+            //
+            // Object keys now include a UUID segment that we don't know at
+            // lookup time, so we use a prefix listing to find the key that
+            // matches the requested version.
             debug!(%v, "resolving specific version");
-            let rel_key = object_key(&name, v);
+            let version_prefix = format!("objects/{name}.{v}.");
             let t = Instant::now();
             let mut layers_scanned: u32 = 0;
             for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
@@ -231,18 +235,46 @@ impl LiminalDS {
                     None => continue,
                 };
                 let bucket = bucket.to_string();
-                let full_key = layer.full_key(&rel_key);
                 layers_scanned += 1;
 
-                match self.get_object_bytes(&bucket, &full_key, &name).await {
-                    Ok(metadata_bytes) => {
-                        debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
-                        let metadata: SystemMetadata =
-                            serde_json::from_slice(&metadata_bytes)?;
-                        return Ok((metadata, layer_idx));
+                let parsed_keys = self.list_objects_prefix(layer, &version_prefix).await?;
+                // Find the Version key matching our exact version (skip deletions).
+                // If multiple concrete keys exist for the same logical
+                // version, select deterministically by choosing the maximum
+                // UUID so this path does not depend on listing order.
+                let mut duplicate_match = false;
+                let matching = parsed_keys
+                    .into_iter()
+                    .filter_map(|pk| match pk {
+                        ParsedObjectKey::Version { name: ref n, version: ver, id } if ver == *v && n == &name => {
+                            Some((ver, id))
+                        }
+                        _ => None,
+                    })
+                    .fold(None, |best: Option<(LdsTimestamp, Uuid)>, candidate| {
+                        if best.is_some() {
+                            duplicate_match = true;
+                        }
+                        match best {
+                            Some(current) if current.1 >= candidate.1 => Some(current),
+                            _ => Some(candidate),
+                        }
+                    });
+                if duplicate_match {
+                    warn!(name = %name, version = %v, "multiple objects found for exact version; using max UUID tie-break");
+                }
+                if let Some((ver, id)) = matching {
+                    let full_key = layer.full_key(&object_key(&name, &ver, &id));
+                    match self.get_object_bytes(&bucket, &full_key, &name).await {
+                        Ok(metadata_bytes) => {
+                            debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
+                            let metadata: SystemMetadata =
+                                serde_json::from_slice(&metadata_bytes)?;
+                            return Ok((metadata, layer_idx));
+                        }
+                        Err(LiminalDsError::ItemNotFound { .. }) => continue,
+                        Err(e) => return Err(e),
                     }
-                    Err(LiminalDsError::ItemNotFound { .. }) => continue,
-                    Err(e) => return Err(e),
                 }
             }
             debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan (not found)");
@@ -288,13 +320,13 @@ impl LiminalDS {
                     debug!(name = %name, "latest version is a deletion marker");
                     Err(LiminalDsError::ItemNotFound { name })
                 }
-                ParsedObjectKey::Version { version, .. } => {
+                ParsedObjectKey::Version { version, id, .. } => {
                     let layer = &self.layers[layer_idx];
                     let (bucket, _) = layer
                         .bucket_and_prefix()
                         .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
-                    let obj_full_key = layer.full_key(&object_key(&name, &version));
+                    let obj_full_key = layer.full_key(&object_key(&name, &version, &id));
                     let t_fetch = Instant::now();
                     let metadata_bytes =
                         self.get_object_bytes(&bucket, &obj_full_key, &name).await?;
@@ -408,17 +440,17 @@ impl LiminalDS {
         parsed: &ParsedObjectKey,
     ) -> Result<SystemMetadata, LiminalDsError> {
         match parsed {
-            ParsedObjectKey::Version { name, version } => {
+            ParsedObjectKey::Version { name, version, id } => {
                 let (bucket, _) = layer
                     .bucket_and_prefix()
                     .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                 let bucket = bucket.to_string();
-                let full_key = layer.full_key(&object_key(name, version));
+                let full_key = layer.full_key(&object_key(name, version, id));
                 let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
                 let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
                 Ok(metadata)
             }
-            ParsedObjectKey::Deletion { name, version } => Ok(SystemMetadata {
+            ParsedObjectKey::Deletion { name, version, .. } => Ok(SystemMetadata {
                 metadata_version: 1,
                 id: Uuid::nil(),
                 name: name.clone(),
@@ -683,7 +715,7 @@ impl LiminalDS {
         let bucket = bucket.to_string();
 
         let version = LdsTimestamp::now();
-        let del_key = deletion_key(&name, &version);
+        let del_key = deletion_key(&name, &version, &Uuid::nil());
         let full_key = layer.full_key(&del_key);
 
         self.client
@@ -817,7 +849,7 @@ impl LiminalDS {
                     .expect("batch_delete semaphore closed unexpectedly");
 
                 let version = LdsTimestamp::now();
-                let del_key = deletion_key(&name, &version);
+                let del_key = deletion_key(&name, &version, &Uuid::nil());
                 let full_key = layer.full_key(&del_key);
 
                 let put_result = client
@@ -1725,6 +1757,7 @@ mod tests {
             name: name.to_string(),
             version: version.parse().unwrap(),
             is_deleted,
+            id: Uuid::nil(),
         }
     }
 

@@ -55,8 +55,8 @@ fn data_key(id: &Uuid) -> String {
     format!("data/{id}")
 }
 
-fn object_key(name: &str, version: &str) -> String {
-    format!("objects/{name}.{version}")
+fn object_key(name: &str, version: &str, id: &Uuid) -> String {
+    format!("objects/{name}.{version}.{}", id.as_simple())
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@ async fn test_put_binary() {
 
     // Verify the object index key exists and deserialises to the same metadata.
     let version_str = meta.version.to_string();
-    let obj_s3_key = format!("{}/{}", prefix, object_key("my/item", &version_str));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("my/item", &version_str, &meta.id));
     let obj_bytes = fetch_s3_bytes(TEST_BUCKET, &obj_s3_key).await;
     let parsed: SystemMetadata =
         serde_json::from_slice(&obj_bytes).expect("object index key should be valid JSON metadata");
@@ -136,7 +136,7 @@ async fn test_put_json() {
 
     // Verify the object index key exists.
     let version_str = meta.version.to_string();
-    let obj_s3_key = format!("{}/{}", prefix, object_key("events/click", &version_str));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("events/click", &version_str, &meta.id));
     assert!(
         s3_object_exists(TEST_BUCKET, &obj_s3_key).await,
         "object index key should exist in S3"
@@ -189,7 +189,7 @@ async fn test_put_writes_in_order() {
 
     // Both objects must exist after a successful put.
     let data_s3_key = format!("{}/{}", prefix, data_key(&meta.id));
-    let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &version_str));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &version_str, &meta.id));
 
     assert!(
         s3_object_exists(TEST_BUCKET, &data_s3_key).await,

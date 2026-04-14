@@ -54,6 +54,7 @@ class ListEntryDict(TypedDict):
     name: str
     version: str
     is_deleted: bool
+    id: str
     uri: str
 
 # ---------------------------------------------------------------------------
@@ -324,8 +325,8 @@ class LiminalDS:
         """List items, optionally filtered by *prefix*.
 
         When *fetch_metadata* is ``False`` (default), returns lightweight dicts
-        with keys ``name``, ``version``, ``is_deleted``, ``uri`` — no extra S3
-        round-trips beyond ``ListObjectsV2`` pagination.
+        with keys ``name``, ``version``, ``is_deleted``, ``id``, ``uri`` — no
+        extra S3 round-trips beyond ``ListObjectsV2`` pagination.
 
         When *fetch_metadata* is ``True``, returns full metadata dicts (adds
         ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
