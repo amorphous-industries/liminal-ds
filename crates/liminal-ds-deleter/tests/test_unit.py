@@ -137,7 +137,7 @@ class TestS3KeysForVersion:
         id_hex = "aaaaaaaabbbbccccddddeeeeeeeeeeee"
         assert bucket == BUCKET
         assert f"{PREFIX}/objects/sensors/temp.LDS20260307.191028.123456Z.{id_hex}" in keys
-        assert f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
+        assert f"{PREFIX}/data/{id_hex}" in keys
         assert len(keys) == 2
 
     def test_deletion_marker(self):
@@ -260,7 +260,7 @@ class TestHardDelete:
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
             mock_s3.delete_objects.return_value = {
-                "Errors": [{"Key": f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]
+                "Errors": [{"Key": f"{PREFIX}/data/aaaaaaaabbbbccccddddeeeeeeeeeeee"}]
             }
             mock_boto3.client.return_value = mock_s3
 
