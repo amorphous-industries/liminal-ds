@@ -233,10 +233,12 @@ class TestHardDelete:
         result = await hard_delete(store, "item", dry_run=True)
 
         assert result.dry_run is True
-        assert result.total_s3_keys_deleted == 0  # phase 3 skipped
         assert len(result.items) == 1
         assert result.items[0].logical_delete_performed is True
         assert result.items[0].versions_found == 1
+        # 1 live version = 3 keys + 1 new deletion marker = 4
+        assert result.items[0].s3_keys_targeted == 4
+        assert result.total_s3_keys_deleted == 4
         store.delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")

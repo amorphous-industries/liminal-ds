@@ -61,14 +61,21 @@ async def hard_delete(
     layer_roots: list[str] = store.layers
     for name in sorted(versions_by_name):
         versions = versions_by_name[name]
+        latest = versions[-1] if versions else None
+        already_deleted = latest["is_deleted"] if latest else True
+
         if dry_run:
-            s3_keys_targeted = 0
+            # Live versions have 3 S3 keys (objects/, data/, metadata/).
+            # Deletion markers have 1 (objects/*.DELETED).
+            # A new deletion marker will also be written for live items.
+            deleted = sum(1 for v in versions if v["is_deleted"])
+            live = len(versions) - deleted
+            s3_keys_targeted = live * 3 + deleted
+            if not already_deleted:
+                s3_keys_targeted += 1  # the new deletion marker
         else:
             item_keys = collect_s3_keys(versions, layer_roots)
             s3_keys_targeted = sum(len(keys) for keys in item_keys.values())
-
-        latest = versions[-1] if versions else None
-        already_deleted = latest["is_deleted"] if latest else True
         result.items.append(
             ItemDeleteDetail(
                 name=name,
@@ -79,6 +86,11 @@ async def hard_delete(
                     or (not already_deleted and dry_run)
                 ),
             )
+        )
+
+    if dry_run:
+        result.total_s3_keys_deleted = sum(
+            item.s3_keys_targeted for item in result.items
         )
 
     return result
