@@ -168,6 +168,9 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyRe
     let user_meta = json_to_py(py, &meta.user_metadata)?;
     dict.set_item("user_metadata", user_meta)?;
 
+    let is_deleted = matches!(meta.content_type, ContentType::Deleted);
+    dict.set_item("is_deleted", is_deleted)?;
+
     // Absolute versioned URI for this item.
     let uri = LdsUri::absolute(layer, &meta.name, &meta.version);
     dict.set_item("uri", uri.to_string())?;
