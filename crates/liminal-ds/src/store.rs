@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,6 +39,15 @@ pub struct LineageNode {
     /// `check_fresh=true`. The node is "fresh" when
     /// `metadata.version == latest_version`.
     pub latest_version: Option<LdsTimestamp>,
+}
+
+/// Result of a [`LiminalDS::batch_delete`] operation.
+#[derive(Debug)]
+pub struct BatchDeleteResult {
+    /// Names for which deletion markers were successfully written.
+    pub deleted: Vec<String>,
+    /// `(name, error)` pairs for items that failed.
+    pub errors: Vec<(String, LiminalDsError)>,
 }
 
 /// An S3-backed append-only distributed data store.
@@ -691,6 +700,161 @@ impl LiminalDS {
 
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
+    }
+
+    /// Logically delete multiple items by name and/or prefix.
+    ///
+    /// For each entry in `names`, a deletion marker is written directly.
+    /// For each entry in `prefixes`, live items matching the prefix are
+    /// discovered via [`list`] and then deletion markers are written for each.
+    ///
+    /// **Note:** prefix expansion and deletion are not atomic. Items written
+    /// under a prefix after expansion begins may not be deleted.
+    ///
+    /// `concurrency` caps the number of in-flight S3 PutObject calls.
+    /// Defaults to 16 — a conservative limit for write operations.
+    #[instrument(level = "debug", skip(self, names, prefixes), fields(
+        name_count = names.len(),
+        prefix_count = prefixes.len(),
+        concurrency,
+    ))]
+    pub async fn batch_delete(
+        &self,
+        names: &[&str],
+        prefixes: &[&str],
+        concurrency: Option<usize>,
+    ) -> BatchDeleteResult {
+        let t = Instant::now();
+        let concurrency = concurrency.unwrap_or(16);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
+
+        let mut result = BatchDeleteResult {
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+
+        if names.is_empty() && prefixes.is_empty() {
+            return result;
+        }
+
+        // Collect all target names, deduplicating across names and prefixes.
+        let mut targets: HashSet<String> = names.iter().map(|n| n.to_string()).collect();
+
+        for prefix in prefixes {
+            match self.list(Some(prefix), false).await {
+                Ok(entries) => {
+                    for (entry, _layer_idx) in entries {
+                        targets.insert(entry.name);
+                    }
+                }
+                Err(e) => {
+                    result.errors.push((format!("prefix:{prefix}"), e));
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return result;
+        }
+
+        // Resolve write layer once for the whole batch.
+        let layer = match self.layers.last() {
+            Some(l) => l,
+            None => {
+                let msg = "no layers configured".to_string();
+                for name in &targets {
+                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
+                }
+                return result;
+            }
+        };
+
+        let (bucket, _) = match layer.bucket_and_prefix() {
+            Some(bp) => bp,
+            None => {
+                let msg = "invalid layer root URL".to_string();
+                for name in &targets {
+                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
+                }
+                return result;
+            }
+        };
+        let bucket = bucket.to_string();
+
+        // Validate names and split into valid targets vs validation errors.
+        // Deduplicate on the validated/canonical name so equivalent inputs
+        // (e.g. a bare name and an absolute `lds://…` URI) produce only one
+        // deletion marker and one success entry.
+        let mut valid_targets: Vec<String> = Vec::with_capacity(targets.len());
+        let mut seen_valid: HashSet<String> = HashSet::with_capacity(targets.len());
+        for name in targets {
+            match validate_write_target(&name, layer) {
+                Ok(validated) => {
+                    if seen_valid.insert(validated.clone()) {
+                        valid_targets.push(validated);
+                    }
+                }
+                Err(e) => result.errors.push((name, e)),
+            }
+        }
+
+        // Write deletion markers concurrently.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let client = self.client.clone();
+        let layer = layer.clone();
+
+        let mut handles = Vec::with_capacity(valid_targets.len());
+        for name in valid_targets {
+            let sem = semaphore.clone();
+            let client = client.clone();
+            let layer = layer.clone();
+            let bucket = bucket.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_delete semaphore closed unexpectedly");
+
+                let version = LdsTimestamp::now();
+                let del_key = deletion_key(&name, &version);
+                let full_key = layer.full_key(&del_key);
+
+                let put_result = client
+                    .put_object()
+                    .bucket(&bucket)
+                    .key(full_key)
+                    .body(ByteStream::from(Bytes::new()))
+                    .send()
+                    .await;
+
+                match put_result {
+                    Ok(_) => Ok(name),
+                    Err(e) => {
+                        warn!(error = %e, %name, "S3 PutObject failed (deletion marker)");
+                        Err((name, LiminalDsError::S3(e.to_string())))
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(name)) => result.deleted.push(name),
+                Ok(Err((name, err))) => result.errors.push((name, err)),
+                Err(e) => result.errors.push(("(unknown)".to_string(), LiminalDsError::S3(format!("batch task panicked: {e}")))),
+            }
+        }
+
+        result.deleted.sort();
+        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
+        info!(
+            deleted = result.deleted.len(),
+            errors = result.errors.len(),
+            total_ms = t.elapsed().as_millis() as u64,
+            "batch_delete completed",
+        );
+        result
     }
 
     // -- Batch API ------------------------------------------------------------

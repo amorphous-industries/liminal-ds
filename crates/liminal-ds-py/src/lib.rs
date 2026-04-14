@@ -1568,6 +1568,58 @@ impl PyLiminalDS {
         })
     }
 
+    /// Logically delete multiple items by name and/or prefix.
+    ///
+    /// For each name, a deletion marker is written directly. For each prefix,
+    /// live items matching the prefix are discovered and then deleted.
+    ///
+    /// Returns a dict with ``deleted`` (list of names) and ``errors``
+    /// (list of ``(name, message)`` pairs).
+    #[pyo3(signature = (names=vec![], prefixes=vec![], concurrency=None))]
+    fn batch_delete<'py>(
+        &self,
+        py: Python<'py>,
+        names: Vec<String>,
+        prefixes: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+        let inner = self.inner.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
+
+            let result = inner
+                .batch_delete(&name_refs, &prefix_refs, concurrency)
+                .await;
+
+            Python::attach(|py| {
+                let dict = PyDict::new(py);
+
+                let deleted = PyList::new(py, &result.deleted)?;
+                dict.set_item("deleted", deleted)?;
+
+                let errors: Vec<_> = result
+                    .errors
+                    .iter()
+                    .map(|(name, err)| {
+                        let pair = PyTuple::new(py, &[name.as_str(), &err.to_string()])?;
+                        Ok(pair)
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let errors_list = PyList::new(py, &errors)?;
+                dict.set_item("errors", errors_list)?;
+
+                Ok(dict.into_any().unbind())
+            })
+        })
+    }
+
     /// Returns the S3 root URLs for all layers.
     #[getter]
     fn layers(&self) -> Vec<String> {
