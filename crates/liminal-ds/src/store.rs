@@ -708,6 +708,9 @@ impl LiminalDS {
     /// For each entry in `prefixes`, live items matching the prefix are
     /// discovered via [`list`] and then deletion markers are written for each.
     ///
+    /// **Note:** prefix expansion and deletion are not atomic. Items written
+    /// under a prefix after expansion begins may not be deleted.
+    ///
     /// `concurrency` caps the number of in-flight S3 PutObject calls.
     /// Defaults to 16 — a conservative limit for write operations.
     #[instrument(level = "debug", skip(self, names, prefixes), fields(
@@ -844,6 +847,7 @@ impl LiminalDS {
         }
 
         result.deleted.sort();
+        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
         info!(
             deleted = result.deleted.len(),
             errors = result.errors.len(),
