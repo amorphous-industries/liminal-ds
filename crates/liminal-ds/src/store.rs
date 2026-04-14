@@ -712,7 +712,11 @@ impl LiminalDS {
     /// Fetch metadata for a single item by UUID without knowing its name.
     ///
     /// Scans layers last-to-first for `metadata/{id}`, returning the first
-    /// hit. Returns `(SystemMetadata, layer_idx)`.
+    /// hit. After finding metadata, checks whether a deletion marker
+    /// (`objects/{name}.{version}.{id}.DELETED`) exists on any layer — if
+    /// so, returns `ItemNotFound`.
+    ///
+    /// Returns `(SystemMetadata, layer_idx)`.
     #[instrument(level = "debug", skip(self), fields(%id))]
     pub async fn get_metadata_by_id(
         &self,
@@ -732,6 +736,14 @@ impl LiminalDS {
             match self.get_object_bytes(&bucket, &full_key, &id_str).await {
                 Ok(metadata_bytes) => {
                     let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+
+                    // Check whether this version has been logically deleted.
+                    let del_key = deletion_key(&metadata.name, &metadata.version, id);
+                    if self.object_exists_any_layer(&del_key).await? {
+                        debug!(%id, name = %metadata.name, "item is logically deleted");
+                        return Err(LiminalDsError::ItemNotFound { name: id_str });
+                    }
+
                     debug!(elapsed_ms = t.elapsed().as_millis() as u64, layer_idx, "get_metadata_by_id succeeded");
                     return Ok((metadata, layer_idx));
                 }
@@ -741,6 +753,33 @@ impl LiminalDS {
         }
 
         Err(LiminalDsError::ItemNotFound { name: id_str })
+    }
+
+    /// Returns `true` if an object with the given relative key exists on any layer.
+    async fn object_exists_any_layer(&self, relative_key: &str) -> Result<bool, LiminalDsError> {
+        for layer in self.layers.iter().rev() {
+            let (bucket, _) = match layer.bucket_and_prefix() {
+                Some(bp) => bp,
+                None => continue,
+            };
+            let full_key = layer.full_key(relative_key);
+            match self.client.head_object().bucket(bucket).key(full_key).send().await {
+                Ok(_) => return Ok(true),
+                Err(e) => {
+                    use aws_sdk_s3::error::SdkError;
+                    use aws_sdk_s3::operation::head_object::HeadObjectError;
+                    match &e {
+                        SdkError::ServiceError(se)
+                            if matches!(se.err(), HeadObjectError::NotFound(_)) =>
+                        {
+                            continue;
+                        }
+                        _ => return Err(LiminalDsError::S3(e.to_string())),
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Retrieve an item by UUID.

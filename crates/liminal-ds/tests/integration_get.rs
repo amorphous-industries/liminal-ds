@@ -282,6 +282,41 @@ async fn test_get_json_by_id_round_trip() {
     assert_eq!(meta.id, put_meta.id);
 }
 
+#[tokio::test]
+#[ignore]
+async fn test_get_by_id_respects_deletion() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let put_meta = store
+        .put(
+            "byid/deleted",
+            Bytes::from_static(b"gone"),
+            ContentType::Binary {
+                mime_type: "application/octet-stream".into(),
+            },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store.delete("byid/deleted").await.expect("delete should succeed");
+
+    let result = store.get_by_id(&put_meta.id).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound after deletion, got: {:?}",
+        result
+    );
+
+    let result = store.get_metadata_by_id(&put_meta.id).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound from get_metadata_by_id after deletion, got: {:?}",
+        result
+    );
+}
+
 fn sample_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
