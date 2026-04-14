@@ -89,7 +89,12 @@ def _make_store(
         return source.get(name, [])
 
     store.list_versions = AsyncMock(side_effect=_list_versions)
-    store.delete = AsyncMock(return_value=None)
+
+    async def _batch_delete(names=None, prefixes=None, concurrency=None):
+        names = names or []
+        return {"deleted": list(names), "errors": []}
+
+    store.batch_delete = AsyncMock(side_effect=_batch_delete)
     return store
 
 
@@ -182,7 +187,10 @@ class TestHardDelete:
 
         assert len(result.items) == 2
         store.list.assert_called_once()
-        assert store.delete.call_count == 2  # both items are live
+        # Both items are live → batch_delete called with both names
+        store.batch_delete.assert_called_once()
+        call_kwargs = store.batch_delete.call_args
+        assert sorted(call_kwargs.kwargs["names"]) == ["sensors/humidity", "sensors/temp"]
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_exact_name_match(self):
@@ -217,7 +225,7 @@ class TestHardDelete:
 
             await hard_delete(store, "item")
 
-        store.delete.assert_not_called()
+        store.batch_delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_dry_run(self):
@@ -236,7 +244,7 @@ class TestHardDelete:
         # 1 live version = 2 keys + 1 new deletion marker = 3
         assert result.items[0].s3_keys_targeted == 3
         assert result.total_s3_keys_deleted == 3
-        store.delete.assert_not_called()
+        store.batch_delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_partial_s3_failure(self):
@@ -271,12 +279,14 @@ class TestHardDelete:
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_logical_delete_error_surfaces(self):
-        """A failing store.delete() must surface the item name in errors."""
+        """A failing batch_delete must surface the item name in errors."""
         from liminal_ds_deleter import hard_delete
 
         v1 = _meta("item", "LDS20260307.000000.000000Z")
         store = _make_store(list_full_results=[v1])
-        store.delete = AsyncMock(side_effect=RuntimeError("S3 timeout"))
+        store.batch_delete = AsyncMock(
+            return_value={"deleted": [], "errors": [("item", "S3 timeout")]}
+        )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -289,13 +299,15 @@ class TestHardDelete:
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_logical_delete_failure_does_not_block_physical_delete(self):
-        """If store.delete() fails for an item, _physical_delete must still
-        attempt to clean up that item's S3 keys (best-effort)."""
+        """If batch_delete reports errors for an item, _physical_delete must
+        still attempt to clean up that item's S3 keys (best-effort)."""
         from liminal_ds_deleter import hard_delete
 
         v1 = _meta("item", "LDS20260307.000000.000000Z")
         store = _make_store(list_full_results=[v1])
-        store.delete = AsyncMock(side_effect=RuntimeError("transient error"))
+        store.batch_delete = AsyncMock(
+            return_value={"deleted": [], "errors": [("item", "transient error")]}
+        )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()

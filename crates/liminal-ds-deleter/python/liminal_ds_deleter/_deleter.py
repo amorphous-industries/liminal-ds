@@ -12,7 +12,7 @@ from liminal_ds_deleter._types import HardDeleteResult, ItemDeleteDetail
 if TYPE_CHECKING:
     from liminal_ds import LiminalDS
 
-_CHUNK_SIZE = 1008  # multiple of semaphore concurrency (16)
+_CHUNK_SIZE = 1008  # limits task creation in _physical_delete
 
 
 async def hard_delete(
@@ -160,9 +160,6 @@ async def _logical_delete(
 
     Returns the set of item names that were logically deleted in this call.
     """
-    deleted_names: set[str] = set()
-    sem = asyncio.Semaphore(16)
-
     names_to_delete: list[str] = []
     for name, versions in versions_by_name.items():
         if not versions:
@@ -171,29 +168,19 @@ async def _logical_delete(
         if not latest["is_deleted"]:
             names_to_delete.append(name)
 
-    if dry_run:
+    if dry_run or not names_to_delete:
         return set()
 
-    async def _delete_one(name: str) -> str | None:
-        async with sem:
-            try:
-                await store.delete(name)
-                return name
-            except Exception as exc:
-                raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
+    try:
+        batch_result = await store.batch_delete(names=names_to_delete)
+    except Exception as exc:
+        result.errors.append(f"Logical delete batch failed: {exc}")
+        return set()
 
-    # Process in chunks to avoid creating O(N) tasks at once.
-    for i in range(0, len(names_to_delete), _CHUNK_SIZE):
-        chunk = names_to_delete[i : i + _CHUNK_SIZE]
-        tasks = [_delete_one(name) for name in chunk]
-        chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for entry in chunk_results:
-            if isinstance(entry, Exception):
-                result.errors.append(str(entry))
-            elif entry is not None:
-                deleted_names.add(entry)
+    for name, message in batch_result["errors"]:
+        result.errors.append(f"Logical delete of {name!r} failed: {message}")
 
-    return deleted_names
+    return set(batch_result["deleted"])
 
 
 async def _physical_delete(
