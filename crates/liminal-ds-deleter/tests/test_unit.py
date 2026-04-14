@@ -31,6 +31,7 @@ def _meta(
     content_type: str = "json",
     deleted: bool = False,
 ) -> dict:
+    """Full metadata dict (as returned by list with fetch_metadata=True)."""
     ct = {"type": "deleted"} if deleted else {"type": content_type}
     uid = NIL_UUID if deleted else item_id
     return {
@@ -38,6 +39,17 @@ def _meta(
         "version": version,
         "id": uid,
         "content_type": ct,
+        "is_deleted": deleted,
+        "uri": f"lds://{BUCKET}/{PREFIX}/{name}?version={version}",
+    }
+
+
+def _lightweight(name: str, version: str, *, deleted: bool = False) -> dict:
+    """Lightweight dict (as returned by list/list_versions without fetch_metadata)."""
+    return {
+        "name": name,
+        "version": version,
+        "is_deleted": deleted,
         "uri": f"lds://{BUCKET}/{PREFIX}/{name}?version={version}",
     }
 
@@ -46,7 +58,16 @@ def _make_store(
     *,
     list_results: list[dict] | None = None,
     list_versions_results: dict[str, list[dict]] | None = None,
+    list_versions_full_results: dict[str, list[dict]] | None = None,
 ) -> AsyncMock:
+    """Build a mock store.
+
+    *list_versions_results* provides lightweight dicts (``fetch_metadata=False``).
+    *list_versions_full_results* provides full metadata dicts
+    (``fetch_metadata=True``).  When *list_versions_full_results* is ``None``
+    it defaults to *list_versions_results* (tests that don't distinguish can
+    pass one dict for both).
+    """
     store = AsyncMock()
     store.layers = [ROOT]
 
@@ -55,15 +76,14 @@ def _make_store(
     else:
         store.list = AsyncMock(return_value=[])
 
-    if list_versions_results is not None:
+    lv = list_versions_results or {}
+    lv_full = list_versions_full_results or lv
 
-        async def _list_versions(name):
-            return list_versions_results.get(name, [])
+    async def _list_versions(name, fetch_metadata=False):
+        source = lv_full if fetch_metadata else lv
+        return source.get(name, [])
 
-        store.list_versions = AsyncMock(side_effect=_list_versions)
-    else:
-        store.list_versions = AsyncMock(return_value=[])
-
+    store.list_versions = AsyncMock(side_effect=_list_versions)
     store.delete = AsyncMock(return_value=None)
     return store
 
@@ -145,13 +165,19 @@ class TestHardDelete:
     async def test_prefix_enumeration(self):
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("sensors/temp", "LDS20260307.000000.000000Z")
-        v2 = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
+        v1_lw = _lightweight("sensors/temp", "LDS20260307.000000.000000Z")
+        v2_lw = _lightweight("sensors/humidity", "LDS20260307.000000.000001Z")
+        v1_full = _meta("sensors/temp", "LDS20260307.000000.000000Z")
+        v2_full = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
         store = _make_store(
-            list_results=[v1, v2],
+            list_results=[v1_lw, v2_lw],
             list_versions_results={
-                "sensors/temp": [v1],
-                "sensors/humidity": [v2],
+                "sensors/temp": [v1_lw],
+                "sensors/humidity": [v2_lw],
+            },
+            list_versions_full_results={
+                "sensors/temp": [v1_full],
+                "sensors/humidity": [v2_full],
             },
         )
 
@@ -170,10 +196,12 @@ class TestHardDelete:
     async def test_exact_name_fallback(self):
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("myitem", "LDS20260307.000000.000000Z")
+        v1_lw = _lightweight("myitem", "LDS20260307.000000.000000Z")
+        v1_full = _meta("myitem", "LDS20260307.000000.000000Z")
         store = _make_store(
             list_results=[],  # list(prefix=...) misses exact match
-            list_versions_results={"myitem": [v1]},
+            list_versions_results={"myitem": [v1_lw]},
+            list_versions_full_results={"myitem": [v1_full]},
         )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
@@ -190,11 +218,14 @@ class TestHardDelete:
     async def test_skips_logical_delete_for_already_deleted(self):
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("item", "LDS20260307.000000.000000Z")
-        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
+        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
+        v1_full = _meta("item", "LDS20260307.000000.000000Z")
+        v2_full = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
         store = _make_store(
-            list_results=[v1, v2],
-            list_versions_results={"item": [v1, v2]},
+            list_results=[v1_lw, v2_lw],
+            list_versions_results={"item": [v1_lw, v2_lw]},
+            list_versions_full_results={"item": [v1_full, v2_full]},
         )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
@@ -210,10 +241,12 @@ class TestHardDelete:
     async def test_dry_run(self):
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("item", "LDS20260307.000000.000000Z")
+        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
+        v1_full = _meta("item", "LDS20260307.000000.000000Z")
         store = _make_store(
-            list_results=[v1],
-            list_versions_results={"item": [v1]},
+            list_results=[v1_lw],
+            list_versions_results={"item": [v1_lw]},
+            list_versions_full_results={"item": [v1_full]},
         )
 
         result = await hard_delete(store, "item", dry_run=True)
@@ -226,11 +259,14 @@ class TestHardDelete:
     async def test_partial_s3_failure(self):
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("item", "LDS20260307.000000.000000Z")
-        v2 = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
+        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
+        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
+        v1_full = _meta("item", "LDS20260307.000000.000000Z")
+        v2_full = _meta("item", "LDS20260308.000000.000000Z", deleted=True)
         store = _make_store(
-            list_results=[v1, v2],
-            list_versions_results={"item": [v1, v2]},
+            list_results=[v1_lw, v2_lw],
+            list_versions_results={"item": [v1_lw, v2_lw]},
+            list_versions_full_results={"item": [v1_full, v2_full]},
         )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
@@ -262,18 +298,20 @@ class TestHardDelete:
         name in the error so the caller knows *which* item failed."""
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("good", "LDS20260307.000000.000000Z")
+        v1_lw = _lightweight("good", "LDS20260307.000000.000000Z")
+        v1_full = _meta("good", "LDS20260307.000000.000000Z")
         store = _make_store(
-            list_results=[v1, {"name": "bad"}],
-            list_versions_results={"good": [v1]},
+            list_results=[v1_lw, {"name": "bad"}],
+            list_versions_results={"good": [v1_lw]},
+            list_versions_full_results={"good": [v1_full]},
         )
         # Make list_versions raise only for "bad"
         original_side_effect = store.list_versions.side_effect
 
-        async def _exploding_list_versions(name):
+        async def _exploding_list_versions(name, fetch_metadata=False):
             if name == "bad":
                 raise RuntimeError("S3 timeout")
-            return await original_side_effect(name)
+            return await original_side_effect(name, fetch_metadata=fetch_metadata)
 
         store.list_versions = AsyncMock(side_effect=_exploding_list_versions)
 
@@ -293,18 +331,19 @@ class TestHardDelete:
         attempt to clean up that item's S3 keys (best-effort)."""
         from liminal_ds_deleter import hard_delete
 
-        v1 = _meta("item", "LDS20260307.000000.000000Z")
-        store = _make_store(list_results=[v1])
+        v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
+        v1_full = _meta("item", "LDS20260307.000000.000000Z")
+        store = _make_store(list_results=[v1_lw])
 
         # Phase 2 (_logical_delete) will fail; phase 3 will re-fetch.
         call_count = 0
 
-        async def _flaky_list_versions(name):
+        async def _flaky_list_versions(name, fetch_metadata=False):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
                 raise RuntimeError("transient error")
-            return [v1]
+            return [v1_full] if fetch_metadata else [v1_lw]
 
         store.list_versions = AsyncMock(side_effect=_flaky_list_versions)
 

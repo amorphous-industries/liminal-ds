@@ -68,9 +68,8 @@ async fn test_delete_appears_in_list_versions() {
         .expect("list_versions should succeed");
 
     assert_eq!(versions.len(), 2, "expected 1 version + 1 deletion marker");
-    assert_eq!(
-        versions.last().unwrap().0.content_type,
-        ContentType::Deleted,
+    assert!(
+        versions.last().unwrap().0.is_deleted,
         "last entry should be a deletion marker"
     );
 }
