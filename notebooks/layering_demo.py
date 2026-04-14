@@ -243,15 +243,15 @@ except KeyError:
     print("✓ get('dataset') raises KeyError — deletion marker wins")
 
 # %%
-# list_versions shows both the live version and the deletion marker
+# list_versions shows the deletion marker (it replaces the live version via dedup
+# because they share the same version timestamp and uuid)
 dataset_versions = await layered_store.list_versions("dataset")
 print(f"\ndataset versions: {len(dataset_versions)}")
 for v in dataset_versions:
     print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
 
-assert len(dataset_versions) == 2
-assert not dataset_versions[0]["is_deleted"]
-assert dataset_versions[-1]["is_deleted"]
+assert len(dataset_versions) == 1
+assert dataset_versions[0]["is_deleted"]
 print("✓ Deletion marker visible in version history")
 
 # %%

@@ -197,9 +197,11 @@ class TestListVersions:
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
+        # Deletion marker reuses the same (version, uuid) as the live version,
+        # so dedup collapses them into one entry — the deletion marker wins.
         versions = await store.list_versions("item")
-        assert len(versions) == 2
-        assert versions[-1]["is_deleted"]
+        assert len(versions) == 1
+        assert versions[0]["is_deleted"]
 
 
 # ---------------------------------------------------------------------------

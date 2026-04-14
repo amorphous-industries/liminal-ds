@@ -260,6 +260,7 @@ async fn test_list_excludes_deleted_by_default() {
     );
     let names: Vec<_> = results.iter().map(|(entry, _)| entry.name.as_str()).collect();
     assert!(names.contains(&"keep/this"), "live item should be present");
+    assert!(!names.contains(&"delete/this"), "deleted item should not appear in default list");
 
     // include_deleted=true: deletion markers included
     let results_all = store.list(None, true).await.expect("list with include_deleted should succeed");
