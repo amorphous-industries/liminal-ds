@@ -175,7 +175,7 @@ async def _logical_delete(
                 raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
 
     # Process in chunks to avoid creating O(N) tasks at once.
-    chunk_size = 1000
+    chunk_size = 1008  # multiple of semaphore (16)
     for i in range(0, len(names_to_delete), chunk_size):
         chunk = names_to_delete[i : i + chunk_size]
         tasks = [_delete_one(name) for name in chunk]
@@ -216,7 +216,7 @@ async def _physical_delete(
 
         # Process in chunks to avoid creating O(N) tasks at once.
         deleted_list = list(logically_deleted)
-        chunk_size = 1000
+        chunk_size = 1008  # multiple of semaphore (16)
         for i in range(0, len(deleted_list), chunk_size):
             chunk = deleted_list[i : i + chunk_size]
             tasks = [_get_versions(name) for name in chunk]
