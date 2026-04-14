@@ -41,6 +41,21 @@ Compression = Literal["lz4", "zstd", "none"]
 MetadataDict = dict[str, Any]
 
 # ---------------------------------------------------------------------------
+# Lightweight list-entry dict
+# ---------------------------------------------------------------------------
+#
+# Returned by ``list`` / ``list_versions`` when ``fetch_metadata=False``
+# (the default).  No extra S3 round-trips beyond ``ListObjectsV2``.
+#
+# Keys:
+#   name       : str
+#   version    : str  (LDS timestamp)
+#   is_deleted : bool
+#   uri        : str  (lds:// URI)
+
+ListEntryDict = dict[str, Any]
+
+# ---------------------------------------------------------------------------
 # LdsUri
 # ---------------------------------------------------------------------------
 
@@ -288,18 +303,33 @@ class LiminalDS:
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
-    ) -> list[MetadataDict]:
-        """List items, optionally filtered by *prefix*. Returns a list of metadata dicts.
+        fetch_metadata: bool = False,
+    ) -> list[ListEntryDict] | list[MetadataDict]:
+        """List items, optionally filtered by *prefix*.
+
+        When *fetch_metadata* is ``False`` (default), returns lightweight dicts
+        with keys ``name``, ``version``, ``is_deleted``, ``uri`` — no extra S3
+        round-trips beyond ``ListObjectsV2`` pagination.
+
+        When *fetch_metadata* is ``True``, returns full metadata dicts (adds
+        ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``).
 
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
         """
         ...
 
-    async def list_versions(self, name: str) -> list[MetadataDict]:
-        """List all versions of *name*. Returns a list of metadata dicts.
+    async def list_versions(
+        self,
+        name: str,
+        fetch_metadata: bool = False,
+    ) -> list[ListEntryDict] | list[MetadataDict]:
+        """List all versions of *name*.
 
         *name* may be a bare item name or an ``lds://`` URI.
+
+        When *fetch_metadata* is ``False`` (default), returns lightweight dicts.
+        When ``True``, returns full metadata dicts.
         """
         ...
 

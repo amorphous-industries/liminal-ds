@@ -439,7 +439,8 @@ impl LiminalDS {
         }
     }
 
-    /// Concurrency limit for metadata fetches in `list` / `list_versions`.
+    /// Concurrency limit for metadata fetches in
+    /// `list_with_metadata` / `list_versions_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
     /// Lists items across all layers, optionally filtered by name prefix.

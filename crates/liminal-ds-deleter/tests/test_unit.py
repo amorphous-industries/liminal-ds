@@ -31,7 +31,7 @@ def _meta(
     content_type: str = "json",
     deleted: bool = False,
 ) -> dict:
-    """Full metadata dict (as returned by list with fetch_metadata=True)."""
+    """Metadata dict subset used by the deleter for S3 key construction."""
     ct = {"type": "deleted"} if deleted else {"type": content_type}
     uid = NIL_UUID if deleted else item_id
     return {
