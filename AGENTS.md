@@ -78,8 +78,8 @@ All methods live directly on `LiminalDS`. All accept bare item names or `lds://`
 - `put(name, data, content_type, user_metadata, mime_type, compression)` → metadata — auto-serializes based on content_type
 - `get(name, version?)` → (data, metadata) — auto-deserializes based on stored content_type
 - `batch_get(uris, concurrency?)` → list of (data, metadata) or Exception — batch auto-deserialize
-- `list(prefix?, include_deleted?)` → all versions; deletion markers excluded by default (Python: `include_deleted=False`; Rust: explicit `bool`)
-- `list_versions(name)` → all versions of a single item
+- `list(prefix?, include_deleted?, fetch_metadata?)` → lightweight entries by default (name, version, is_deleted); pass `fetch_metadata=True` (Python) or use `list_with_metadata` (Rust) for full SystemMetadata
+- `list_versions(name, fetch_metadata?)` → all versions of a single item; same lightweight/full-metadata split as `list`
 - `delete(name)` → writes a deletion marker
 
 ## Versioning
