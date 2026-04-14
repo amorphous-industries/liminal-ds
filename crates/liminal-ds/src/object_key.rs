@@ -38,9 +38,9 @@ pub fn deletion_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
 }
 
 /// Returns the S3 key for a data blob identified by UUID.
-/// e.g. `data/550e8400-e29b-41d4-a716-446655440000`
+/// e.g. `data/550e8400e29b41d4a716446655440000`
 pub fn data_key(id: &Uuid) -> String {
-    format!("data/{id}")
+    format!("data/{}", id.as_simple())
 }
 
 /// A parsed object key, representing either a live version or a deletion marker.
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn data_key_format() {
         let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        assert_eq!(data_key(&id), "data/550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(data_key(&id), "data/550e8400e29b41d4a716446655440000");
     }
 
     #[test]

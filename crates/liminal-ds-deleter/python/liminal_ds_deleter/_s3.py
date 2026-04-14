@@ -63,7 +63,7 @@ def s3_keys_for_version(
     else:
         keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}"))
         if item_id != NIL_UUID:
-            keys.append(_join_prefix(prefix, f"data/{item_id}"))
+            keys.append(_join_prefix(prefix, f"data/{id_hex}"))
 
     return bucket, keys
 

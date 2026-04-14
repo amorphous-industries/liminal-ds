@@ -80,7 +80,7 @@ async def test_orphaned_tombstones(store):
             TEST_BUCKET,
             [
                 f"{prefix}/objects/{name}.{meta['version']}.{id_hex}",
-                f"{prefix}/data/{meta['id']}",
+                f"{prefix}/data/{id_hex}",
             ],
         )
 

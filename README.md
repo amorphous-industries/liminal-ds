@@ -29,7 +29,7 @@ Items are identified by a **name** (a string, which may contain `/` and `.` for 
 Every write to the store creates two S3 objects in order:
 
 1. **Data blob** — the raw payload, at `data/{uuid}`.
-2. **Object index key** — the commit point, at `objects/{name}.{version}`.
+2. **Object index key** — the commit point, at `objects/{name}.{version}.{uuid}`.
 
 If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` objects can be cleaned up by a garbage collection process.
 
@@ -45,24 +45,24 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 | Key pattern | Description |
 |---|---|
-| `objects/{name}.{LDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version. |
-| `objects/{name}.{LDS_TIMESTAMP}.DELETED` | A deletion marker. The object body is empty. Indicates that `{name}` was deleted at version `{LDS_TIMESTAMP}`. |
+| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}` | A live item version. The object body is the JSON metadata document for that version. `{UUID_HEX}` is the 32-char hyphen-free hex UUID. |
+| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}.DELETED` | A deletion marker. The object body is empty. `{UUID_HEX}` is `00000000000000000000000000000000` (nil UUID). |
 
 **Key design details:**
 
 - `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
 - `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
 - The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
-- `.DELETED` sorts lexicographically after any LDS timestamp suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
+- `.DELETED` sorts lexicographically after the UUID hex suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
 
 **Example keys:**
 
 ```
-objects/sensors/temperature/station42.LDS20260307.191028.123456Z
-objects/sensors/temperature/station42.LDS20260308.120000.000000Z.DELETED
-objects/models/v1.LDS20260301.000000.000001Z
+objects/sensors/temperature/station42.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000
+objects/sensors/temperature/station42.LDS20260308.120000.000000Z.00000000000000000000000000000000.DELETED
+objects/models/v1.LDS20260301.000000.000001Z.a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6
 ```
 
 ### `data/` prefix
@@ -76,7 +76,7 @@ The UUID's uniform distribution across the key space ensures objects are evenly 
 **Example key:**
 
 ```
-data/550e8400-e29b-41d4-a716-446655440000
+data/550e8400e29b41d4a716446655440000
 ```
 
 ---

@@ -52,7 +52,7 @@ async fn s3_object_exists(bucket: &str, key: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn data_key(id: &Uuid) -> String {
-    format!("data/{id}")
+    format!("data/{}", id.as_simple())
 }
 
 fn object_key(name: &str, version: &str, id: &Uuid) -> String {
