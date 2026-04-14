@@ -445,7 +445,7 @@ impl LiminalDS {
         Ok(results)
     }
 
-    /// For a Version key, fetches and deserialises the object-index blob.
+    /// For a Version key, fetches the metadata blob from `metadata/{id}`.
     /// For a Deletion key, constructs a synthetic `SystemMetadata` with
     /// `content_type: ContentType::Deleted` and sentinel zero values.
     #[instrument(level = "debug", skip(self, layer, parsed))]
