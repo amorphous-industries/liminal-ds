@@ -16,7 +16,7 @@ use crate::json_codec;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
+    data_key, deletion_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{reject_non_lds_scheme, resolve_read_target, validate_write_target, LdsUri};
@@ -128,22 +128,7 @@ impl LiminalDS {
             })?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put data blob");
 
-        // Step 2: write metadata blob.
-        let t = Instant::now();
-        self.client
-            .put_object()
-            .bucket(&bucket)
-            .key(layer.full_key(&metadata_key(&id)))
-            .body(ByteStream::from(metadata_bytes.clone()))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (metadata blob)");
-                LiminalDsError::S3(e.to_string())
-            })?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put metadata blob");
-
-        // Step 3: write object index key (commit point).
+        // Step 2: write object index key (commit point).
         let t = Instant::now();
         self.client
             .put_object()

@@ -177,9 +177,9 @@ impl<'de> Deserialize<'de> for ContentType {
 pub struct SystemMetadata {
     /// Schema version for this metadata format. Always 1 for now.
     pub metadata_version: u32,
-    /// UUID of the metadata blob itself (used as its S3 key under `metadata/`).
+    /// UUID used as the S3 key for the data blob under `data/`.
     pub id: Uuid,
-    /// Item name (no dots allowed; slashes are fine for hierarchy).
+    /// Item name (dots allowed; `.LDS` substring forbidden; slashes are fine for hierarchy).
     pub name: String,
     /// LDS version timestamp for this item version.
     pub version: LdsTimestamp,

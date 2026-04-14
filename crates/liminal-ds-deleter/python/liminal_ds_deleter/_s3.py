@@ -63,7 +63,6 @@ def s3_keys_for_version(
         keys.append(_join_prefix(prefix, f"objects/{name}.{version}"))
         if item_id != NIL_UUID:
             keys.append(_join_prefix(prefix, f"data/{item_id}"))
-            keys.append(_join_prefix(prefix, f"metadata/{item_id}"))
 
     return bucket, keys
 
