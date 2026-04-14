@@ -1618,6 +1618,11 @@ mod tests {
     /// `list_with_metadata()`.  The prefix should NOT include a trailing
     /// slash so that `prefix="sensor"` matches both `sensors` and
     /// `sensors/temp`.
+    ///
+    /// NOTE: This test mirrors the `match` expression from the production
+    /// `list()` / `list_with_metadata()` methods rather than calling them
+    /// directly (those require an S3 backend).  If the prefix construction
+    /// logic in those methods changes, this test must be updated to match.
     #[test]
     fn list_prefix_no_trailing_slash() {
         // With a non-empty prefix, the S3 prefix should be "objects/{p}"

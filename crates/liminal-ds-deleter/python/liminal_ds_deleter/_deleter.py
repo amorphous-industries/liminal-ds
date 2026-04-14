@@ -6,11 +6,13 @@ from typing import TYPE_CHECKING, Any
 
 from liminal_ds import LdsUri
 
-from liminal_ds_deleter._s3 import batch_delete_s3_keys, collect_s3_keys
+from liminal_ds_deleter._s3 import NIL_UUID, batch_delete_s3_keys, collect_s3_keys
 from liminal_ds_deleter._types import HardDeleteResult, ItemDeleteDetail
 
 if TYPE_CHECKING:
     from liminal_ds import LiminalDS
+
+_CHUNK_SIZE = 1008  # multiple of semaphore concurrency (16)
 
 
 async def hard_delete(
@@ -65,12 +67,18 @@ async def hard_delete(
         already_deleted = latest["is_deleted"] if latest else True
 
         if dry_run:
-            # Live versions have 3 S3 keys (objects/, data/, metadata/).
+            # Live versions have 3 S3 keys (objects/, data/, metadata/)
+            # unless the version has a nil UUID (only the objects/ key).
             # Deletion markers have 1 (objects/*.DELETED).
             # A new deletion marker will also be written for live items.
-            deleted = sum(1 for v in versions if v["is_deleted"])
-            live = len(versions) - deleted
-            s3_keys_targeted = live * 3 + deleted
+            s3_keys_targeted = 0
+            for v in versions:
+                if v["is_deleted"]:
+                    s3_keys_targeted += 1
+                elif v.get("id") == NIL_UUID:
+                    s3_keys_targeted += 1  # objects/ key only
+                else:
+                    s3_keys_targeted += 3
             if not already_deleted:
                 s3_keys_targeted += 1  # the new deletion marker
         else:
@@ -175,9 +183,8 @@ async def _logical_delete(
                 raise RuntimeError(f"Logical delete of {name!r} failed: {exc}") from exc
 
     # Process in chunks to avoid creating O(N) tasks at once.
-    chunk_size = 1008  # multiple of semaphore (16)
-    for i in range(0, len(names_to_delete), chunk_size):
-        chunk = names_to_delete[i : i + chunk_size]
+    for i in range(0, len(names_to_delete), _CHUNK_SIZE):
+        chunk = names_to_delete[i : i + _CHUNK_SIZE]
         tasks = [_delete_one(name) for name in chunk]
         chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
         for entry in chunk_results:
@@ -216,9 +223,8 @@ async def _physical_delete(
 
         # Process in chunks to avoid creating O(N) tasks at once.
         deleted_list = list(logically_deleted)
-        chunk_size = 1008  # multiple of semaphore (16)
-        for i in range(0, len(deleted_list), chunk_size):
-            chunk = deleted_list[i : i + chunk_size]
+        for i in range(0, len(deleted_list), _CHUNK_SIZE):
+            chunk = deleted_list[i : i + _CHUNK_SIZE]
             tasks = [_get_versions(name) for name in chunk]
             chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
             for entry in chunk_results:
