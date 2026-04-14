@@ -171,7 +171,11 @@ async def _logical_delete(
     if dry_run or not names_to_delete:
         return set()
 
-    batch_result = await store.batch_delete(names=names_to_delete)
+    try:
+        batch_result = await store.batch_delete(names=names_to_delete)
+    except Exception as exc:
+        result.errors.append(f"Logical delete batch failed: {exc}")
+        return set()
 
     for name, message in batch_result["errors"]:
         result.errors.append(f"Logical delete of {name!r} failed: {message}")
