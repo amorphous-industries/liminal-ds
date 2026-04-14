@@ -117,7 +117,8 @@ async def batch_delete_s3_keys(
     s3 = boto3.client("s3")
 
     async def _delete_batch(
-        bucket: str, batch: list[str],
+        bucket: str,
+        batch: list[str],
     ) -> tuple[int, list[str]]:
         objects = [{"Key": k} for k in batch]
         response = await asyncio.to_thread(

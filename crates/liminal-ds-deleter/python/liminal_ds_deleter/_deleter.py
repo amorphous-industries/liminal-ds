@@ -40,12 +40,20 @@ async def hard_delete(
 
     # --- Phase 2: Logical deletion (also caches versions for phase 3) ---
     logically_deleted, versions_by_name = await _logical_delete(
-        store, item_names, dry_run, result,
+        store,
+        item_names,
+        dry_run,
+        result,
     )
 
     # --- Phase 3: Collect S3 keys and physically delete ---
     await _physical_delete(
-        store, item_names, logically_deleted, dry_run, result, versions_by_name,
+        store,
+        item_names,
+        logically_deleted,
+        dry_run,
+        result,
+        versions_by_name,
     )
 
     return result
