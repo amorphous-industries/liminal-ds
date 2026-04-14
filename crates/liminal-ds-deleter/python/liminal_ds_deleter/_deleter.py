@@ -117,38 +117,22 @@ async def _bulk_enumerate(
             return {}
 
     fetch_metadata = not dry_run
-    all_versions: list[dict[str, Any]] = []
 
-    # list(prefix=...) finds items under the prefix (name starts with target/)
+    # list(prefix=...) returns both exact-name matches and children.
     try:
-        items = await store.list(
+        all_versions = await store.list(
             prefix=resolved_target,
             include_deleted=True,
             fetch_metadata=fetch_metadata,
         )
-        all_versions.extend(items)
     except Exception as exc:
         result.errors.append(f"list(prefix={resolved_target!r}) failed: {exc}")
+        return {}
 
-    # list_versions catches exact-name match (list() appends "/" so misses it)
-    try:
-        exact = await store.list_versions(resolved_target, fetch_metadata=fetch_metadata)
-        if exact:
-            all_versions.extend(exact)
-    except KeyError:
-        pass  # Item not found — fine, list() may have found items
-    except Exception as exc:
-        result.errors.append(f"list_versions({resolved_target!r}) failed: {exc}")
-
-    # Group by name, deduplicating versions that appear in both list() and
-    # list_versions() results.
+    # Group by name.
     versions_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    seen: set[tuple[str, str]] = set()
     for v in all_versions:
-        key = (v["name"], v["version"])
-        if key not in seen:
-            seen.add(key)
-            versions_by_name[v["name"]].append(v)
+        versions_by_name[v["name"]].append(v)
 
     # Sort each item's versions ascending by version string (LDS timestamps
     # are lexicographically sortable).

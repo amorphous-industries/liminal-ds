@@ -461,8 +461,12 @@ impl LiminalDS {
         include_deleted: bool,
     ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
         let t = Instant::now();
+        // Use `objects/{prefix}` (no trailing slash) so that both exact-name
+        // matches (e.g. "sensors") and child matches (e.g. "sensors/temp")
+        // are returned.  False positives like "sensorXYZ" are filtered out
+        // after parsing.
         let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
@@ -470,6 +474,14 @@ impl LiminalDS {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
+                if let Some(p) = prefix {
+                    if !p.is_empty() {
+                        let name = parsed.name();
+                        if name != p && !name.starts_with(&format!("{p}/")) {
+                            continue;
+                        }
+                    }
+                }
                 entries.push(Ok((ListEntry::from(parsed), layer_idx)));
             }
         }
@@ -494,7 +506,7 @@ impl LiminalDS {
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let t = Instant::now();
         let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}/"),
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
@@ -502,6 +514,14 @@ impl LiminalDS {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
+                if let Some(p) = prefix {
+                    if !p.is_empty() {
+                        let name = parsed.name();
+                        if name != p && !name.starts_with(&format!("{p}/")) {
+                            continue;
+                        }
+                    }
+                }
                 work.push((layer_idx, layer.clone(), parsed));
             }
         }

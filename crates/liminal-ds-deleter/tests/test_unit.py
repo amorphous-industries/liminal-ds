@@ -186,14 +186,12 @@ class TestHardDelete:
         assert store.delete.call_count == 2  # both items are live
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_exact_name_fallback(self):
+    async def test_exact_name_match(self):
+        """list(prefix=target) now includes exact-name matches, not just children."""
         from liminal_ds_deleter import hard_delete
 
         v1 = _meta("myitem", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_full_results=[],  # list(prefix=...) misses exact match
-            list_versions_full_results={"myitem": [v1]},
-        )
+        store = _make_store(list_full_results=[v1])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
