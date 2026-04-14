@@ -43,6 +43,12 @@ pub fn data_key(id: &Uuid) -> String {
     format!("data/{}", id.as_simple())
 }
 
+/// Returns the S3 key for a metadata blob identified by UUID.
+/// e.g. `metadata/550e8400e29b41d4a716446655440000`
+pub fn metadata_key(id: &Uuid) -> String {
+    format!("metadata/{}", id.as_simple())
+}
+
 /// A parsed object key, representing either a live version or a deletion marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedObjectKey {
@@ -225,6 +231,12 @@ mod tests {
     fn data_key_format() {
         let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
         assert_eq!(data_key(&id), "data/550e8400e29b41d4a716446655440000");
+    }
+
+    #[test]
+    fn metadata_key_format() {
+        let id = fixed_uuid();
+        assert_eq!(metadata_key(&id), "metadata/550e8400e29b41d4a716446655440000");
     }
 
     #[test]

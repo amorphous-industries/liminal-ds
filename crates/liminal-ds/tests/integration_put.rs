@@ -59,6 +59,10 @@ fn object_key(name: &str, version: &str, id: &Uuid) -> String {
     format!("objects/{name}.{version}.{}", id.as_simple())
 }
 
+fn metadata_key(id: &Uuid) -> String {
+    format!("metadata/{}", id.as_simple())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -101,12 +105,17 @@ async fn test_put_binary() {
     let fetched_data = fetch_s3_bytes(TEST_BUCKET, &data_s3_key).await;
     assert_eq!(fetched_data, data);
 
-    // Verify the object index key exists and deserialises to the same metadata.
+    // Verify the object index key exists and is 0-size.
     let version_str = meta.version.to_string();
     let obj_s3_key = format!("{}/{}", prefix, object_key("my/item", &version_str, &meta.id));
     let obj_bytes = fetch_s3_bytes(TEST_BUCKET, &obj_s3_key).await;
+    assert!(obj_bytes.is_empty(), "object index key should be 0-size");
+
+    // Verify metadata blob exists at metadata/{id} and deserialises correctly.
+    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.id));
+    let meta_bytes = fetch_s3_bytes(TEST_BUCKET, &meta_s3_key).await;
     let parsed: SystemMetadata =
-        serde_json::from_slice(&obj_bytes).expect("object index key should be valid JSON metadata");
+        serde_json::from_slice(&meta_bytes).expect("metadata key should be valid JSON metadata");
     assert_eq!(parsed.id, meta.id);
     assert_eq!(parsed.name, meta.name);
     assert_eq!(parsed.size, meta.size);
@@ -187,13 +196,18 @@ async fn test_put_writes_in_order() {
 
     let version_str = meta.version.to_string();
 
-    // Both objects must exist after a successful put.
+    // All three keys must exist after a successful put.
     let data_s3_key = format!("{}/{}", prefix, data_key(&meta.id));
+    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.id));
     let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &version_str, &meta.id));
 
     assert!(
         s3_object_exists(TEST_BUCKET, &data_s3_key).await,
         "data/ key should exist"
+    );
+    assert!(
+        s3_object_exists(TEST_BUCKET, &meta_s3_key).await,
+        "metadata/ key should exist"
     );
     assert!(
         s3_object_exists(TEST_BUCKET, &obj_s3_key).await,
