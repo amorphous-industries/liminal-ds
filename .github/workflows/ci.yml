@@ -428,7 +428,6 @@ jobs:
           fetch-depth: 0
 
       - name: Verify tag is on main
-        if: matrix.deleter-only != true
         run: |
           TAG_COMMIT=$(git rev-parse HEAD)
           if ! git merge-base --is-ancestor "${TAG_COMMIT}" origin/main; then
