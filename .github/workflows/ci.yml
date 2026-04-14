@@ -287,6 +287,7 @@ jobs:
   # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   prerelease:
+    name: ${{ matrix.deleter-only && 'prerelease (pure-python)' || format('prerelease ({0})', matrix.os) }}
     strategy:
       fail-fast: false
       matrix:
@@ -406,6 +407,7 @@ jobs:
   # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   release:
+    name: ${{ matrix.deleter-only && 'release (pure-python)' || format('release ({0})', matrix.os) }}
     strategy:
       fail-fast: false
       matrix:
