@@ -106,28 +106,36 @@ async def batch_delete_s3_keys(
     *,
     dry_run: bool = False,
 ) -> tuple[int, list[str]]:
-    """Delete S3 keys in batches of 1000 per bucket.
+    """Delete S3 keys in batches of 1000 per bucket, concurrently.
 
     Returns ``(deleted_count, list_of_failed_key_urls)``.
     """
-    deleted = 0
-    failed: list[str] = []
+    if dry_run:
+        total = sum(len(keys) for keys in keys_by_bucket.values())
+        return total, []
 
     s3 = boto3.client("s3")
-    for bucket, keys in keys_by_bucket.items():
-        if dry_run:
-            deleted += len(keys)
-            continue
-        for i in range(0, len(keys), 1000):
-            batch = keys[i : i + 1000]
-            objects = [{"Key": k} for k in batch]
-            response = await asyncio.to_thread(
-                s3.delete_objects,
-                Bucket=bucket,
-                Delete={"Objects": objects, "Quiet": True},
-            )
-            errors = response.get("Errors", [])
-            failed.extend(f"s3://{bucket}/{e['Key']}" for e in errors)
-            deleted += len(batch) - len(errors)
 
+    async def _delete_batch(
+        bucket: str, batch: list[str],
+    ) -> tuple[int, list[str]]:
+        objects = [{"Key": k} for k in batch]
+        response = await asyncio.to_thread(
+            s3.delete_objects,
+            Bucket=bucket,
+            Delete={"Objects": objects, "Quiet": True},
+        )
+        errors = response.get("Errors", [])
+        batch_failed = [f"s3://{bucket}/{e['Key']}" for e in errors]
+        return len(batch) - len(errors), batch_failed
+
+    tasks = [
+        _delete_batch(bucket, keys[i : i + 1000])
+        for bucket, keys in keys_by_bucket.items()
+        for i in range(0, len(keys), 1000)
+    ]
+    results = await asyncio.gather(*tasks)
+
+    deleted = sum(d for d, _ in results)
+    failed = [key for _, f in results for key in f]
     return deleted, failed

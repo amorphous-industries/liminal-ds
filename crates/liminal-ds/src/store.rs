@@ -438,11 +438,13 @@ impl LiminalDS {
         }
     }
 
+    /// Concurrency limit for metadata fetches in `list` / `list_versions`.
+    const LIST_METADATA_CONCURRENCY: usize = 64;
+
     /// Lists item metadata across all layers, optionally filtered by name prefix.
     ///
-    /// **Performance:** makes one `GetObject` call per version entry (O(n) S3
-    /// round-trips). Concurrent fetching is a future improvement (see batch
-    /// API future work).
+    /// Metadata for each version entry is fetched concurrently (up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight S3 GETs).
     ///
     /// Deletion markers are excluded by default.  Pass `include_deleted = true`
     /// to include them (detectable via `content_type == ContentType::Deleted`).
@@ -455,6 +457,8 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+        use futures_util::stream::{self, StreamExt};
+
         let t = Instant::now();
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
@@ -462,14 +466,34 @@ impl LiminalDS {
             _ => "objects/".to_string(),
         };
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        // Collect all (layer_idx, parsed_key) pairs across layers, then fetch
+        // metadata concurrently.
+        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
             for parsed in parsed_keys {
-                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+                work.push((layer_idx, layer.clone(), parsed));
             }
+        }
+
+        let store = self.clone();
+        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
+            .map(|(layer_idx, layer, parsed)| {
+                let store = store.clone();
+                async move {
+                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
+                    Ok((metadata, layer_idx))
+                }
+            })
+            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
+            .collect()
+            .await;
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        for result in results {
+            let (metadata, layer_idx) = result?;
+            map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
         }
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
@@ -490,6 +514,8 @@ impl LiminalDS {
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+        use futures_util::stream::{self, StreamExt};
+
         let t = Instant::now();
         let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
@@ -500,8 +526,9 @@ impl LiminalDS {
         let name = resolved_name;
         let prefix = objects_prefix(&name);
 
-        // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        // Collect matching parsed keys across layers, then fetch metadata
+        // concurrently.
+        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
             for parsed in parsed_keys {
@@ -511,9 +538,28 @@ impl LiminalDS {
                 if parsed.name() != name {
                     continue;
                 }
-                let metadata = self.fetch_metadata_for_key(layer, &parsed).await?;
-                map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
+                work.push((layer_idx, layer.clone(), parsed));
             }
+        }
+
+        let store = self.clone();
+        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
+            .map(|(layer_idx, layer, parsed)| {
+                let store = store.clone();
+                async move {
+                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
+                    Ok((metadata, layer_idx))
+                }
+            })
+            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
+            .collect()
+            .await;
+
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+        for result in results {
+            let (metadata, layer_idx) = result?;
+            map.insert((metadata.name.clone(), metadata.version), (metadata, layer_idx));
         }
 
         let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
