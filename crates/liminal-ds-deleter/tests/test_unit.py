@@ -132,8 +132,7 @@ class TestS3KeysForVersion:
         assert bucket == BUCKET
         assert f"{PREFIX}/objects/sensors/temp.LDS20260307.191028.123456Z" in keys
         assert f"{PREFIX}/data/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
-        assert f"{PREFIX}/metadata/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in keys
-        assert len(keys) == 3
+        assert len(keys) == 2
 
     def test_deletion_marker(self):
         meta = _meta("sensors/temp", "LDS20260308.120000.000000Z", deleted=True)
@@ -157,7 +156,7 @@ class TestCollectS3Keys:
         ]
         result = collect_s3_keys(versions, [ROOT])
         assert BUCKET in result
-        assert len(result[BUCKET]) == 4  # 3 for live + 1 for deletion marker
+        assert len(result[BUCKET]) == 3  # 2 for live + 1 for deletion marker
 
 
 # ---------------------------------------------------------------------------
@@ -234,9 +233,9 @@ class TestHardDelete:
         assert len(result.items) == 1
         assert result.items[0].logical_delete_performed is True
         assert result.items[0].versions_found == 1
-        # 1 live version = 3 keys + 1 new deletion marker = 4
-        assert result.items[0].s3_keys_targeted == 4
-        assert result.total_s3_keys_deleted == 4
+        # 1 live version = 2 keys + 1 new deletion marker = 3
+        assert result.items[0].s3_keys_targeted == 3
+        assert result.total_s3_keys_deleted == 3
         store.delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
@@ -308,7 +307,7 @@ class TestHardDelete:
         # Logical delete error was recorded
         assert len(result.errors) >= 1
         # Physical delete still ran — the item's existing version keys were cleaned up
-        assert result.total_s3_keys_deleted == 3  # objects + data + metadata
+        assert result.total_s3_keys_deleted == 2  # objects + data
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_s3_batch_delete_exception_does_not_crash(self):

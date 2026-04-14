@@ -1,9 +1,9 @@
 """Integration tests for liminal_ds_deleter against a real S3 bucket.
 
 These tests create orphaned tombstones — `objects/{name}.{version}.DELETED`
-keys in S3 whose corresponding live-version objects/ keys, data/ blobs, and
-metadata/ blobs have already been removed — and verify that liminal-ds
-listing still works and that the deleter can clean them up.
+keys in S3 whose corresponding live-version objects/ keys and data/ blobs
+have already been removed — and verify that liminal-ds listing still works
+and that the deleter can clean them up.
 
 Requires AWS credentials in the environment.
 
@@ -73,14 +73,13 @@ async def test_orphaned_tombstones(store):
 
     # --- Physically remove everything EXCEPT the .DELETED tombstone keys ---
     # This leaves orphaned tombstones: deletion markers under objects/ with
-    # no corresponding live-version objects/ key, data/ blob, or metadata/ blob.
+    # no corresponding live-version objects/ key or data/ blob.
     for name, meta in zip(item_names, put_metas):
         _delete_s3_keys(
             TEST_BUCKET,
             [
                 f"{prefix}/objects/{name}.{meta['version']}",
                 f"{prefix}/data/{meta['id']}",
-                f"{prefix}/metadata/{meta['id']}",
             ],
         )
 

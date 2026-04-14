@@ -55,10 +55,6 @@ fn data_key(id: &Uuid) -> String {
     format!("data/{id}")
 }
 
-fn metadata_key(id: &Uuid) -> String {
-    format!("metadata/{id}")
-}
-
 fn object_key(name: &str, version: &str) -> String {
     format!("objects/{name}.{version}")
 }
@@ -191,18 +187,13 @@ async fn test_put_writes_in_order() {
 
     let version_str = meta.version.to_string();
 
-    // All three objects must exist after a successful put.
+    // Both objects must exist after a successful put.
     let data_s3_key = format!("{}/{}", prefix, data_key(&meta.id));
-    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.id));
     let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &version_str));
 
     assert!(
         s3_object_exists(TEST_BUCKET, &data_s3_key).await,
         "data/ key should exist"
-    );
-    assert!(
-        s3_object_exists(TEST_BUCKET, &meta_s3_key).await,
-        "metadata/ key should exist"
     );
     assert!(
         s3_object_exists(TEST_BUCKET, &obj_s3_key).await,

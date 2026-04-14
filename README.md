@@ -8,7 +8,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 - [S3 Object Schema](#s3-object-schema)
   - [`objects/` prefix](#objects-prefix)
   - [`data/` prefix](#data-prefix)
-  - [`metadata/` prefix](#metadata-prefix)
+
 - [LDS Timestamp Format](#lds-timestamp-format)
 - [Metadata Document Format](#metadata-document-format)
 - [Layering](#layering)
@@ -26,13 +26,12 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All k
 
 Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
 
-Every write to the store creates three S3 objects in order:
+Every write to the store creates two S3 objects in order:
 
 1. **Data blob** — the raw payload, at `data/{uuid}`.
-2. **Metadata blob** — a JSON document describing the item, at `metadata/{uuid}`.
-3. **Object index key** — the commit point, at `objects/{name}.{version}`.
+2. **Object index key** — the commit point, at `objects/{name}.{version}`.
 
-If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
+If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` objects can be cleaned up by a garbage collection process.
 
 ---
 
@@ -46,7 +45,7 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 | Key pattern | Description |
 |---|---|
-| `objects/{name}.{LDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version (identical to the corresponding `metadata/{uuid}` object). |
+| `objects/{name}.{LDS_TIMESTAMP}` | A live item version. The object body is the JSON metadata document for that version. |
 | `objects/{name}.{LDS_TIMESTAMP}.DELETED` | A deletion marker. The object body is empty. Indicates that `{name}` was deleted at version `{LDS_TIMESTAMP}`. |
 
 **Key design details:**
@@ -80,20 +79,6 @@ The UUID's uniform distribution across the key space ensures objects are evenly 
 data/550e8400-e29b-41d4-a716-446655440000
 ```
 
-### `metadata/` prefix
-
-| Key pattern | Description |
-|---|---|
-| `metadata/{uuid}` | JSON metadata document for one item version. Same `{uuid}` as the corresponding `data/` object. |
-
-The content of this object is identical to the body of the corresponding `objects/` index key. It exists to support future use cases (e.g. a metadata index that can scan `metadata/` directly without touching `data/`).
-
-**Example key:**
-
-```
-metadata/550e8400-e29b-41d4-a716-446655440000
-```
-
 ---
 
 ## LDS Timestamp Format
@@ -118,12 +103,12 @@ Because all components are fixed-width and ordered from most to least significan
 
 ## Metadata Document Format
 
-Each item version stored in `objects/` and `metadata/` is a JSON document with the following fields:
+Each item version stored in `objects/` is a JSON document with the following fields:
 
 | Field | Type | Description |
 |---|---|---|
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
-| `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` and `metadata/` objects. |
+| `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` object. |
 | `name` | string | Item name (no dots; slashes allowed). |
 | `version` | string (LDS) | LDS timestamp of this version. |
 | `size` | integer | Size of the data payload in bytes. |
@@ -350,7 +335,7 @@ print(result.total_s3_keys_deleted)  # number of S3 keys removed
 print(result.items)                  # per-item details
 ```
 
-`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `data/`, `metadata/`) via boto3. Partial failures are reported in `result.failed_keys`.
+`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `data/`) via boto3. Partial failures are reported in `result.failed_keys`.
 
 ---
 

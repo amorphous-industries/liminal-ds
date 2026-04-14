@@ -67,7 +67,7 @@ async def hard_delete(
         already_deleted = latest["is_deleted"] if latest else True
 
         if dry_run:
-            # Live versions have 3 S3 keys (objects/, data/, metadata/)
+            # Live versions have 2 S3 keys (objects/, data/)
             # unless the version has a nil UUID (only the objects/ key).
             # Deletion markers have 1 (objects/*.DELETED).
             # A new deletion marker will also be written for live items.
@@ -78,7 +78,7 @@ async def hard_delete(
                 elif v.get("id") == NIL_UUID:
                     s3_keys_targeted += 1  # objects/ key only
                 else:
-                    s3_keys_targeted += 3
+                    s3_keys_targeted += 2
             if not already_deleted:
                 s3_keys_targeted += 1  # the new deletion marker
         else:
