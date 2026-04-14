@@ -179,7 +179,7 @@ pub struct SystemMetadata {
     pub metadata_version: u32,
     /// UUID used as the S3 key for the data blob under `data/`.
     pub id: Uuid,
-    /// Item name (no dots allowed; slashes are fine for hierarchy).
+    /// Item name (dots allowed; `.LDS` substring forbidden; slashes are fine for hierarchy).
     pub name: String,
     /// LDS version timestamp for this item version.
     pub version: LdsTimestamp,

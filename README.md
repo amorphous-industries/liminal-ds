@@ -109,7 +109,7 @@ Each item version stored in `objects/` is a JSON document with the following fie
 |---|---|---|
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
 | `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` object. |
-| `name` | string | Item name (no dots; slashes allowed). |
+| `name` | string | Item name (dots allowed; `.LDS` substring forbidden; slashes allowed). |
 | `version` | string (LDS) | LDS timestamp of this version. |
 | `size` | integer | Size of the data payload in bytes. |
 | `content_type` | object | Content type descriptor (see below). |

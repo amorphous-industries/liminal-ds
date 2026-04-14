@@ -230,7 +230,7 @@ pub(crate) fn reject_non_lds_scheme(input: &str) -> Result<(), LiminalDsError> {
 /// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)
 /// - Versioned URIs are rejected (`VersionedWriteUri`)
 /// - Absolute URIs must match the write layer's bucket/prefix (`WriteLayerMismatch`)
-/// - The resulting item name is validated via `validate_item_name` (no dots)
+/// - The resulting item name is validated via `validate_item_name` (`.LDS` forbidden)
 pub fn validate_write_target(
     input: &str,
     write_layer: &Layer,
