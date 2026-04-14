@@ -137,8 +137,14 @@ async def batch_delete_s3_keys(
         for bucket, keys in keys_by_bucket.items()
         for i in range(0, len(keys), 1000)
     ]
-    results = await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    deleted = sum(d for d, _ in results)
-    failed = [key for _, f in results for key in f]
+    deleted = 0
+    failed: list[str] = []
+    for entry in results:
+        if isinstance(entry, Exception):
+            raise entry
+        d, f = entry
+        deleted += d
+        failed.extend(f)
     return deleted, failed

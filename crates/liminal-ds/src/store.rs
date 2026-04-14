@@ -6,6 +6,7 @@ use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -457,8 +458,6 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        use futures_util::stream::{self, StreamExt};
-
         let t = Instant::now();
         // Append "/" so "sensors" matches "sensors/temp" but not "sensorXYZ/foo".
         let s3_prefix = match prefix {
@@ -490,23 +489,7 @@ impl LiminalDS {
             .await;
 
         // same (name, version) can appear in multiple layers during migration; last-layer wins
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
-        for result in results {
-            let (metadata, layer_idx) = result?;
-            let key = (metadata.name.clone(), metadata.version);
-            match map.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((metadata, layer_idx));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if layer_idx > entry.get().1 {
-                        entry.insert((metadata, layer_idx));
-                    }
-                }
-            }
-        }
-
-        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        let mut results = dedup_by_layer(results)?;
         if !include_deleted {
             results.retain(|(meta, _)| meta.content_type != ContentType::Deleted);
         }
@@ -524,8 +507,6 @@ impl LiminalDS {
         &self,
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        use futures_util::stream::{self, StreamExt};
-
         let t = Instant::now();
         let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
@@ -565,25 +546,8 @@ impl LiminalDS {
             .collect()
             .await;
 
-        // same (name, version) can appear in multiple layers during migration;
-        // deterministically preserve the highest-precedence layer (last layer wins)
-        let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
-        for result in results {
-            let (metadata, layer_idx) = result?;
-            let key = (metadata.name.clone(), metadata.version);
-            match map.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((metadata, layer_idx));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if layer_idx > entry.get().1 {
-                        entry.insert((metadata, layer_idx));
-                    }
-                }
-            }
-        }
-
-        let mut results: Vec<(SystemMetadata, usize)> = map.into_values().collect();
+        // same (name, version) can appear in multiple layers during migration; last-layer wins
+        let mut results = dedup_by_layer(results)?;
         results.sort_by_key(|(m, _)| m.version);
         info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
         Ok(results)
@@ -940,6 +904,29 @@ impl LiminalDS {
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, "get_json succeeded");
         Ok((value, meta, layer_idx))
     }
+}
+
+/// Deduplicate metadata results by (name, version), keeping the entry from
+/// the highest-precedence layer (highest `layer_idx` wins).
+fn dedup_by_layer(
+    results: Vec<Result<(SystemMetadata, usize), LiminalDsError>>,
+) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
+    let mut map: HashMap<(String, LdsTimestamp), (SystemMetadata, usize)> = HashMap::new();
+    for result in results {
+        let (metadata, layer_idx) = result?;
+        let key = (metadata.name.clone(), metadata.version);
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((metadata, layer_idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if layer_idx > entry.get().1 {
+                    entry.insert((metadata, layer_idx));
+                }
+            }
+        }
+    }
+    Ok(map.into_values().collect())
 }
 
 /// Validate that `user_metadata["parents"]`, if present, is an array of
@@ -1316,8 +1303,6 @@ pub async fn get_lineage(
 
     // 8. Freshness check.
     if check_fresh {
-        use futures_util::stream::{self, StreamExt};
-
         // Collect unique (store_idx, item_name) → [node_uris].
         let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
         for (uri, node) in &graph {
