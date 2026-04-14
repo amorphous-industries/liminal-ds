@@ -1879,6 +1879,25 @@ mod tests {
     }
 
     #[test]
+    fn dedup_by_layer_same_layer_deletion_wins() {
+        let ts = "LDS20260307.191028.123456Z";
+        let live = dummy_list_entry("item", ts, false);
+        let deleted = dummy_list_entry("item", ts, true);
+
+        // Deletion marker encountered after live version (same layer).
+        let results = vec![Ok((live.clone(), 0)), Ok((deleted.clone(), 0))];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert!(deduped[0].0.is_deleted, "deletion marker should win over live version");
+
+        // Reversed order: deletion marker encountered first.
+        let results = vec![Ok((deleted.clone(), 0)), Ok((live.clone(), 0))];
+        let deduped = dedup_by_layer(results).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert!(deduped[0].0.is_deleted, "deletion marker should win regardless of order");
+    }
+
+    #[test]
     fn dedup_by_layer_list_entry_propagates_error() {
         let entry = dummy_list_entry("item", "LDS20260307.000000.000000Z", false);
         let results: Vec<Result<(ListEntry, usize), LiminalDsError>> = vec![

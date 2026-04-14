@@ -315,3 +315,30 @@ async fn test_batch_delete_removes_from_list() {
     assert!(!names.contains(&"bl/b"), "bl/b should not appear after batch delete");
     assert!(names.contains(&"bl/keep"), "bl/keep should still appear");
 }
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_with_absolute_uri() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
+
+    store
+        .put("uri/item", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    // Construct an absolute lds:// URI for the item.
+    let lds_root = root.replace("s3://", "lds://");
+    let abs_uri = format!("{lds_root}/uri/item");
+
+    let result = store.batch_delete(&[abs_uri.as_str()], &[], None).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(result.deleted.len(), 1);
+
+    // Item should be gone from list.
+    let results = store.list(Some("uri/"), false).await.unwrap();
+    assert!(
+        !results.iter().any(|(e, _)| e.name == "uri/item"),
+        "item deleted via lds:// URI should not appear in list"
+    );
+}
