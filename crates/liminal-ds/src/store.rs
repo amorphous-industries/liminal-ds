@@ -802,7 +802,7 @@ impl LiminalDS {
         let bucket = bucket.to_string();
         let t = Instant::now();
         let data = self
-            .get_object_bytes(&bucket, &layer.full_key(&data_key(&meta.id)), &meta.name)
+            .get_object_bytes(&bucket, &layer.full_key(&data_key(id)), &meta.name)
             .await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
 
@@ -914,20 +914,34 @@ impl LiminalDS {
         let (bucket, _) = layer
             .bucket_and_prefix()
             .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        let bucket = bucket.to_string();
 
+        self.write_deletion_marker_to(name, version, id, layer, bucket).await
+    }
+
+    /// Write a deletion marker to a pre-resolved layer and bucket.
+    ///
+    /// This avoids redundant layer/bucket resolution when called in a loop
+    /// (e.g. from [`batch_delete`]).
+    async fn write_deletion_marker_to(
+        &self,
+        name: &str,
+        version: &LdsTimestamp,
+        id: &Uuid,
+        layer: &Layer,
+        bucket: &str,
+    ) -> Result<(), LiminalDsError> {
         let del_key = deletion_key(name, version, id);
         let full_key = layer.full_key(&del_key);
 
         self.client
             .put_object()
-            .bucket(&bucket)
-            .key(full_key)
+            .bucket(bucket)
+            .key(&full_key)
             .body(ByteStream::from(Bytes::new()))
             .send()
             .await
             .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (deletion marker)");
+                warn!(error = %e, %name, %version, %id, key = %full_key, "S3 PutObject failed (deletion marker)");
                 LiminalDsError::S3(e.to_string())
             })?;
 
@@ -1081,11 +1095,15 @@ impl LiminalDS {
             }
         };
 
-        if layer.bucket_and_prefix().is_none() {
-            let msg = "invalid layer root URL".to_string();
-            result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
-            return result;
-        }
+        let (bucket, _) = match layer.bucket_and_prefix() {
+            Some(bp) => bp,
+            None => {
+                let msg = "invalid layer root URL".to_string();
+                result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
+                return result;
+            }
+        };
+        let bucket = bucket.to_string();
 
         // Collect all targets with their version info, deduplicating by
         // canonical name.  Targets from prefix expansion already have
@@ -1163,14 +1181,18 @@ impl LiminalDS {
             .map(|(name, (version, id))| (name, version, id))
             .collect();
 
-        // Write deletion markers concurrently.
+        // Write deletion markers concurrently, reusing the pre-resolved
+        // layer and bucket to avoid redundant parsing per iteration.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let store = self.clone();
+        let layer = layer.clone();
 
         let mut handles = Vec::with_capacity(valid_targets.len());
         for (name, version, id) in valid_targets {
             let sem = semaphore.clone();
             let store = store.clone();
+            let layer = layer.clone();
+            let bucket = bucket.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = sem
@@ -1178,7 +1200,7 @@ impl LiminalDS {
                     .await
                     .expect("batch_delete semaphore closed unexpectedly");
 
-                match store.write_deletion_marker(&name, &version, &id).await {
+                match store.write_deletion_marker_to(&name, &version, &id, &layer, &bucket).await {
                     Ok(()) => Ok(name),
                     Err(e) => Err((name, e)),
                 }
