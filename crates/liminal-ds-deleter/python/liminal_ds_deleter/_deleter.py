@@ -82,16 +82,13 @@ async def hard_delete(
                 versions_found=len(versions),
                 s3_keys_targeted=s3_keys_targeted,
                 logical_delete_performed=(
-                    name in logically_deleted
-                    or (not already_deleted and dry_run)
+                    name in logically_deleted or (not already_deleted and dry_run)
                 ),
             )
         )
 
     if dry_run:
-        result.total_s3_keys_deleted = sum(
-            item.s3_keys_targeted for item in result.items
-        )
+        result.total_s3_keys_deleted = sum(item.s3_keys_targeted for item in result.items)
 
     return result
 
@@ -135,9 +132,7 @@ async def _bulk_enumerate(
 
     # list_versions catches exact-name match (list() appends "/" so misses it)
     try:
-        exact = await store.list_versions(
-            resolved_target, fetch_metadata=fetch_metadata
-        )
+        exact = await store.list_versions(resolved_target, fetch_metadata=fetch_metadata)
         if exact:
             all_versions.extend(exact)
     except KeyError:
@@ -229,9 +224,7 @@ async def _physical_delete(
                 try:
                     versions = await store.list_versions(name, fetch_metadata=True)
                 except Exception as exc:
-                    raise RuntimeError(
-                        f"list_versions({name!r}) failed: {exc}"
-                    ) from exc
+                    raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
                 return name, versions
 
         tasks = [_get_versions(name) for name in logically_deleted]
