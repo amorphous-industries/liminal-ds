@@ -27,6 +27,11 @@ pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
 }
 
 /// Returns the S3 key for a deletion marker.
+///
+/// Deletion markers conventionally use `Uuid::nil()` for the UUID segment
+/// since they don't represent a real item version — the UUID is only needed
+/// to maintain the expected key format.
+///
 /// e.g. `objects/my/item.LDS20260307.191028.123456Z.00000000000000000000000000000000.DELETED`
 pub fn deletion_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
     format!("objects/{name}.{version}.{}.DELETED", id.as_simple())

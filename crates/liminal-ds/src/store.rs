@@ -226,7 +226,7 @@ impl LiminalDS {
             // lookup time, so we use a prefix listing to find the key that
             // matches the requested version.
             debug!(%v, "resolving specific version");
-            let version_prefix = format!("objects/{name}.{v}");
+            let version_prefix = format!("objects/{name}.{v}.");
             let t = Instant::now();
             let mut layers_scanned: u32 = 0;
             for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
@@ -246,7 +246,7 @@ impl LiminalDS {
                 let matching = parsed_keys
                     .into_iter()
                     .filter_map(|pk| match pk {
-                        ParsedObjectKey::Version { version: ver, id, .. } if ver == *v => {
+                        ParsedObjectKey::Version { name: ref n, version: ver, id } if ver == *v && n == &name => {
                             Some((ver, id))
                         }
                         _ => None,
