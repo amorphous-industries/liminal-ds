@@ -371,6 +371,22 @@ class LiminalDS:
         """
         ...
 
+    async def batch_delete(
+        self,
+        names: list[str] = ...,
+        prefixes: list[str] = ...,
+        concurrency: int | None = None,
+    ) -> dict[str, list]:
+        """Logically delete multiple items by name and/or prefix.
+
+        For each name, a deletion marker is written directly.  For each prefix,
+        live items matching the prefix are discovered and then deleted.
+
+        Returns a dict with ``deleted`` (list of names) and ``errors``
+        (list of ``(name, message)`` pairs).
+        """
+        ...
+
     # -- Batch API ------------------------------------------------------------
 
     async def batch_get_metadata(

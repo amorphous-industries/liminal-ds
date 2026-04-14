@@ -1574,7 +1574,7 @@ impl PyLiminalDS {
     /// live items matching the prefix are discovered and then deleted.
     ///
     /// Returns a dict with ``deleted`` (list of names) and ``errors``
-    /// (list of ``[name, message]`` pairs).
+    /// (list of ``(name, message)`` pairs).
     #[pyo3(signature = (names=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
@@ -1583,6 +1583,11 @@ impl PyLiminalDS {
         prefixes: Vec<String>,
         concurrency: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

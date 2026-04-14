@@ -745,7 +745,7 @@ impl LiminalDS {
                     }
                 }
                 Err(e) => {
-                    result.errors.push((prefix.to_string(), e));
+                    result.errors.push((format!("prefix:{prefix}"), e));
                 }
             }
         }
@@ -758,9 +758,9 @@ impl LiminalDS {
         let layer = match self.layers.last() {
             Some(l) => l,
             None => {
-                let err = LiminalDsError::S3("no layers configured".to_string());
+                let msg = "no layers configured".to_string();
                 for name in &targets {
-                    result.errors.push((name.clone(), LiminalDsError::S3(err.to_string())));
+                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
                 }
                 return result;
             }
@@ -769,9 +769,9 @@ impl LiminalDS {
         let (bucket, _) = match layer.bucket_and_prefix() {
             Some(bp) => bp,
             None => {
-                let err = LiminalDsError::S3("invalid layer root URL".to_string());
+                let msg = "invalid layer root URL".to_string();
                 for name in &targets {
-                    result.errors.push((name.clone(), LiminalDsError::S3(err.to_string())));
+                    result.errors.push((name.clone(), LiminalDsError::S3(msg.clone())));
                 }
                 return result;
             }
@@ -779,10 +779,18 @@ impl LiminalDS {
         let bucket = bucket.to_string();
 
         // Validate names and split into valid targets vs validation errors.
+        // Deduplicate on the validated/canonical name so equivalent inputs
+        // (e.g. a bare name and an absolute `lds://…` URI) produce only one
+        // deletion marker and one success entry.
         let mut valid_targets: Vec<String> = Vec::with_capacity(targets.len());
+        let mut seen_valid: HashSet<String> = HashSet::with_capacity(targets.len());
         for name in targets {
             match validate_write_target(&name, layer) {
-                Ok(validated) => valid_targets.push(validated),
+                Ok(validated) => {
+                    if seen_valid.insert(validated.clone()) {
+                        valid_targets.push(validated);
+                    }
+                }
                 Err(e) => result.errors.push((name, e)),
             }
         }
