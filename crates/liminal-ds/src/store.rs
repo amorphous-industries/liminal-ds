@@ -243,11 +243,7 @@ impl LiminalDS {
                     matches!(pk, ParsedObjectKey::Version { version: ver, .. } if ver == v)
                 });
                 if let Some(ParsedObjectKey::Version { version: ver, id, .. }) = matching {
-                    let rel_key = match id {
-                        Some(uuid) => object_key(&name, &ver, &uuid),
-                        None => format!("objects/{name}.{ver}"),
-                    };
-                    let full_key = layer.full_key(&rel_key);
+                    let full_key = layer.full_key(&object_key(&name, &ver, &id));
                     match self.get_object_bytes(&bucket, &full_key, &name).await {
                         Ok(metadata_bytes) => {
                             debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
@@ -309,11 +305,7 @@ impl LiminalDS {
                         .bucket_and_prefix()
                         .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                     let bucket = bucket.to_string();
-                    let rel_key = match id {
-                        Some(uuid) => object_key(&name, &version, &uuid),
-                        None => format!("objects/{name}.{version}"),
-                    };
-                    let obj_full_key = layer.full_key(&rel_key);
+                    let obj_full_key = layer.full_key(&object_key(&name, &version, &id));
                     let t_fetch = Instant::now();
                     let metadata_bytes =
                         self.get_object_bytes(&bucket, &obj_full_key, &name).await?;
@@ -432,11 +424,7 @@ impl LiminalDS {
                     .bucket_and_prefix()
                     .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
                 let bucket = bucket.to_string();
-                let rel_key = match id {
-                    Some(uuid) => object_key(name, version, uuid),
-                    None => format!("objects/{name}.{version}"),
-                };
-                let full_key = layer.full_key(&rel_key);
+                let full_key = layer.full_key(&object_key(name, version, id));
                 let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
                 let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
                 Ok(metadata)
@@ -1748,7 +1736,7 @@ mod tests {
             name: name.to_string(),
             version: version.parse().unwrap(),
             is_deleted,
-            id: None,
+            id: Uuid::nil(),
         }
     }
 

@@ -185,10 +185,7 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
     dict.set_item("name", &entry.name)?;
     dict.set_item("version", entry.version.to_string())?;
     dict.set_item("is_deleted", entry.is_deleted)?;
-    dict.set_item(
-        "id",
-        entry.id.map(|uuid| uuid.to_string()).unwrap_or_default(),
-    )?;
+    dict.set_item("id", entry.id.to_string())?;
     let uri = LdsUri::absolute(layer, &entry.name, &entry.version);
     dict.set_item("uri", uri.to_string())?;
     Ok(dict.into_any().unbind())
