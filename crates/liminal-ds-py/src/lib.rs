@@ -533,6 +533,29 @@ enum ParsedItem {
     Binary(Bytes),
 }
 
+/// Parse raw item bytes into a `ParsedItem` based on content type.
+///
+/// Shared by `get`, `get_by_id`, `batch_get`, and `batch_get_by_id` so that
+/// content-type handling stays in one place.
+fn parse_item_bytes(data: Bytes, content_type: &ContentType) -> PyResult<ParsedItem> {
+    match content_type {
+        ContentType::Json { compression } => {
+            let decompressed = json_codec::decompress(data, *compression)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let value: serde_json::Value = serde_json::from_slice(&decompressed)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(ParsedItem::Json(value))
+        }
+        ContentType::Feather { .. } => {
+            let batch = liminal_ds::feather::decode(&data)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(ParsedItem::Feather(batch))
+        }
+        ContentType::Binary { .. } => Ok(ParsedItem::Binary(data)),
+        ContentType::Deleted => Err(PyKeyError::new_err("Item has been deleted")),
+    }
+}
+
 /// Stitch per-slot results into a Python list.
 ///
 /// `results` must contain exactly as many elements as there are `Fetch` slots
@@ -815,27 +838,7 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
-            // Deserialize outside the GIL based on content_type (same as batch_get)
-            let parsed = match &meta.content_type {
-                ContentType::Json { compression } => {
-                    let decompressed = json_codec::decompress(data, *compression)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    let value: serde_json::Value = serde_json::from_slice(&decompressed)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    ParsedItem::Json(value)
-                }
-                ContentType::Feather { .. } => {
-                    let batch = liminal_ds::feather::decode(&data)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    ParsedItem::Feather(batch)
-                }
-                ContentType::Binary { .. } => ParsedItem::Binary(data),
-                ContentType::Deleted => {
-                    return Err(PyKeyError::new_err(format!(
-                        "Item not found: '{name}'"
-                    )));
-                }
-            };
+            let parsed = parse_item_bytes(data, &meta.content_type)?;
 
             let layer = get_layer(&inner, layer_idx)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
@@ -1665,26 +1668,7 @@ impl PyLiminalDS {
                 .await
                 .map_err(map_err)?;
 
-            let parsed = match &meta.content_type {
-                ContentType::Json { compression } => {
-                    let decompressed = json_codec::decompress(data, *compression)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    let value: serde_json::Value = serde_json::from_slice(&decompressed)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    ParsedItem::Json(value)
-                }
-                ContentType::Feather { .. } => {
-                    let batch = liminal_ds::feather::decode(&data)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    ParsedItem::Feather(batch)
-                }
-                ContentType::Binary { .. } => ParsedItem::Binary(data),
-                ContentType::Deleted => {
-                    return Err(PyKeyError::new_err(format!(
-                        "Item not found: '{id}'"
-                    )));
-                }
-            };
+            let parsed = parse_item_bytes(data, &meta.content_type)?;
 
             let layer = get_layer(&inner, layer_idx)?;
             Python::attach(|py| -> PyResult<Py<PyAny>> {
@@ -1778,56 +1762,65 @@ impl PyLiminalDS {
             }
         }
 
-        let parsed_ids: Vec<Uuid> = ids
-            .iter()
-            .map(|s| parse_uuid(s))
-            .collect::<PyResult<Vec<_>>>()?;
+        let parsed_ids: Vec<Result<Uuid, PyErr>> =
+            ids.into_iter().map(|s| parse_uuid(&s)).collect();
+        let num_ids = parsed_ids.len();
 
         let inner = self.inner.clone();
         let concurrency = concurrency.unwrap_or(16);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let fetch_results: Vec<Result<(ParsedItem, SystemMetadata, usize), PyErr>> =
-                stream::iter(parsed_ids.into_iter())
-                    .map(|uuid| {
+            // Pre-populate results for UUID parse failures.
+            let mut ordered_results: Vec<Option<Result<(ParsedItem, SystemMetadata, usize), PyErr>>> =
+                (0..num_ids).map(|_| None).collect();
+
+            // Collect indices of valid UUIDs for fetching; record parse
+            // errors immediately.
+            let mut fetchable: Vec<(usize, Uuid)> = Vec::new();
+            for (idx, parsed) in parsed_ids.into_iter().enumerate() {
+                match parsed {
+                    Ok(uuid) => fetchable.push((idx, uuid)),
+                    Err(e) => {
+                        ordered_results[idx] = Some(Err(e));
+                    }
+                }
+            }
+
+            // Fetch valid UUIDs concurrently, carrying the original index.
+            let fetch_results: Vec<(usize, Result<(ParsedItem, SystemMetadata, usize), PyErr>)> =
+                stream::iter(fetchable.into_iter())
+                    .map(|(idx, uuid)| {
                         let inner = inner.clone();
                         async move {
-                            let (data, meta, layer_idx) = inner
-                                .get_by_id(&uuid)
-                                .await
-                                .map_err(map_err)?;
+                            let result = async {
+                                let (data, meta, layer_idx) = inner
+                                    .get_by_id(&uuid)
+                                    .await
+                                    .map_err(map_err)?;
 
-                            let parsed = match &meta.content_type {
-                                ContentType::Json { compression } => {
-                                    let decompressed = json_codec::decompress(data, *compression)
-                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                                    let value: serde_json::Value =
-                                        serde_json::from_slice(&decompressed)
-                                            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                                    ParsedItem::Json(value)
-                                }
-                                ContentType::Feather { .. } => {
-                                    let batch = liminal_ds::feather::decode(&data)
-                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                                    ParsedItem::Feather(batch)
-                                }
-                                ContentType::Binary { .. } => ParsedItem::Binary(data),
-                                ContentType::Deleted => {
-                                    return Err(PyKeyError::new_err(format!(
-                                        "Item not found: '{}'", uuid
-                                    )));
-                                }
-                            };
-                            Ok((parsed, meta, layer_idx))
+                                let parsed = parse_item_bytes(data, &meta.content_type)?;
+                                Ok((parsed, meta, layer_idx))
+                            }
+                            .await;
+
+                            (idx, result)
                         }
                     })
                     .buffer_unordered(concurrency)
                     .collect()
                     .await;
 
+            // Place fetch results into their original positions.
+            for (idx, result) in fetch_results {
+                ordered_results[idx] = Some(result);
+            }
+
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for result in fetch_results {
+                for slot in ordered_results {
+                    let result = slot.ok_or_else(|| {
+                        PyRuntimeError::new_err("internal error: missing batch_get_by_id result")
+                    })?;
                     match result {
                         Ok((parsed, meta, layer_idx)) => {
                             let py_obj = match parsed {
@@ -1868,15 +1861,21 @@ impl PyLiminalDS {
             }
         }
 
-        let parsed_ids: Vec<Uuid> = ids
-            .iter()
-            .map(|s| parse_uuid(s))
-            .collect::<PyResult<Vec<_>>>()?;
+        // Separate valid UUIDs from parse failures; parse failures go
+        // straight into the errors list instead of aborting the batch.
+        let mut valid_ids: Vec<Uuid> = Vec::new();
+        let mut parse_errors: Vec<(String, String)> = Vec::new();
+        for s in &ids {
+            match parse_uuid(s) {
+                Ok(uuid) => valid_ids.push(uuid),
+                Err(e) => parse_errors.push((s.clone(), e.to_string())),
+            }
+        }
 
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = inner.batch_delete_by_id(&parsed_ids, concurrency).await;
+            let result = inner.batch_delete_by_id(&valid_ids, concurrency).await;
 
             Python::attach(|py| {
                 let dict = PyDict::new(py);
@@ -1884,15 +1883,21 @@ impl PyLiminalDS {
                 let deleted = PyList::new(py, &result.deleted)?;
                 dict.set_item("deleted", deleted)?;
 
-                let errors: Vec<_> = result
+                let mut all_errors: Vec<_> = parse_errors
+                    .iter()
+                    .map(|(id, msg)| {
+                        PyTuple::new(py, &[id.as_str(), msg.as_str()])
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let fetch_errors: Vec<_> = result
                     .errors
                     .iter()
                     .map(|(id, err)| {
-                        let pair = PyTuple::new(py, &[id.as_str(), &err.to_string()])?;
-                        Ok(pair)
+                        PyTuple::new(py, &[id.as_str(), &err.to_string()])
                     })
                     .collect::<PyResult<Vec<_>>>()?;
-                let errors_list = PyList::new(py, &errors)?;
+                all_errors.extend(fetch_errors);
+                let errors_list = PyList::new(py, &all_errors)?;
                 dict.set_item("errors", errors_list)?;
 
                 Ok(dict.into_any().unbind())
