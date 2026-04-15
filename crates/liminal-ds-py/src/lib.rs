@@ -15,6 +15,7 @@ use uuid::Uuid;
 use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, SystemMetadata, json_codec,
+    uri::resolve_read_target,
 };
 
 // ---------------------------------------------------------------------------
@@ -1664,14 +1665,13 @@ impl PyLiminalDS {
 
         // Validate the name eagerly so errors like VersionedUriNotAccepted
         // surface immediately instead of being deferred to __anext__.
-        if fetch_metadata {
-            drop(
-                inner
-                    .list_versions_with_metadata(&name)
-                    .map_err(map_err)?,
-            );
-        } else {
-            drop(inner.list_versions(&name).map_err(map_err)?);
+        // This only does string parsing / layer matching — no I/O.
+        let (_, effective_version) =
+            resolve_read_target(&name, None, inner.layers()).map_err(map_err)?;
+        if effective_version.is_some() {
+            return Err(map_err(LiminalDsError::VersionedUriNotAccepted {
+                uri: name.clone(),
+            }));
         }
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
