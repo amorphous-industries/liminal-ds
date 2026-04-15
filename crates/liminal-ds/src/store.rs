@@ -1644,8 +1644,8 @@ impl LiminalDS {
     }
 }
 
-/// Wrapper for the min-heap: ordered by `ListEntry` (name, version) with
-/// `Reverse` so `BinaryHeap` (a max-heap) yields the smallest first.
+/// Wrapper for the min-heap: ordered by `ListEntry` with a reversed `Ord`
+/// impl so `BinaryHeap` (a max-heap) yields the smallest entry first.
 struct HeapItem {
     entry: ListEntry,
     layer_idx: usize,
@@ -2541,5 +2541,132 @@ mod tests {
             _ => "objects/".to_string(),
         };
         assert_eq!(s3_prefix_none, "objects/");
+    }
+
+    // --- kway_merge / adjacency_dedup unit tests ---
+
+    fn make_entry(name: &str, version_secs: i64, is_deleted: bool) -> ListEntry {
+        use chrono::TimeZone;
+        let dt = chrono::Utc.timestamp_opt(version_secs, 0).unwrap();
+        ListEntry {
+            name: name.to_string(),
+            version: LdsTimestamp::from_datetime(dt),
+            is_deleted,
+            id: Uuid::new_v4(),
+        }
+    }
+
+    fn entry_stream(
+        items: Vec<(ListEntry, usize)>,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>> {
+        Box::pin(futures_util::stream::iter(
+            items.into_iter().map(Ok).collect::<Vec<_>>(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn kway_merge_single_stream() {
+        let a = make_entry("a", 1, false);
+        let b = make_entry("b", 2, false);
+        let stream = entry_stream(vec![(a.clone(), 0), (b.clone(), 0)]);
+
+        let merged: Vec<_> = kway_merge(vec![stream]).try_collect().await.unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0.name, "a");
+        assert_eq!(merged[1].0.name, "b");
+    }
+
+    #[tokio::test]
+    async fn kway_merge_interleaves_sorted() {
+        let a1 = make_entry("a", 1, false);
+        let c1 = make_entry("c", 3, false);
+        let b1 = make_entry("b", 2, false);
+        let d1 = make_entry("d", 4, false);
+
+        let s0 = entry_stream(vec![(a1.clone(), 0), (c1.clone(), 0)]);
+        let s1 = entry_stream(vec![(b1.clone(), 1), (d1.clone(), 1)]);
+
+        let merged: Vec<_> = kway_merge(vec![s0, s1]).try_collect().await.unwrap();
+        let names: Vec<&str> = merged.iter().map(|(e, _)| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn kway_merge_empty_streams() {
+        let s0: Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>> =
+            Box::pin(futures_util::stream::empty());
+        let s1 = entry_stream(vec![(make_entry("a", 1, false), 0)]);
+
+        let merged: Vec<_> = kway_merge(vec![s0, s1]).try_collect().await.unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.name, "a");
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_cross_layer_lww() {
+        // Same (name, version) in two layers — higher layer_idx wins.
+        let e0 = make_entry("x", 10, false);
+        let mut e1 = e0.clone();
+        e1.id = Uuid::new_v4(); // different entry from higher layer
+
+        let stream = entry_stream(vec![(e0.clone(), 0), (e1.clone(), 1)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, 1); // layer 1 wins
+        assert_eq!(result[0].0.id, e1.id);
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_same_layer_deletion_wins() {
+        // Same (name, version, layer) — deletion marker wins over live.
+        let live = make_entry("x", 10, false);
+        let mut deleted = live.clone();
+        deleted.is_deleted = true;
+        deleted.id = Uuid::new_v4();
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].0.is_deleted);
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_filters_deleted_when_not_included() {
+        let live = make_entry("a", 1, false);
+        let deleted = make_entry("b", 2, true);
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, false).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0.name, "a");
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_includes_deleted_when_requested() {
+        let live = make_entry("a", 1, false);
+        let deleted = make_entry("b", 2, true);
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kway_merge_then_dedup_integration() {
+        // Two layers with overlapping entries: layer 1 deletes "a".
+        let a_live = make_entry("a", 1, false);
+        let b_live = make_entry("b", 2, false);
+        let mut a_del = a_live.clone();
+        a_del.is_deleted = true;
+        a_del.id = Uuid::new_v4();
+
+        let s0 = entry_stream(vec![(a_live.clone(), 0), (b_live.clone(), 0)]);
+        let s1 = entry_stream(vec![(a_del.clone(), 1)]);
+
+        let merged = kway_merge(vec![s0, s1]);
+        let result: Vec<_> = adjacency_dedup(merged, false).try_collect().await.unwrap();
+        // "a" is deleted in layer 1 (wins), filtered out; only "b" remains.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0.name, "b");
     }
 }

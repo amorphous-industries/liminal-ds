@@ -163,6 +163,8 @@ impl Ord for ListEntry {
         self.name
             .cmp(&other.name)
             .then(self.version.cmp(&other.version))
+            .then(self.is_deleted.cmp(&other.is_deleted))
+            .then(self.id.cmp(&other.id))
     }
 }
 
