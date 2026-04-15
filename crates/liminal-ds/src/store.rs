@@ -548,23 +548,15 @@ impl LiminalDS {
     /// `list_with_metadata` / `list_versions_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
-    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
-    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
-    /// and same-layer dedup (deletion markers win).
-    ///
-    /// Memory usage is O(k) where k is the number of layers.
-    ///
-    /// Unlike [`list_versions`], this method returns the stream
-    /// directly (no `Result` wrapper) because construction cannot fail —
-    /// there is no URI validation step.
-    pub fn list(
+    /// Uninstrumented core of [`list`] — builds the merged, deduped stream
+    /// without wrapping it in a tracing guard.  Called by both `list` (which
+    /// adds its own span) and `list_with_metadata` (which instruments at
+    /// the outer level only).
+    fn list_raw(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
-        let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
-        debug!(parent: &span, "list stream created");
-
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
@@ -582,8 +574,26 @@ impl LiminalDS {
             .collect();
 
         let merged = kway_merge(layer_streams);
-        let deduped = adjacency_dedup(merged, include_deleted);
-        instrumented_list_stream(Box::pin(deduped), span, "list")
+        Box::pin(adjacency_dedup(merged, include_deleted))
+    }
+
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
+    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
+    /// and same-layer dedup (deletion markers win).
+    ///
+    /// Memory usage is O(k) where k is the number of layers.
+    ///
+    /// Unlike [`list_versions`], this method returns the stream
+    /// directly (no `Result` wrapper) because construction cannot fail —
+    /// there is no URI validation step.
+    pub fn list(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list stream created");
+        instrumented_list_stream(self.list_raw(prefix, include_deleted), span, "list")
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
@@ -600,7 +610,7 @@ impl LiminalDS {
         let span = tracing::debug_span!("list_with_metadata", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_with_metadata stream created");
 
-        let entry_stream = self.list(prefix, include_deleted);
+        let entry_stream = self.list_raw(prefix, include_deleted);
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
@@ -617,10 +627,9 @@ impl LiminalDS {
         instrumented_list_stream(inner, span, "list_with_metadata")
     }
 
-    /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
-    /// of a single item, sorted by version (oldest first), with cross-layer
-    /// dedup applied. Deletion markers are always included.
-    pub fn list_versions(
+    /// Uninstrumented core of [`list_versions`] — resolves the name, builds
+    /// the merged/deduped stream, but does not wrap it in a tracing guard.
+    fn list_versions_raw(
         &self,
         name: &str,
     ) -> Result<
@@ -634,9 +643,6 @@ impl LiminalDS {
             });
         }
         let name = resolved_name;
-
-        let span = tracing::debug_span!("list_versions", %name);
-        debug!(parent: &span, "list_versions stream created");
         let prefix = objects_prefix(&name);
 
         let layer_streams: Vec<_> = self
@@ -668,7 +674,22 @@ impl LiminalDS {
         let merged = kway_merge(layer_streams);
         // list_versions always includes deletions
         let deduped = adjacency_dedup(merged, true);
-        Ok(instrumented_list_stream(Box::pin(deduped), span, "list_versions"))
+        Ok(Box::pin(deduped))
+    }
+
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
+    /// of a single item, sorted by version (oldest first), with cross-layer
+    /// dedup applied. Deletion markers are always included.
+    pub fn list_versions(
+        &self,
+        name: &str,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
+        LiminalDsError,
+    > {
+        let span = tracing::debug_span!("list_versions", %name);
+        debug!(parent: &span, "list_versions stream created");
+        Ok(instrumented_list_stream(self.list_versions_raw(name)?, span, "list_versions"))
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
@@ -685,10 +706,10 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let entry_stream = self.list_versions(name)?;
-
         let span = tracing::debug_span!("list_versions_with_metadata", %name);
         debug!(parent: &span, "list_versions_with_metadata stream created");
+
+        let entry_stream = self.list_versions_raw(name)?;
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
