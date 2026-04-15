@@ -30,8 +30,8 @@ Items are identified by a **name** (a string, which may contain `/` and `.` for 
 
 Every write to the store creates three S3 objects in order:
 
-1. **Data blob** — the raw payload, at `data/{uuid}`.
-2. **Metadata blob** — the JSON metadata document, at `metadata/{uuid}`.
+1. **Data blob** — the raw payload, at `data/{UUID_HEX}`.
+2. **Metadata blob** — the JSON metadata document, at `metadata/{UUID_HEX}`.
 3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}.{uuid}`.
 
 If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
@@ -74,7 +74,7 @@ The `metadata/` prefix stores the JSON metadata document for each item version.
 
 | Key pattern | Description |
 |---|---|
-| `metadata/{uuid}` | JSON metadata document for the item version with this UUID. Written during `put()` before the `objects/` commit point. |
+| `metadata/{UUID_HEX}` | JSON metadata document for the item version with this UUID. Written during `put()` before the `objects/` commit point. |
 
 The metadata document contains all fields described in [Metadata Document Format](#metadata-document-format) — name, version, size, content type, user metadata, etc.
 
@@ -88,7 +88,7 @@ metadata/550e8400e29b41d4a716446655440000
 
 | Key pattern | Description |
 |---|---|
-| `data/{uuid}` | Raw data payload for one item version. `{uuid}` is a UUIDv4 generated at write time. |
+| `data/{UUID_HEX}` | Raw data payload for one item version. `{UUID_HEX}` is a 32-char hyphen-free hex UUIDv4 generated at write time. |
 
 The UUID's uniform distribution across the key space ensures objects are evenly spread, enabling efficient parallelisation of bulk operations (e.g. garbage collection, export) by range-partitioning the UUID space.
 
@@ -122,7 +122,7 @@ Because all components are fixed-width and ordered from most to least significan
 
 ## Metadata Document Format
 
-Each item version has a JSON metadata document stored at `metadata/{uuid}` with the following fields:
+Each item version has a JSON metadata document stored at `metadata/{UUID_HEX}` with the following fields:
 
 | Field | Type | Description |
 |---|---|---|
@@ -245,17 +245,17 @@ let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 
 // Lightweight listing — returns a Stream of (ListEntry, layer_idx).
 // No per-item S3 GetObject calls beyond ListObjectsV2 pagination.
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 let items: Vec<_> = store.list(Some("sensors"), false).try_collect().await?;
 // Or iterate lazily:
-let mut stream = store.list_versions("config/settings").await?;
+let mut stream = store.list_versions("config/settings")?;
 while let Some((entry, layer_idx)) = stream.try_next().await? {
     println!("{} v{}", entry.name, entry.version);
 }
 
 // Full metadata listing — fetches SystemMetadata per item (id, size, content_type, etc.)
 let items: Vec<_> = store.list_with_metadata(Some("sensors"), false).try_collect().await?;
-let versions: Vec<_> = store.list_versions_with_metadata("config/settings").await?.try_collect().await?;
+let versions: Vec<_> = store.list_versions_with_metadata("config/settings")?.try_collect().await?;
 
 // By-ID access — retrieve data or metadata using the UUID directly.
 let (data, meta, _) = store.get_by_id(&uuid).await?;
@@ -275,7 +275,7 @@ let result = store.batch_delete(&["item1", "item2"], &["prefix/"], None).await;
 let result = store.batch_delete_by_id(&[uuid1, uuid2], None).await;
 
 // Lineage — trace data provenance across stores via user_metadata references.
-let lineage = LiminalDS::get_lineage(&[&store], "item", None, None, false, None).await?;
+let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
@@ -350,8 +350,8 @@ async def main():
 
     # Batch operations — returns a list of (result) or Exception per slot, in input order.
     results = await store.batch_get(["lds://mybucket/myapp/store/item1", "lds://mybucket/myapp/store/item2"])
-    results = await store.batch_get_feather([("embeddings/v1", None)])
-    results = await store.batch_get_raw([("item1", None), ("item2", None)])
+    results = await store.batch_get_feather(["embeddings/v1"])
+    results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
     results = await store.batch_get_by_id(["550e8400-e29b-41d4-a716-446655440000"])
     results = await store.batch_get_metadata_by_id(["550e8400-e29b-41d4-a716-446655440000"])
