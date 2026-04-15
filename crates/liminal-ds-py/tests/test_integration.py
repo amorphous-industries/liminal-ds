@@ -982,7 +982,7 @@ class TestLineage:
         assert child["uri"] in graph2
 
     async def test_get_lineage_rejects_zero_concurrency(self, store):
-        with pytest.raises(ValueError, match="Invalid parameter 'concurrency'"):
+        with pytest.raises(ValueError, match="concurrency.*must be >= 1"):
             await get_lineage([store], "any/item", concurrency=0)
 
 
