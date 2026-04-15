@@ -389,6 +389,15 @@ jobs:
         if: matrix.deleter-only == true
         run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
 
+      - name: Smoke test wheel
+        run: |
+          pip install target/wheels/*.whl
+          if [ "${{ matrix.deleter-only }}" = "true" ]; then
+            python -c "import liminal_ds_deleter; print(liminal_ds_deleter.__version__)"
+          else
+            python -c "import liminal_ds; print(liminal_ds.__version__)"
+          fi
+
       - name: Publish prerelease to CodeArtifact
         run: |
           aws codeartifact login --tool twine \
