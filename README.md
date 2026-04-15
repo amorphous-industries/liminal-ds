@@ -7,6 +7,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 - [Concepts](#concepts)
 - [S3 Object Schema](#s3-object-schema)
   - [`objects/` prefix](#objects-prefix)
+  - [`metadata/` prefix](#metadata-prefix)
   - [`data/` prefix](#data-prefix)
 
 - [LDS Timestamp Format](#lds-timestamp-format)
@@ -15,6 +16,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 - [API](#api)
   - [Rust](#rust)
   - [Python](#python)
+  - [Method Reference](#method-reference)
   - [Hard Deletion (`liminal-ds-deleter`)](#hard-deletion-liminal-ds-deleter)
 - [Development](#development)
 
@@ -26,12 +28,13 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All k
 
 Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
 
-Every write to the store creates two S3 objects in order:
+Every write to the store creates three S3 objects in order:
 
 1. **Data blob** — the raw payload, at `data/{uuid}`.
-2. **Object index key** — the commit point, at `objects/{name}.{version}.{uuid}`.
+2. **Metadata blob** — the JSON metadata document, at `metadata/{uuid}`.
+3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}.{uuid}`.
 
-If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` objects can be cleaned up by a garbage collection process.
+If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
 
 ---
 
@@ -45,8 +48,8 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 | Key pattern | Description |
 |---|---|
-| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}` | A live item version. The object body is the JSON metadata document for that version. `{UUID_HEX}` is the 32-char hyphen-free hex UUID. |
-| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}.DELETED` | A deletion marker. The object body is empty. `{UUID_HEX}` is `00000000000000000000000000000000` (nil UUID). |
+| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}` | A live item version. The object body is empty (0-size commit point). `{UUID_HEX}` is the 32-char hyphen-free hex UUID. The metadata document lives at `metadata/{UUID_HEX}`. |
+| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}.DELETED` | A deletion marker. The object body is empty. `{UUID_HEX}` is the UUID of the version being deleted (reused from the original write). |
 
 **Key design details:**
 
@@ -61,8 +64,24 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 ```
 objects/sensors/temperature/station42.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000
-objects/sensors/temperature/station42.LDS20260308.120000.000000Z.00000000000000000000000000000000.DELETED
+objects/sensors/temperature/station42.LDS20260308.120000.000000Z.550e8400e29b41d4a716446655440000.DELETED
 objects/models/v1.LDS20260301.000000.000001Z.a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6
+```
+
+### `metadata/` prefix
+
+The `metadata/` prefix stores the JSON metadata document for each item version.
+
+| Key pattern | Description |
+|---|---|
+| `metadata/{uuid}` | JSON metadata document for the item version with this UUID. Written during `put()` before the `objects/` commit point. |
+
+The metadata document contains all fields described in [Metadata Document Format](#metadata-document-format) — name, version, size, content type, user metadata, etc.
+
+**Example key:**
+
+```
+metadata/550e8400e29b41d4a716446655440000
 ```
 
 ### `data/` prefix
@@ -103,7 +122,7 @@ Because all components are fixed-width and ordered from most to least significan
 
 ## Metadata Document Format
 
-Each item version stored in `objects/` is a JSON document with the following fields:
+Each item version has a JSON metadata document stored at `metadata/{uuid}` with the following fields:
 
 | Field | Type | Description |
 |---|---|---|
@@ -224,16 +243,39 @@ let meta = store.put(
 
 let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 
-// Lightweight listing — returns (ListEntry, layer_idx) with name, version, is_deleted.
+// Lightweight listing — returns a Stream of (ListEntry, layer_idx).
 // No per-item S3 GetObject calls beyond ListObjectsV2 pagination.
-let items = store.list(Some("sensors"), false).await?;
-let versions = store.list_versions("config/settings").await?;
+use futures::TryStreamExt;
+let items: Vec<_> = store.list(Some("sensors"), false).try_collect().await?;
+// Or iterate lazily:
+let mut stream = store.list_versions("config/settings").await?;
+while let Some((entry, layer_idx)) = stream.try_next().await? {
+    println!("{} v{}", entry.name, entry.version);
+}
 
 // Full metadata listing — fetches SystemMetadata per item (id, size, content_type, etc.)
-let items = store.list_with_metadata(Some("sensors"), false).await?;
-let versions = store.list_versions_with_metadata("config/settings").await?;
+let items: Vec<_> = store.list_with_metadata(Some("sensors"), false).try_collect().await?;
+let versions: Vec<_> = store.list_versions_with_metadata("config/settings").await?.try_collect().await?;
+
+// By-ID access — retrieve data or metadata using the UUID directly.
+let (data, meta, _) = store.get_by_id(&uuid).await?;
+let (meta, _) = store.get_metadata("config/settings", None).await?;
+let (meta, _) = store.get_metadata_by_id(&uuid).await?;
+
+// Batch operations — returns Vec<Result<...>> in input order.
+let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).await;
+let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
+let results = store.batch_get_metadata(&[("item1", None)], None).await;
+let results = store.batch_get_by_id(&[uuid1, uuid2], None).await;
+let results = store.batch_get_metadata_by_id(&[uuid1], None).await;
 
 store.delete("sensors/temperature/station42").await?;
+store.delete_by_id(&uuid).await?;
+let result = store.batch_delete(&["item1", "item2"], &["prefix/"], None).await;
+let result = store.batch_delete_by_id(&[uuid1, uuid2], None).await;
+
+// Lineage — trace data provenance across stores via user_metadata references.
+let lineage = LiminalDS::get_lineage(&[&store], "item", None, None, false, None).await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
@@ -286,15 +328,42 @@ async def main():
         user_metadata={"source": "iot"},
     )
     data, meta = await store.get("sensors/temperature/station42")  # data is dict
-    # Lightweight listing — returns dicts with name, version, is_deleted, uri.
-    items = await store.list(prefix="sensors")
-    versions = await store.list_versions("config/settings")
+
+    # Lightweight listing — returns an async iterator of dicts with name, version, is_deleted, uri.
+    async for item in store.list(prefix="sensors"):
+        print(item["name"], item["version"])
+
+    async for version in store.list_versions("config/settings"):
+        print(version["version"], version["is_deleted"])
 
     # Full metadata listing — adds id, size, content_type, written_at, user_metadata.
-    items = await store.list(prefix="sensors", fetch_metadata=True)
-    versions = await store.list_versions("config/settings", fetch_metadata=True)
+    async for item in store.list(prefix="sensors", fetch_metadata=True):
+        print(item["name"], item["size"], item["content_type"])
+
+    async for version in store.list_versions("config/settings", fetch_metadata=True):
+        print(version["version"], version["written_at"])
+
+    # By-ID access — retrieve data or metadata using the UUID directly.
+    data, meta = await store.get_by_id("550e8400-e29b-41d4-a716-446655440000")
+    meta = await store.get_metadata("lds://mybucket/myapp/store/config/settings")
+    meta = await store.get_metadata_by_id("550e8400-e29b-41d4-a716-446655440000")
+
+    # Batch operations — returns a list of (result) or Exception per slot, in input order.
+    results = await store.batch_get(["lds://mybucket/myapp/store/item1", "lds://mybucket/myapp/store/item2"])
+    results = await store.batch_get_feather([("embeddings/v1", None)])
+    results = await store.batch_get_raw([("item1", None), ("item2", None)])
+    results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
+    results = await store.batch_get_by_id(["550e8400-e29b-41d4-a716-446655440000"])
+    results = await store.batch_get_metadata_by_id(["550e8400-e29b-41d4-a716-446655440000"])
 
     await store.delete("sensors/temperature/station42")
+    await store.delete_by_id("550e8400-e29b-41d4-a716-446655440000")
+    result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
+    result = await store.batch_delete_by_id(["550e8400-e29b-41d4-a716-446655440000"])
+
+    # Lineage — trace data provenance across stores via user_metadata references.
+    from liminal_ds import get_lineage
+    lineage = await get_lineage([store], "item")
 
     # All methods accept lds:// URIs in addition to bare item names.
     meta = await store.put_json("lds://mybucket/myapp/store/config/settings", {"key": "value"})
@@ -307,6 +376,42 @@ asyncio.run(main())
 ```
 
 All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+
+### Method Reference
+
+The table below lists all methods available on `LiminalDS`. Rust and Python APIs mirror each other unless noted.
+
+| Category | Method | Description |
+|---|---|---|
+| **Write** | `put` | Write raw data with explicit content type |
+| | `put_json` | Write JSON (auto-serializes) |
+| | `put_feather` | Write Arrow RecordBatch as Feather v2 |
+| | `put_dataframe` | Write pandas DataFrame as Feather v2 (Python only) |
+| **Read** | `get` | Read data (auto-deserializes by content type) |
+| | `get_json` | Read JSON (auto-deserializes) |
+| | `get_feather` | Read Feather as RecordBatch |
+| | `get_dataframe` | Read Feather as pandas DataFrame (Python only) |
+| | `get_metadata` | Read metadata without fetching the data payload |
+| **Read by ID** | `get_by_id` | Read data by UUID |
+| | `get_json_by_id` | Read JSON by UUID |
+| | `get_feather_by_id` | Read Feather by UUID |
+| | `get_metadata_by_id` | Read metadata by UUID |
+| **Batch read** | `batch_get` | Batch read with auto-deserialization (Python only) |
+| | `batch_get_raw` | Batch read raw bytes |
+| | `batch_get_json` | Batch read JSON (Python only) |
+| | `batch_get_feather` | Batch read Feather |
+| | `batch_get_metadata` | Batch read metadata |
+| | `batch_get_by_id` | Batch read by UUID |
+| | `batch_get_metadata_by_id` | Batch read metadata by UUID |
+| **List** | `list` | List latest version of each item (Stream in Rust, AsyncIterator in Python) |
+| | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
+| | `list_versions` | List all versions of a single item (Stream/AsyncIterator) |
+| | `list_versions_with_metadata` | List versions with full metadata (Rust only; use `fetch_metadata=True` in Python) |
+| **Delete** | `delete` | Write a deletion marker |
+| | `delete_by_id` | Write a deletion marker by UUID |
+| | `batch_delete` | Batch delete by names and/or prefixes |
+| | `batch_delete_by_id` | Batch delete by UUIDs |
+| **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
 ### Hard Deletion (`liminal-ds-deleter`)
 
@@ -335,7 +440,7 @@ print(result.total_s3_keys_deleted)  # number of S3 keys removed
 print(result.items)                  # per-item details
 ```
 
-`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `data/`) via boto3. Partial failures are reported in `result.failed_keys`.
+`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `metadata/`, `data/`) via boto3. Partial failures are reported in `result.failed_keys`.
 
 ---
 
