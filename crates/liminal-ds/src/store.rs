@@ -7,8 +7,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
 use async_stream::stream;
-use futures_util::{TryStreamExt, stream::{self, StreamExt}};
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use std::pin::Pin;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
@@ -255,7 +254,7 @@ impl LiminalDS {
                 let bucket = bucket.to_string();
                 layers_scanned += 1;
 
-                let parsed_keys: Vec<ParsedObjectKey> = self.list_objects_prefix(layer, &version_prefix).try_collect().await?;
+                let parsed_keys = self.list_objects_prefix(layer, &version_prefix).try_collect::<Vec<_>>().await?;
                 // Find the Version key matching our exact version (skip deletions).
                 // If multiple concrete keys exist for the same logical
                 // version, select deterministically by choosing the maximum
@@ -395,16 +394,16 @@ impl LiminalDS {
         layer: &Layer,
         prefix: &str,
     ) -> Pin<Box<dyn Stream<Item = Result<ParsedObjectKey, LiminalDsError>> + Send + '_>> {
-        let bp = match layer.bucket_and_prefix() {
+        let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
             Some(bp) => bp,
             None => return Box::pin(stream::empty()),
         };
-        let bucket = bp.0.to_string();
-        let key_prefix = bp.1.to_string();
+        let bucket = bucket_ref.to_string();
+        let key_prefix = key_prefix_ref.to_string();
         let full_prefix = layer.full_key(prefix);
+        let key_prefix_slash = format!("{key_prefix}/");
 
         Box::pin(stream! {
-            let key_prefix_slash = format!("{key_prefix}/");
             let mut continuation_token: Option<String> = None;
             let mut total_keys: usize = 0;
             debug!(%bucket, %full_prefix, "list_objects_prefix started");
