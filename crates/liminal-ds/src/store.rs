@@ -787,157 +787,6 @@ impl LiminalDS {
 
     /// Fetch metadata for a single item by UUID without knowing its name.
     ///
-    /// Scans layers last-to-first for `metadata/{id}`, returning the first
-    /// hit. After finding metadata, checks whether a deletion marker
-    /// (`objects/{name}.{version}.{id}.DELETED`) exists on any layer — if
-    /// so, returns `ItemNotFound`.
-    ///
-    /// Returns `(SystemMetadata, layer_idx)`.
-    #[instrument(level = "debug", skip(self), fields(%id))]
-    pub async fn get_metadata_by_id(
-        &self,
-        id: &Uuid,
-    ) -> Result<(SystemMetadata, usize), LiminalDsError> {
-        let t = Instant::now();
-        let meta_key = metadata_key(id);
-        let id_str = id.to_string();
-
-        for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
-            let (bucket, _) = match layer.bucket_and_prefix() {
-                Some(bp) => bp,
-                None => continue,
-            };
-            let bucket = bucket.to_string();
-            let full_key = layer.full_key(&meta_key);
-            match self.get_object_bytes(&bucket, &full_key, &id_str).await {
-                Ok(metadata_bytes) => {
-                    let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
-
-                    // Check whether this version has been logically deleted.
-                    let del_key = deletion_key(&metadata.name, &metadata.version, id);
-                    if self.object_exists_any_layer(&del_key).await? {
-                        debug!(%id, name = %metadata.name, "item is logically deleted");
-                        return Err(LiminalDsError::ItemNotFound { name: id_str });
-                    }
-
-                    debug!(elapsed_ms = t.elapsed().as_millis() as u64, layer_idx, "get_metadata_by_id succeeded");
-                    return Ok((metadata, layer_idx));
-                }
-                Err(LiminalDsError::ItemNotFound { .. }) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err(LiminalDsError::ItemNotFound { name: id_str })
-    }
-
-    /// Returns `true` if an object with the given relative key exists on any layer.
-    async fn object_exists_any_layer(&self, relative_key: &str) -> Result<bool, LiminalDsError> {
-        for layer in self.layers.iter().rev() {
-            let (bucket, _) = match layer.bucket_and_prefix() {
-                Some(bp) => bp,
-                None => continue,
-            };
-            let full_key = layer.full_key(relative_key);
-            match self.client.head_object().bucket(bucket).key(full_key).send().await {
-                Ok(_) => return Ok(true),
-                Err(e) => {
-                    use aws_sdk_s3::error::SdkError;
-                    use aws_sdk_s3::operation::head_object::HeadObjectError;
-                    match &e {
-                        SdkError::ServiceError(se)
-                            if matches!(se.err(), HeadObjectError::NotFound(_)) =>
-                        {
-                            continue;
-                        }
-                        _ => return Err(LiminalDsError::S3(e.to_string())),
-                    }
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Retrieve an item by UUID.
-    ///
-    /// Calls [`get_metadata_by_id`], then fetches `data/{id}` from the same
-    /// layer. Returns the raw data bytes, metadata, and layer index.
-    #[instrument(level = "debug", skip(self), fields(%id))]
-    pub async fn get_by_id(
-        &self,
-        id: &Uuid,
-    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
-        let get_start = Instant::now();
-
-        let (meta, layer_idx) = self.get_metadata_by_id(id).await?;
-
-        let layer = &self.layers[layer_idx];
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        let bucket = bucket.to_string();
-        let t = Instant::now();
-        let data = self
-            .get_object_bytes(&bucket, &layer.full_key(&data_key(id)), &meta.name)
-            .await?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
-
-        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get_by_id succeeded");
-        Ok((data, meta, layer_idx))
-    }
-
-    /// Retrieve an item by UUID as an Arrow RecordBatch.
-    ///
-    /// Calls [`get_by_id`], validates the content type is Feather, and decodes.
-    #[instrument(level = "debug", skip(self), fields(%id))]
-    pub async fn get_feather_by_id(
-        &self,
-        id: &Uuid,
-    ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
-        let get_start = Instant::now();
-        let (data, meta, layer_idx) = self.get_by_id(id).await?;
-        match &meta.content_type {
-            ContentType::Feather { .. } => {}
-            other => {
-                return Err(LiminalDsError::UnsupportedContentType {
-                    content_type: format!("expected feather, got {:?}", other),
-                })
-            }
-        }
-        let t = Instant::now();
-        let batch = feather_codec::decode(&data)?;
-        debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather decode");
-        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, "get_feather_by_id succeeded");
-        Ok((batch, meta, layer_idx))
-    }
-
-    /// Retrieve an item by UUID as a JSON value.
-    ///
-    /// Calls [`get_by_id`], validates the content type is JSON, decompresses,
-    /// and deserializes.
-    #[instrument(level = "debug", skip(self), fields(%id))]
-    pub async fn get_json_by_id(
-        &self,
-        id: &Uuid,
-    ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
-        let get_start = Instant::now();
-        let (data, meta, layer_idx) = self.get_by_id(id).await?;
-        let compression = match &meta.content_type {
-            ContentType::Json { compression } => *compression,
-            other => {
-                return Err(LiminalDsError::UnsupportedContentType {
-                    content_type: format!("expected json, got {:?}", other),
-                })
-            }
-        };
-        let t = Instant::now();
-        let decompressed = json_codec::decompress(data, compression)?;
-        let value: serde_json::Value = serde_json::from_slice(&decompressed)?;
-        debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
-        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, "get_json_by_id succeeded");
-        Ok((value, meta, layer_idx))
-    }
-
     /// Resolve the latest version key for an item across all layers using LWW.
     ///
     /// Returns `Some((version, id))` for the winning entry (whether live or
@@ -980,8 +829,7 @@ impl LiminalDS {
 
     /// Write a deletion marker for `(name, version, id)` to the write layer.
     ///
-    /// This is the shared implementation used by [`delete`], [`delete_by_id`],
-    /// and [`batch_delete`].
+    /// This is the shared implementation used by [`delete`] and [`batch_delete`].
     async fn write_deletion_marker(
         &self,
         name: &str,
@@ -1057,81 +905,6 @@ impl LiminalDS {
     }
 
     /// Delete a specific version by UUID.
-    ///
-    /// Reads `metadata/{id}` to recover the item name and version, then
-    /// writes a deletion marker using the same `(version, id)`. Returns
-    /// `ItemNotFound` if `metadata/{id}` does not exist.
-    #[instrument(level = "debug", skip(self), fields(%id))]
-    pub async fn delete_by_id(&self, id: &Uuid) -> Result<(), LiminalDsError> {
-        let t = Instant::now();
-
-        let (meta, _layer_idx) = self.get_metadata_by_id(id).await?;
-
-        self.write_deletion_marker(&meta.name, &meta.version, id).await?;
-
-        info!(name = %meta.name, %id, total_ms = t.elapsed().as_millis() as u64, "delete_by_id succeeded");
-        Ok(())
-    }
-
-    /// Delete multiple items by UUID concurrently.
-    ///
-    /// Each UUID is resolved via [`delete_by_id`]. Returns a
-    /// [`BatchDeleteResult`] with the same semantics as [`batch_delete`]:
-    /// successes and errors are collected separately.
-    ///
-    /// `concurrency` caps the number of in-flight operations. Defaults to 16.
-    #[instrument(level = "debug", skip(self, ids), fields(id_count = ids.len(), concurrency))]
-    pub async fn batch_delete_by_id(
-        &self,
-        ids: &[Uuid],
-        concurrency: Option<usize>,
-    ) -> BatchDeleteResult {
-        let t = Instant::now();
-        let concurrency = concurrency.unwrap_or(16);
-        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
-
-        let mut result = BatchDeleteResult {
-            deleted: Vec::new(),
-            errors: Vec::new(),
-        };
-
-        if ids.is_empty() {
-            return result;
-        }
-
-        let store = self.clone();
-        let delete_results: Vec<(String, Result<(), LiminalDsError>)> =
-            stream::iter(ids.iter().copied())
-                .map(|id| {
-                    let store = store.clone();
-                    async move {
-                        let id_str = id.to_string();
-                        let res = store.delete_by_id(&id).await;
-                        (id_str, res)
-                    }
-                })
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
-
-        for (id_str, res) in delete_results {
-            match res {
-                Ok(()) => result.deleted.push(id_str),
-                Err(e) => result.errors.push((id_str, e)),
-            }
-        }
-
-        result.deleted.sort();
-        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
-        info!(
-            deleted = result.deleted.len(),
-            errors = result.errors.len(),
-            total_ms = t.elapsed().as_millis() as u64,
-            "batch_delete_by_id completed",
-        );
-        result
-    }
-
     /// Logically delete multiple items by name and/or prefix.
     ///
     /// For each entry in `names`, the latest version is resolved and a deletion
@@ -1373,58 +1146,6 @@ impl LiminalDS {
         out
     }
 
-    /// Fetch metadata for multiple items by UUID concurrently.
-    ///
-    /// Analogous to [`batch_get_metadata`] but uses direct `metadata/{id}`
-    /// lookups instead of name+version listing. Results are returned in the
-    /// same order as the input slice.
-    ///
-    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64 — `get_metadata_by_id` is I/O-bound (S3 GET), so a value far above
-    /// the CPU core count is appropriate. Must be >= 1.
-    #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
-    pub async fn batch_get_metadata_by_id(
-        &self,
-        ids: &[Uuid],
-        concurrency: Option<usize>,
-    ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
-        let t = Instant::now();
-        let concurrency = concurrency.unwrap_or(64);
-        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
-
-        if ids.is_empty() {
-            return vec![];
-        }
-
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let store = Arc::new(self.clone());
-
-        let mut handles = Vec::with_capacity(ids.len());
-        for id in ids.iter() {
-            let sem = semaphore.clone();
-            let store = store.clone();
-            let id = *id;
-
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .expect("batch_get_metadata_by_id semaphore closed unexpectedly");
-                store.get_metadata_by_id(&id).await
-            }));
-        }
-
-        let mut out = Vec::with_capacity(ids.len());
-        for handle in handles {
-            out.push(match handle.await {
-                Ok(result) => result,
-                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
-            });
-        }
-        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata_by_id succeeded");
-        out
-    }
-
     /// Fetch Feather RecordBatches for multiple items concurrently.
     ///
     /// Each element of `items` is `(name, version)`. Results are returned in
@@ -1480,56 +1201,6 @@ impl LiminalDS {
             });
         }
         info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
-        out
-    }
-
-    /// Retrieve multiple items by UUID concurrently.
-    ///
-    /// Results are returned in the same order as the input slice. One failed
-    /// item does not abort the batch — its slot holds an `Err`.
-    ///
-    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64. Panics if `concurrency` is `Some(0)`.
-    #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
-    pub async fn batch_get_by_id(
-        &self,
-        ids: &[Uuid],
-        concurrency: Option<usize>,
-    ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
-        let t = Instant::now();
-        let concurrency = concurrency.unwrap_or(64);
-        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
-
-        if ids.is_empty() {
-            return vec![];
-        }
-
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let store = Arc::new(self.clone());
-
-        let mut handles = Vec::with_capacity(ids.len());
-        for id in ids.iter() {
-            let sem = semaphore.clone();
-            let store = store.clone();
-            let id = *id;
-
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .expect("batch_get_by_id semaphore closed unexpectedly");
-                store.get_by_id(&id).await
-            }));
-        }
-
-        let mut out = Vec::with_capacity(ids.len());
-        for handle in handles {
-            out.push(match handle.await {
-                Ok(result) => result,
-                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
-            });
-        }
-        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_by_id succeeded");
         out
     }
 
@@ -1842,13 +1513,12 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
 /// Resolve a URI against multiple stores via [`LdsUri::resolve_best`],
 /// returning the best match (longest prefix).
 ///
-/// Returns `(store_idx, name, version, id)` on success, or `Err` if the URI
-/// cannot be parsed, is not absolute, or no store matches. The `id` is
-/// extracted from the URI's `id` query parameter when present.
+/// Returns `(store_idx, name, version)` on success, or `Err` if the URI
+/// cannot be parsed, is not absolute, or no store matches.
 fn resolve_uri_multi_store(
     uri: &str,
     stores: &[&LiminalDS],
-) -> Result<(usize, String, Option<LdsTimestamp>, Option<Uuid>), LiminalDsError> {
+) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
     let parsed = LdsUri::parse(uri)?;
     if !parsed.is_absolute() {
         return Err(LiminalDsError::ReadLayerMismatch {
@@ -1856,7 +1526,6 @@ fn resolve_uri_multi_store(
         });
     }
 
-    let id = parsed.id;
     let mut best: Option<(usize, usize, String, Option<LdsTimestamp>)> = None; // (prefix_len, store_idx, name, version)
 
     for (store_idx, store) in stores.iter().enumerate() {
@@ -1868,7 +1537,7 @@ fn resolve_uri_multi_store(
         }
     }
 
-    best.map(|(_, store_idx, name, version)| (store_idx, name, version, id))
+    best.map(|(_, store_idx, name, version)| (store_idx, name, version))
         .ok_or_else(|| LiminalDsError::ReadLayerMismatch {
             uri: uri.to_string(),
         })
@@ -1913,7 +1582,7 @@ async fn resolve_seed(
 
     if parsed.is_absolute() {
         // Absolute URI path — use existing longest-prefix resolution.
-        let (store_idx, name, uri_version, _id) = resolve_uri_multi_store(input, stores)?;
+        let (store_idx, name, uri_version) = resolve_uri_multi_store(input, stores)?;
         // Check for conflicting versions.
         if uri_version.is_some() && version.is_some() {
             return Err(LiminalDsError::ConflictingVersion {
@@ -2029,7 +1698,7 @@ pub async fn get_lineage(
         .layer(seed_layer_idx)
         .expect("layer_idx from get_metadata must be valid");
     let seed_canonical =
-        LdsUri::absolute(seed_layer, &seed_meta.name, &seed_meta.version, Some(seed_meta.id)).to_string();
+        LdsUri::absolute(seed_layer, &seed_meta.name, &seed_meta.version).to_string();
 
     let parents = extract_parents(&seed_meta);
     let mut graph: HashMap<String, LineageNode> = HashMap::new();
@@ -2049,10 +1718,8 @@ pub async fn get_lineage(
     // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
     // so cycles in metadata (A→B→A) terminate without infinite loops.
     //
-    // Alias map: parent URIs from metadata may lack `id`, but graph nodes are
-    // keyed by canonical URIs (which always include `id`). The alias map
-    // tracks original_uri → canonical_uri so we can correctly detect visited
-    // nodes and back-fill children edges.
+    // Alias map: tracks original_uri → canonical_uri so we can correctly
+    // detect visited nodes and back-fill children edges.
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut frontier: Vec<String> = parents;
     let mut current_depth: usize = 0;
@@ -2064,10 +1731,7 @@ pub async fn get_lineage(
             }
         }
 
-        // Resolve all unvisited parent URIs and partition into two groups:
-        //   - id_by_store: URIs with an `id` query param → fast-path via batch_get_metadata_by_id
-        //   - name_by_store: URIs without `id` → existing listing path via batch_get_metadata
-        let mut id_by_store: HashMap<usize, Vec<(String, Uuid)>> = HashMap::new();
+        // Resolve all unvisited parent URIs, grouped by store.
         let mut name_by_store: HashMap<usize, Vec<(String, String, Option<LdsTimestamp>)>> =
             HashMap::new();
 
@@ -2075,42 +1739,19 @@ pub async fn get_lineage(
             if graph.contains_key(parent_uri) || aliases.contains_key(parent_uri) {
                 continue;
             }
-            let (si, name, version, id) = resolve_uri_multi_store(parent_uri, stores)?;
-            if let Some(uuid) = id {
-                id_by_store
-                    .entry(si)
-                    .or_default()
-                    .push((parent_uri.clone(), uuid));
-            } else {
-                name_by_store
-                    .entry(si)
-                    .or_default()
-                    .push((parent_uri.clone(), name, version));
-            }
+            let (si, name, version) = resolve_uri_multi_store(parent_uri, stores)?;
+            name_by_store
+                .entry(si)
+                .or_default()
+                .push((parent_uri.clone(), name, version));
         }
 
-        // Build futures for both paths and run them all concurrently.
+        // Build futures per store and run them all concurrently.
         // Each future returns Vec<(uri_string, store_idx, Result<(SystemMetadata, usize)>)>.
         type FetchResult = Vec<(String, usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
         let mut fetch_futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = FetchResult> + Send + '_>>> =
             Vec::new();
 
-        // Fast-path: batch_get_metadata_by_id per store.
-        for (&si, items) in &id_by_store {
-            let uuids: Vec<Uuid> = items.iter().map(|(_, uuid)| *uuid).collect();
-            let uri_strings: Vec<String> = items.iter().map(|(uri, _)| uri.clone()).collect();
-            let store = stores[si];
-            fetch_futures.push(Box::pin(async move {
-                let results = store.batch_get_metadata_by_id(&uuids, concurrency).await;
-                uri_strings
-                    .into_iter()
-                    .zip(results)
-                    .map(|(uri, r)| (uri, si, r))
-                    .collect()
-            }));
-        }
-
-        // Name-path: batch_get_metadata per store.
         for (&si, items) in &name_by_store {
             let batch_items_owned: Vec<(String, Option<LdsTimestamp>)> = items
                 .iter()
@@ -2154,7 +1795,7 @@ pub async fn get_lineage(
                     .layer(layer_idx)
                     .expect("layer_idx from batch_get_metadata must be valid");
                 let canonical_uri =
-                    LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id)).to_string();
+                    LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
 
                 // Record alias if the original URI differs from canonical.
                 if parent_uri != canonical_uri {
