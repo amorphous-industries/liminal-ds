@@ -26,10 +26,10 @@ crates/
 
 ## Key Concepts
 
-- **S3 layout**: `objects/` (0-size index/commit point), `metadata/{uuid}` (JSON metadata), `data/{uuid}` (payload). Arrow schemas are embedded in the Feather v2 file footer — no `schemas/` prefix.
+- **S3 layout**: `objects/` (0-size index/commit point), `metadata/{uuid_hex}` (JSON metadata), `data/{uuid_hex}` (payload). Arrow schemas are embedded in the Feather v2 file footer — no `schemas/` prefix.
 - **LDS timestamps**: `LDS20260307.191028.123456Z` — fixed-width, lexicographically sortable, microsecond-precision UTC
 - **Item names** may contain `/` and `.` but must NOT contain `.LDS` (that pattern separates name from version)
-- **Deletion markers**: `objects/{name}.{version}.{uuid}.DELETED` — sorts after live versions lexicographically
+- **Deletion markers**: `objects/{name}.{version}.{uuid_hex}.DELETED` (typically all zeros) — sorts after live versions lexicographically
 - **Layering**: Multiple S3 roots merged via last-writer-wins by LDS timestamp. Writes go to last layer.
 - **Write order**: data → metadata → objects key (objects key is the atomic commit point)
 

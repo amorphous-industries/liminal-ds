@@ -114,8 +114,8 @@ async def _bulk_enumerate(
     Returns a dict mapping item names to their version lists (sorted
     ascending by timestamp, as returned by the store).
 
-    In dry_run mode, uses lightweight listing (no metadata fetches).
-    Otherwise, fetches full metadata needed for S3 key construction.
+    Uses lightweight listing without metadata fetches — the deleter
+    constructs S3 keys directly from version fields.
     """
     resolved_target = target
     if target.startswith("lds://"):
