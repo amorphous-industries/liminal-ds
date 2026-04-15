@@ -1,6 +1,7 @@
 """Type stubs for the liminal_ds._liminal_ds native extension module."""
 
 import datetime
+from collections.abc import AsyncIterator
 from typing import Any, Literal, TypedDict, overload
 
 # ---------------------------------------------------------------------------
@@ -366,6 +367,59 @@ class LiminalDS:
 
         When *fetch_metadata* is ``False`` (default), returns lightweight dicts.
         When ``True``, returns full metadata dicts.
+        """
+        ...
+
+    @overload
+    def list_iter(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        fetch_metadata: Literal[False] = False,
+    ) -> AsyncIterator[ListEntryDict]: ...
+    @overload
+    def list_iter(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        *,
+        fetch_metadata: Literal[True],
+    ) -> AsyncIterator[MetadataDict]: ...
+    def list_iter(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        fetch_metadata: bool = False,
+    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
+        """Return an async iterator over list results.
+
+        Same parameters as :meth:`list`, but streams results incrementally
+        instead of materialising the full list in memory.
+        """
+        ...
+
+    @overload
+    def list_versions_iter(
+        self,
+        name: str,
+        fetch_metadata: Literal[False] = False,
+    ) -> AsyncIterator[ListEntryDict]: ...
+    @overload
+    def list_versions_iter(
+        self,
+        name: str,
+        *,
+        fetch_metadata: Literal[True],
+    ) -> AsyncIterator[MetadataDict]: ...
+    def list_versions_iter(
+        self,
+        name: str,
+        fetch_metadata: bool = False,
+    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
+        """Return an async iterator over all versions of *name*.
+
+        Same parameters as :meth:`list_versions`, but streams results
+        incrementally.
         """
         ...
 

@@ -1,5 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
+use futures_util::StreamExt;
+
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchIterator;
@@ -1658,6 +1660,137 @@ impl PyLiminalDS {
         })
     }
 
+    /// Return an async iterator over list results.
+    ///
+    /// When ``fetch_metadata`` is ``False`` (default), yields lightweight dicts
+    /// with keys ``name``, ``version``, ``is_deleted``, ``uri``.
+    /// When ``True``, yields full metadata dicts.
+    ///
+    /// This streams results incrementally — memory usage is bounded
+    /// regardless of the number of items.
+    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false))]
+    fn list_iter(
+        &self,
+        prefix: Option<String>,
+        include_deleted: bool,
+        fetch_metadata: bool,
+    ) -> PyResult<PyListIter> {
+        let inner = self.inner.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+        tokio::spawn(async move {
+            let inner2 = inner.clone();
+            if fetch_metadata {
+                let stream = inner.list_with_metadata_stream(prefix.as_deref(), include_deleted);
+                futures_util::pin_mut!(stream);
+                while let Some(result) = stream.next().await {
+                    let py_result = match result {
+                        Err(e) => Err(map_err(e)),
+                        Ok((meta, layer_idx)) => {
+                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                let layer = get_layer(&inner2, layer_idx)?;
+                                metadata_to_dict(py, meta, layer)
+                            })
+                        }
+                    };
+                    if tx.send(py_result).await.is_err() {
+                        break;
+                    }
+                }
+            } else {
+                let stream = inner.list_stream(prefix.as_deref(), include_deleted);
+                futures_util::pin_mut!(stream);
+                while let Some(result) = stream.next().await {
+                    let py_result = match result {
+                        Err(e) => Err(map_err(e)),
+                        Ok((entry, layer_idx)) => {
+                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                let layer = get_layer(&inner2, layer_idx)?;
+                                list_entry_to_dict(py, entry, layer)
+                            })
+                        }
+                    };
+                    if tx.send(py_result).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(PyListIter {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+        })
+    }
+
+    /// Return an async iterator over all versions of ``name``.
+    ///
+    /// When ``fetch_metadata`` is ``False`` (default), yields lightweight dicts.
+    /// When ``True``, yields full metadata dicts.
+    #[pyo3(signature = (name, fetch_metadata=false))]
+    fn list_versions_iter(
+        &self,
+        name: String,
+        fetch_metadata: bool,
+    ) -> PyResult<PyListIter> {
+        let inner = self.inner.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+        tokio::spawn(async move {
+            let inner2 = inner.clone();
+            if fetch_metadata {
+                let stream = match inner.list_versions_with_metadata_stream(&name) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(map_err(e))).await;
+                        return;
+                    }
+                };
+                futures_util::pin_mut!(stream);
+                while let Some(result) = stream.next().await {
+                    let py_result = match result {
+                        Err(e) => Err(map_err(e)),
+                        Ok((meta, layer_idx)) => {
+                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                let layer = get_layer(&inner2, layer_idx)?;
+                                metadata_to_dict(py, meta, layer)
+                            })
+                        }
+                    };
+                    if tx.send(py_result).await.is_err() {
+                        break;
+                    }
+                }
+            } else {
+                let stream = match inner.list_versions_stream(&name) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(map_err(e))).await;
+                        return;
+                    }
+                };
+                futures_util::pin_mut!(stream);
+                while let Some(result) = stream.next().await {
+                    let py_result = match result {
+                        Err(e) => Err(map_err(e)),
+                        Ok((entry, layer_idx)) => {
+                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                let layer = get_layer(&inner2, layer_idx)?;
+                                list_entry_to_dict(py, entry, layer)
+                            })
+                        }
+                    };
+                    if tx.send(py_result).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(PyListIter {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+        })
+    }
+
     /// Write a deletion marker for `name`.
     ///
     /// `name` may be a bare item name or an unversioned `lds://` URI
@@ -2307,6 +2440,38 @@ fn get_lineage<'py>(
 }
 
 // ---------------------------------------------------------------------------
+// Async iterators for list_iter / list_versions_iter
+// ---------------------------------------------------------------------------
+
+/// Async iterator that yields list entries from a background Rust stream.
+///
+/// Implements `__aiter__` (returns self) and `__anext__` (returns next item
+/// or raises `StopAsyncIteration`).
+#[pyclass(name = "ListIter", module = "liminal_ds")]
+struct PyListIter {
+    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<Py<PyAny>, PyErr>>>>,
+}
+
+#[pymethods]
+impl PyListIter {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let rx = self.rx.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut rx = rx.lock().await;
+            match rx.recv().await {
+                Some(Ok(item)) => Ok(item),
+                Some(Err(e)) => Err(e),
+                None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
@@ -2322,6 +2487,7 @@ fn liminal_ds_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add_class::<PyLiminalDS>()?;
     m.add_class::<PyLdsUri>()?;
+    m.add_class::<PyListIter>()?;
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     m.add_function(wrap_pyfunction!(_resolve_uri, m)?)?;
