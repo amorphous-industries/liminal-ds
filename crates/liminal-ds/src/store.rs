@@ -495,6 +495,10 @@ impl LiminalDS {
     /// and same-layer dedup (deletion markers win).
     ///
     /// Memory usage is O(k) where k is the number of layers.
+    ///
+    /// Unlike [`list_versions_stream`], this method returns the stream
+    /// directly (no `Result` wrapper) because construction cannot fail —
+    /// there is no URI validation step.
     pub fn list_stream(
         &self,
         prefix: Option<&str>,
@@ -618,6 +622,9 @@ impl LiminalDS {
             .map(|(layer_idx, layer)| {
                 let name = name.clone();
                 let s = self.list_objects_prefix(layer, &prefix);
+                // The S3 prefix `objects/{name}.` may match longer names
+                // (e.g. prefix "foo" matches "foobar"), so we still need
+                // an exact-name filter here.
                 Box::pin(s.filter_map(move |r| {
                     let name = name.clone();
                     async move {
@@ -1650,7 +1657,7 @@ struct HeapItem {
     entry: ListEntry,
     layer_idx: usize,
     /// Index into the `streams` vec so we know which stream to pull from next.
-    stream_idx: usize,
+    stream_idx: usize, // not part of Ord — used only for stream bookkeeping
 }
 
 impl PartialEq for HeapItem {
@@ -1669,8 +1676,12 @@ impl PartialOrd for HeapItem {
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reverse because BinaryHeap is a max-heap — we want the smallest
-        // (name, version) to come out first.
-        other.entry.cmp(&self.entry)
+        // (name, version) to come out first.  Break ties by layer_idx
+        // (higher layer wins) so adjacency_dedup sees the winner first.
+        other
+            .entry
+            .cmp(&self.entry)
+            .then(self.layer_idx.cmp(&other.layer_idx))
     }
 }
 
@@ -1682,7 +1693,7 @@ fn kway_merge<'a>(
     streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>>,
 ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
     Box::pin(try_stream! {
-        let mut streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>> = streams.into_iter().collect();
+        let mut streams = streams;
         let mut heap = BinaryHeap::new();
 
         // Seed the heap with the first item from each stream.
