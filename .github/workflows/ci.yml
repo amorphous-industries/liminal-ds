@@ -389,6 +389,32 @@ jobs:
         if: matrix.deleter-only == true
         run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
 
+      - name: Smoke test wheel
+        run: |
+          if [ "${{ matrix.deleter-only }}" = "true" ]; then
+            python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          from email import message_from_bytes
+
+          wheels = sorted(Path("target/wheels").glob("liminal_ds_deleter-*.whl"))
+          assert wheels, "No liminal_ds_deleter wheel found in target/wheels"
+
+          with ZipFile(wheels[0]) as wheel:
+            metadata_name = next(
+              name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")
+            )
+            metadata = message_from_bytes(wheel.read(metadata_name))
+
+          assert metadata["Name"] == "liminal-ds-deleter", metadata["Name"]
+          assert metadata["Version"], "Wheel metadata is missing a version"
+          print(metadata["Version"])
+          PY
+          else
+            pip install target/wheels/*.whl
+            python -c "import liminal_ds; print(liminal_ds.__version__)"
+          fi
+
       - name: Publish prerelease to CodeArtifact
         run: |
           aws codeartifact login --tool twine \
