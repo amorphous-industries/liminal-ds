@@ -131,7 +131,7 @@ async fn test_list_versions() {
         .await
         .expect("third put");
 
-    let results: Vec<_> = store.list_versions("readings/x").expect("list_versions should succeed").try_collect().await.expect("list_versions collect");
+    let results = store.list_versions("readings/x").expect("list_versions should succeed").try_collect::<Vec<_>>().await.expect("list_versions collect");
     assert_eq!(results.len(), 3, "expected 3 versions, got: {}", results.len());
     // Ascending order.
     assert!(results[0].0.version < results[1].0.version);
@@ -144,10 +144,10 @@ async fn test_list_versions_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let results: Vec<_> = store
+    let results = store
         .list_versions("nonexistent")
         .expect("list_versions stream")
-        .try_collect()
+        .try_collect::<Vec<_>>()
         .await
         .expect("list_versions on empty store should return Ok, not an error");
     assert!(results.is_empty(), "expected empty vec for nonexistent item");
@@ -177,7 +177,7 @@ async fn test_list_with_metadata_mixed_feather_and_json() {
         .await
         .expect("put_feather");
 
-    let results: Vec<_> = store.list_with_metadata(Some("data"), false).try_collect().await.expect("list_with_metadata should succeed");
+    let results = store.list_with_metadata(Some("data"), false).try_collect::<Vec<_>>().await.expect("list_with_metadata should succeed");
     assert_eq!(results.len(), 2, "expected 2 items");
 
     let (feather_item, _) = results.iter().find(|(m, _)| m.name == "data/feather").expect("should find feather item");
@@ -206,7 +206,7 @@ async fn test_list_versions_dotted_name() {
         .await
         .expect("second put");
 
-    let results: Vec<_> = store.list_versions("config.json").expect("list_versions stream").try_collect().await.expect("list_versions should succeed");
+    let results = store.list_versions("config.json").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions should succeed");
     assert_eq!(results.len(), 2, "expected 2 versions of config.json, got: {}", results.len());
     assert!(results[0].0.version < results[1].0.version);
 }
@@ -228,12 +228,12 @@ async fn test_list_versions_dot_prefix_overlap() {
         .expect("put data.csv");
 
     // list_versions("data") should return only the "data" item, not "data.csv"
-    let data_versions: Vec<_> = store.list_versions("data").expect("list_versions stream").try_collect().await.expect("list_versions data");
+    let data_versions = store.list_versions("data").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions data");
     assert_eq!(data_versions.len(), 1, "expected 1 version of 'data', got: {}", data_versions.len());
     assert_eq!(data_versions[0].0.name, "data");
 
     // list_versions("data.csv") should return only the "data.csv" item
-    let csv_versions: Vec<_> = store.list_versions("data.csv").expect("list_versions stream").try_collect().await.expect("list_versions data.csv");
+    let csv_versions = store.list_versions("data.csv").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions data.csv");
     assert_eq!(csv_versions.len(), 1, "expected 1 version of 'data.csv', got: {}", csv_versions.len());
     assert_eq!(csv_versions[0].0.name, "data.csv");
 }
@@ -266,7 +266,7 @@ async fn test_list_excludes_deleted_by_default() {
     assert!(!names.contains(&"delete/this"), "deleted item should not appear in default list");
 
     // include_deleted=true: deletion markers included
-    let results_all: Vec<_> = store.list(None, true).try_collect().await.expect("list with include_deleted should succeed");
+    let results_all = store.list(None, true).try_collect::<Vec<_>>().await.expect("list with include_deleted should succeed");
     assert!(
         results_all.iter().any(|(entry, _)| entry.is_deleted),
         "include_deleted=true should contain deletion markers"
