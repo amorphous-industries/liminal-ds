@@ -131,7 +131,8 @@ async def _bulk_enumerate(
     # list(prefix=...) returns both exact-name matches and children.
     try:
         all_versions = [
-            v async for v in store.list(
+            v
+            async for v in store.list(
                 prefix=resolved_target,
                 include_deleted=True,
                 fetch_metadata=fetch_metadata,
