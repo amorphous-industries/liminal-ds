@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 from liminal_ds import lineage
@@ -23,10 +24,13 @@ if TYPE_CHECKING:
         latest_version: str | None
 
 
+__version__ = version("liminal-ds")
+
 __all__ = [
     "LiminalDS",
     "LdsUri",
     "LineageNode",
+    "__version__",
     "lds_to_datetime",
     "datetime_to_lds",
     "get_lineage",
