@@ -36,9 +36,7 @@ async def hard_delete(
     is skipped entirely — the result reports what *would* be deleted.
     """
     if len(store.layers) != 1:
-        raise ValueError(
-            f"hard_delete requires exactly 1 layer, got {len(store.layers)}"
-        )
+        raise ValueError(f"hard_delete requires exactly 1 layer, got {len(store.layers)}")
 
     result = HardDeleteResult(target=target, dry_run=dry_run)
 
