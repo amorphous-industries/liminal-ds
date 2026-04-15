@@ -389,7 +389,7 @@ impl LiminalDS {
     }
 
     /// Lists all `ParsedObjectKey`s under a given relative key prefix in a single layer.
-    /// Handles S3 pagination internally, yielding items per S3 page.
+    /// Handles S3 pagination internally, yielding each `ParsedObjectKey` individually.
     fn list_objects_prefix(
         &self,
         layer: &Layer,
@@ -404,8 +404,10 @@ impl LiminalDS {
         let full_prefix = layer.full_key(prefix);
 
         Box::pin(stream! {
+            let key_prefix_slash = format!("{key_prefix}/");
             let mut continuation_token: Option<String> = None;
             let mut total_keys: usize = 0;
+            debug!(%bucket, %full_prefix, "list_objects_prefix started");
             loop {
                 let mut req = self
                     .client
@@ -428,7 +430,7 @@ impl LiminalDS {
                         let rel = if key_prefix.is_empty() {
                             key.to_string()
                         } else {
-                            key.strip_prefix(&format!("{key_prefix}/"))
+                            key.strip_prefix(&key_prefix_slash)
                                 .unwrap_or(key)
                                 .to_string()
                         };
@@ -445,7 +447,7 @@ impl LiminalDS {
                     break;
                 }
             }
-            debug!(key_count = total_keys, "list_objects_prefix completed");
+            debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_prefix completed");
         })
     }
 
