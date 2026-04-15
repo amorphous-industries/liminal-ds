@@ -63,6 +63,12 @@ def _lightweight(
     }
 
 
+async def _async_iter(items):
+    """Yield *items* as an async iterator."""
+    for item in items:
+        yield item
+
+
 def _make_store(
     *,
     list_results: list[dict] | None = None,
@@ -72,23 +78,26 @@ def _make_store(
 
     *list_results* provides lightweight dicts for ``list(fetch_metadata=False)``.
     *list_versions_results* maps item names to version lists for ``list_versions()``.
+
+    ``list`` and ``list_versions`` now return async iterators (consumed via
+    ``async for``), so the mocks return async generators rather than lists.
     """
     store = AsyncMock()
     store.layers = [ROOT]
 
     lr = list_results if list_results is not None else []
 
-    async def _list(prefix=None, include_deleted=False, fetch_metadata=False):
-        return lr
+    def _list(prefix=None, include_deleted=False, fetch_metadata=False):
+        return _async_iter(lr)
 
-    store.list = AsyncMock(side_effect=_list)
+    store.list = MagicMock(side_effect=_list)
 
     lv = list_versions_results or {}
 
-    async def _list_versions(name, fetch_metadata=False):
-        return lv.get(name, [])
+    def _list_versions(name, fetch_metadata=False):
+        return _async_iter(lv.get(name, []))
 
-    store.list_versions = AsyncMock(side_effect=_list_versions)
+    store.list_versions = MagicMock(side_effect=_list_versions)
 
     async def _batch_delete(names=None, prefixes=None, concurrency=None):
         names = names or []

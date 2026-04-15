@@ -308,33 +308,34 @@ class LiminalDS:
         ...
 
     @overload
-    async def list(
+    def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
         fetch_metadata: Literal[False] = False,
-    ) -> list[ListEntryDict]: ...
+    ) -> AsyncIterator[ListEntryDict]: ...
     @overload
-    async def list(
+    def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
         *,
         fetch_metadata: Literal[True],
-    ) -> list[MetadataDict]: ...
-    async def list(
+    ) -> AsyncIterator[MetadataDict]: ...
+    def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
         fetch_metadata: bool = False,
-    ) -> list[ListEntryDict] | list[MetadataDict]:
+    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
         """List items, optionally filtered by *prefix*.
 
-        When *fetch_metadata* is ``False`` (default), returns lightweight dicts
-        with keys ``name``, ``version``, ``is_deleted``, ``id``, ``uri`` — no
-        extra S3 round-trips beyond ``ListObjectsV2`` pagination.
+        Returns an async iterator.  When *fetch_metadata* is ``False``
+        (default), yields lightweight dicts with keys ``name``, ``version``,
+        ``is_deleted``, ``id``, ``uri`` — no extra S3 round-trips beyond
+        ``ListObjectsV2`` pagination.
 
-        When *fetch_metadata* is ``True``, returns full metadata dicts (adds
+        When *fetch_metadata* is ``True``, yields full metadata dicts (adds
         ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
         ``is_deleted``).
 
@@ -344,82 +345,30 @@ class LiminalDS:
         ...
 
     @overload
-    async def list_versions(
+    def list_versions(
         self,
         name: str,
         fetch_metadata: Literal[False] = False,
-    ) -> list[ListEntryDict]: ...
+    ) -> AsyncIterator[ListEntryDict]: ...
     @overload
-    async def list_versions(
+    def list_versions(
         self,
         name: str,
         *,
         fetch_metadata: Literal[True],
-    ) -> list[MetadataDict]: ...
-    async def list_versions(
+    ) -> AsyncIterator[MetadataDict]: ...
+    def list_versions(
         self,
         name: str,
         fetch_metadata: bool = False,
-    ) -> list[ListEntryDict] | list[MetadataDict]:
+    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
         """List all versions of *name*.
 
         *name* may be a bare item name or an ``lds://`` URI.
 
-        When *fetch_metadata* is ``False`` (default), returns lightweight dicts.
-        When ``True``, returns full metadata dicts.
-        """
-        ...
-
-    @overload
-    def list_iter(
-        self,
-        prefix: str | None = None,
-        include_deleted: bool = False,
-        fetch_metadata: Literal[False] = False,
-    ) -> AsyncIterator[ListEntryDict]: ...
-    @overload
-    def list_iter(
-        self,
-        prefix: str | None = None,
-        include_deleted: bool = False,
-        *,
-        fetch_metadata: Literal[True],
-    ) -> AsyncIterator[MetadataDict]: ...
-    def list_iter(
-        self,
-        prefix: str | None = None,
-        include_deleted: bool = False,
-        fetch_metadata: bool = False,
-    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
-        """Return an async iterator over list results.
-
-        Same parameters as :meth:`list`, but streams results incrementally
-        instead of materialising the full list in memory.
-        """
-        ...
-
-    @overload
-    def list_versions_iter(
-        self,
-        name: str,
-        fetch_metadata: Literal[False] = False,
-    ) -> AsyncIterator[ListEntryDict]: ...
-    @overload
-    def list_versions_iter(
-        self,
-        name: str,
-        *,
-        fetch_metadata: Literal[True],
-    ) -> AsyncIterator[MetadataDict]: ...
-    def list_versions_iter(
-        self,
-        name: str,
-        fetch_metadata: bool = False,
-    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
-        """Return an async iterator over all versions of *name*.
-
-        Same parameters as :meth:`list_versions`, but streams results
-        incrementally.
+        Returns an async iterator.  When *fetch_metadata* is ``False``
+        (default), yields lightweight dicts.  When ``True``, yields full
+        metadata dicts.
         """
         ...
 

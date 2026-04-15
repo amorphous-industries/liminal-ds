@@ -130,11 +130,14 @@ async def _bulk_enumerate(
 
     # list(prefix=...) returns both exact-name matches and children.
     try:
-        all_versions = await store.list(
-            prefix=resolved_target,
-            include_deleted=True,
-            fetch_metadata=fetch_metadata,
-        )
+        all_versions = [
+            v
+            async for v in store.list(
+                prefix=resolved_target,
+                include_deleted=True,
+                fetch_metadata=fetch_metadata,
+            )
+        ]
     except Exception as exc:
         result.errors.append(f"list(prefix={resolved_target!r}) failed: {exc}")
         return {}
@@ -204,7 +207,7 @@ async def _physical_delete(
         async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
             async with sem:
                 try:
-                    versions = await store.list_versions(name)
+                    versions = [v async for v in store.list_versions(name)]
                 except Exception as exc:
                     raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
                 return name, versions
