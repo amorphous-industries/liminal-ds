@@ -55,9 +55,9 @@ async fn test_lww_higher_layer_supersedes_lower() {
 
 #[tokio::test]
 #[ignore]
-async fn test_lww_same_timestamp_higher_layer_wins() {
-    // When two layers have the exact same (name, version) key, the higher
-    // layer index wins — even without a timestamp advantage.
+async fn test_lww_lower_layer_ignored_when_higher_has_later_version() {
+    // Both layers have an entry for the same name but with different versions.
+    // The higher layer's entry has a strictly later timestamp and should win.
     let root0 = test_root();
     let root1 = test_root();
 
@@ -68,9 +68,7 @@ async fn test_lww_same_timestamp_higher_layer_wins() {
         .await
         .unwrap();
 
-    // Copy the same object-index key (same name+version+id) into layer 1 with different data.
-    // We achieve this by writing a *different* item to layer 1 with a later timestamp,
-    // then reading via a combined store — the later timestamp on layer 1 wins.
+    // Write a newer version to layer 1 (later timestamp).
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
     let store1 = LiminalDS::new(vec![root1.clone()]).await.unwrap();
@@ -79,6 +77,7 @@ async fn test_lww_same_timestamp_higher_layer_wins() {
         .await
         .unwrap();
 
+    // Combined store: get() returns the latest version, which lives on layer 1.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
     let (data, meta, layer_idx) = store.get("sensor", None).await.unwrap();
 
