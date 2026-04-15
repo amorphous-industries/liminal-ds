@@ -560,8 +560,7 @@ impl LiminalDS {
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
-    ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>
-    {
+    ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>> {
         let entry_stream = self.list_stream(prefix, include_deleted);
         let store = self.clone();
         Box::pin(
@@ -2313,7 +2312,6 @@ mod tests {
         assert!(store.layer_roots().is_empty());
     }
 
-    /// Helper to build a minimal SystemMetadata for dedup tests.
     /// Verify the S3 prefix construction used by `list()` and
     /// `list_with_metadata()`.  The prefix should NOT include a trailing
     /// slash so that `prefix="sensor"` matches both `sensors` and
