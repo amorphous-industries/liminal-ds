@@ -5,7 +5,6 @@ use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchIterator;
 use bytes::Bytes;
 use chrono::{Datelike, Timelike};
-use futures_util::stream::{self, StreamExt};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
@@ -1762,62 +1761,51 @@ impl PyLiminalDS {
             }
         }
 
+        // Parse UUIDs eagerly; record per-slot errors for invalid ones.
         let parsed_ids: Vec<Result<Uuid, PyErr>> =
             ids.into_iter().map(|s| parse_uuid(&s)).collect();
-        let num_ids = parsed_ids.len();
 
         let inner = self.inner.clone();
-        let concurrency = concurrency.unwrap_or(16);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Pre-populate results for UUID parse failures.
-            let mut ordered_results: Vec<Option<Result<(ParsedItem, SystemMetadata, usize), PyErr>>> =
-                (0..num_ids).map(|_| None).collect();
+            // Separate valid UUIDs (with their original index) from parse errors.
+            let mut results: Vec<Option<Result<(ParsedItem, SystemMetadata, usize), PyErr>>> =
+                (0..parsed_ids.len()).map(|_| None).collect();
+            let mut valid_indices: Vec<usize> = Vec::new();
+            let mut valid_uuids: Vec<Uuid> = Vec::new();
 
-            // Collect indices of valid UUIDs for fetching; record parse
-            // errors immediately.
-            let mut fetchable: Vec<(usize, Uuid)> = Vec::new();
             for (idx, parsed) in parsed_ids.into_iter().enumerate() {
                 match parsed {
-                    Ok(uuid) => fetchable.push((idx, uuid)),
+                    Ok(uuid) => {
+                        valid_indices.push(idx);
+                        valid_uuids.push(uuid);
+                    }
                     Err(e) => {
-                        ordered_results[idx] = Some(Err(e));
+                        results[idx] = Some(Err(e));
                     }
                 }
             }
 
-            // Fetch valid UUIDs concurrently, carrying the original index.
-            let fetch_results: Vec<(usize, Result<(ParsedItem, SystemMetadata, usize), PyErr>)> =
-                stream::iter(fetchable.into_iter())
-                    .map(|(idx, uuid)| {
-                        let inner = inner.clone();
-                        async move {
-                            let result = async {
-                                let (data, meta, layer_idx) = inner
-                                    .get_by_id(&uuid)
-                                    .await
-                                    .map_err(map_err)?;
+            // Delegate to the Rust-side batch method for consistent concurrency.
+            let fetch_results = inner.batch_get_by_id(&valid_uuids, concurrency).await;
 
-                                let parsed = parse_item_bytes(data, &meta.content_type)?;
-                                Ok((parsed, meta, layer_idx))
-                            }
-                            .await;
-
-                            (idx, result)
+            // Deserialize outside the GIL, then place into results.
+            for (fetch_idx, fetch_result) in fetch_results.into_iter().enumerate() {
+                let orig_idx = valid_indices[fetch_idx];
+                results[orig_idx] = Some(match fetch_result {
+                    Ok((data, meta, layer_idx)) => {
+                        match parse_item_bytes(data, &meta.content_type) {
+                            Ok(parsed) => Ok((parsed, meta, layer_idx)),
+                            Err(e) => Err(e),
                         }
-                    })
-                    .buffer_unordered(concurrency)
-                    .collect()
-                    .await;
-
-            // Place fetch results into their original positions.
-            for (idx, result) in fetch_results {
-                ordered_results[idx] = Some(result);
+                    }
+                    Err(e) => Err(map_err(e)),
+                });
             }
 
             Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let list = PyList::empty(py);
-                for slot in ordered_results {
+                for slot in results {
                     let result = slot.ok_or_else(|| {
                         PyRuntimeError::new_err("internal error: missing batch_get_by_id result")
                     })?;
