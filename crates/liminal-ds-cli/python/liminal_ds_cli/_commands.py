@@ -42,6 +42,7 @@ def _run(coro: Any) -> Any:
 @click.argument("prefix", required=False, default=None)
 @click.option("-l", "long", is_flag=True, help="Long format (fetch full metadata).")
 @click.option("-a", "all_", is_flag=True, help="Include deleted items.")
+@click.option("-R", "--recursive", is_flag=True, help="List all items recursively.")
 @click.option("--versions", "versions_name", default=None, help="List all versions of NAME.")
 @click.option("--limit", type=int, default=None, help="Max items to show.")
 @click.pass_context
@@ -50,10 +51,15 @@ def ls(
     prefix: str | None,
     long: bool,
     all_: bool,
+    recursive: bool,
     versions_name: str | None,
     limit: int | None,
 ) -> None:
-    """List items in the store."""
+    """List items in the store.
+
+    Shows the first level of hierarchy by default, like `aws s3 ls`.
+    Use -R for a full recursive listing.
+    """
     json_output = ctx.obj["json_output"]
 
     if versions_name is not None:
@@ -78,7 +84,51 @@ def ls(
         return items
 
     items = _run(_ls())
-    emit_items(items, long=long, json_output=json_output)
+
+    if recursive or versions_name is not None:
+        emit_items(items, long=long, json_output=json_output)
+    else:
+        _emit_hierarchy(items, prefix, long=long, json_output=json_output)
+
+
+def _emit_hierarchy(
+    items: list[dict[str, Any]],
+    prefix: str | None,
+    *,
+    long: bool,
+    json_output: bool,
+) -> None:
+    """Group items into first-level entries and directory prefixes."""
+    # Normalize prefix so we can strip it from names.
+    strip = (prefix.rstrip("/") + "/") if prefix else ""
+
+    dirs: dict[str, None] = {}  # ordered set of directory prefixes
+    leaves: list[dict[str, Any]] = []
+
+    for item in items:
+        name = item.get("name", "")
+        relative = name[len(strip) :] if strip and name.startswith(strip) else name
+        slash = relative.find("/")
+        if slash == -1:
+            # Leaf item at this level.
+            leaves.append(item)
+        else:
+            # Directory prefix — take the first component.
+            dir_name = relative[: slash + 1]
+            full_dir = strip + dir_name
+            dirs[full_dir] = None
+
+    if json_output:
+        entries: list[dict[str, Any]] = [{"name": d, "type": "prefix"} for d in dirs]
+        entries.extend(item for item in leaves)
+        emit_json(entries)
+        return
+
+    # Print directories first, then leaf items.
+    for d in dirs:
+        click.echo(d)
+    if leaves:
+        emit_items(leaves, long=long, json_output=False)
 
 
 # ---------------------------------------------------------------------------
