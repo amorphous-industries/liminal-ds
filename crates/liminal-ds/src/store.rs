@@ -724,8 +724,6 @@ impl LiminalDS {
         Ok((batch, meta, layer_idx))
     }
 
-    /// Fetch metadata for a single item by UUID without knowing its name.
-    ///
     /// Resolve the latest version key for an item across all layers using LWW.
     ///
     /// Returns `Some((version, id))` for the winning entry (whether live or
@@ -821,7 +819,6 @@ impl LiminalDS {
         Ok(())
     }
 
-    /// Delete a specific version by UUID.
     /// Logically delete multiple items by name and/or prefix.
     ///
     /// For each entry in `names`, the latest version is resolved and a deletion
