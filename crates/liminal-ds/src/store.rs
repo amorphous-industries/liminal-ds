@@ -709,6 +709,159 @@ impl LiminalDS {
         Ok((batch, meta, layer_idx))
     }
 
+    /// Fetch metadata for a single item by UUID without knowing its name.
+    ///
+    /// Scans layers last-to-first for `metadata/{id}`, returning the first
+    /// hit. After finding metadata, checks whether a deletion marker
+    /// (`objects/{name}.{version}.{id}.DELETED`) exists on any layer — if
+    /// so, returns `ItemNotFound`.
+    ///
+    /// Returns `(SystemMetadata, layer_idx)`.
+    #[instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn get_metadata_by_id(
+        &self,
+        id: &Uuid,
+    ) -> Result<(SystemMetadata, usize), LiminalDsError> {
+        let t = Instant::now();
+        let meta_key = metadata_key(id);
+        let id_str = id.to_string();
+
+        for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
+            let (bucket, _) = match layer.bucket_and_prefix() {
+                Some(bp) => bp,
+                None => continue,
+            };
+            let bucket = bucket.to_string();
+            let full_key = layer.full_key(&meta_key);
+            match self.get_object_bytes(&bucket, &full_key, &id_str).await {
+                Ok(metadata_bytes) => {
+                    let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+
+                    // Check whether this version has been logically deleted.
+                    let del_key = deletion_key(&metadata.name, &metadata.version, id);
+                    if self.object_exists_any_layer(&del_key).await? {
+                        debug!(%id, name = %metadata.name, "item is logically deleted");
+                        return Err(LiminalDsError::ItemNotFound { name: id_str });
+                    }
+
+                    debug!(elapsed_ms = t.elapsed().as_millis() as u64, layer_idx, "get_metadata_by_id succeeded");
+                    return Ok((metadata, layer_idx));
+                }
+                Err(LiminalDsError::ItemNotFound { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(LiminalDsError::ItemNotFound { name: id_str })
+    }
+
+    /// Returns `true` if an object with the given relative key exists on any layer.
+    async fn object_exists_any_layer(&self, relative_key: &str) -> Result<bool, LiminalDsError> {
+        for layer in self.layers.iter().rev() {
+            let (bucket, _) = match layer.bucket_and_prefix() {
+                Some(bp) => bp,
+                None => continue,
+            };
+            let full_key = layer.full_key(relative_key);
+            match self.client.head_object().bucket(bucket).key(full_key).send().await {
+                Ok(_) => return Ok(true),
+                Err(e) => {
+                    use aws_sdk_s3::error::SdkError;
+                    use aws_sdk_s3::operation::head_object::HeadObjectError;
+                    match &e {
+                        SdkError::ServiceError(se)
+                            if matches!(se.err(), HeadObjectError::NotFound(_)) =>
+                        {
+                            continue;
+                        }
+                        _ => return Err(LiminalDsError::S3(e.to_string())),
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Retrieve an item by UUID.
+    ///
+    /// Calls [`get_metadata_by_id`], then fetches `data/{id}` from the same
+    /// layer. Returns the raw data bytes, metadata, and layer index.
+    #[instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn get_by_id(
+        &self,
+        id: &Uuid,
+    ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
+
+        let (meta, layer_idx) = self.get_metadata_by_id(id).await?;
+
+        let layer = &self.layers[layer_idx];
+        let (bucket, _) = layer
+            .bucket_and_prefix()
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
+        let bucket = bucket.to_string();
+        let t = Instant::now();
+        let data = self
+            .get_object_bytes(&bucket, &layer.full_key(&data_key(id)), &meta.name)
+            .await?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
+
+        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get_by_id succeeded");
+        Ok((data, meta, layer_idx))
+    }
+
+    /// Retrieve an item by UUID as an Arrow RecordBatch.
+    ///
+    /// Calls [`get_by_id`], validates the content type is Feather, and decodes.
+    #[instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn get_feather_by_id(
+        &self,
+        id: &Uuid,
+    ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
+        let (data, meta, layer_idx) = self.get_by_id(id).await?;
+        match &meta.content_type {
+            ContentType::Feather { .. } => {}
+            other => {
+                return Err(LiminalDsError::UnsupportedContentType {
+                    content_type: format!("expected feather, got {:?}", other),
+                })
+            }
+        }
+        let t = Instant::now();
+        let batch = feather_codec::decode(&data)?;
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "feather decode");
+        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, "get_feather_by_id succeeded");
+        Ok((batch, meta, layer_idx))
+    }
+
+    /// Retrieve an item by UUID as a JSON value.
+    ///
+    /// Calls [`get_by_id`], validates the content type is JSON, decompresses,
+    /// and deserializes.
+    #[instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn get_json_by_id(
+        &self,
+        id: &Uuid,
+    ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
+        let get_start = Instant::now();
+        let (data, meta, layer_idx) = self.get_by_id(id).await?;
+        let compression = match &meta.content_type {
+            ContentType::Json { compression } => *compression,
+            other => {
+                return Err(LiminalDsError::UnsupportedContentType {
+                    content_type: format!("expected json, got {:?}", other),
+                })
+            }
+        };
+        let t = Instant::now();
+        let decompressed = json_codec::decompress(data, compression)?;
+        let value: serde_json::Value = serde_json::from_slice(&decompressed)?;
+        debug!(elapsed_us = t.elapsed().as_micros() as u64, "json deserialize");
+        info!(%id, total_ms = get_start.elapsed().as_millis() as u64, "get_json_by_id succeeded");
+        Ok((value, meta, layer_idx))
+    }
+
     /// Resolve the latest version key for an item across all layers using LWW.
     ///
     /// Returns `Some((version, id))` for the winning entry (whether live or
@@ -743,6 +896,58 @@ impl LiminalDS {
         Ok(Some((*winning.version(), winning.id())))
     }
 
+    /// Write a deletion marker for `(name, version, id)` to the write layer.
+    ///
+    /// This is the shared implementation used by [`delete`], [`delete_by_id`],
+    /// and [`batch_delete`].
+    async fn write_deletion_marker(
+        &self,
+        name: &str,
+        version: &LdsTimestamp,
+        id: &Uuid,
+    ) -> Result<(), LiminalDsError> {
+        let layer = self
+            .layers
+            .last()
+            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
+
+        let (bucket, _) = layer
+            .bucket_and_prefix()
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
+
+        self.write_deletion_marker_to(name, version, id, layer, bucket).await
+    }
+
+    /// Write a deletion marker to a pre-resolved layer and bucket.
+    ///
+    /// This avoids redundant layer/bucket resolution when called in a loop
+    /// (e.g. from [`batch_delete`]).
+    async fn write_deletion_marker_to(
+        &self,
+        name: &str,
+        version: &LdsTimestamp,
+        id: &Uuid,
+        layer: &Layer,
+        bucket: &str,
+    ) -> Result<(), LiminalDsError> {
+        let del_key = deletion_key(name, version, id);
+        let full_key = layer.full_key(&del_key);
+
+        self.client
+            .put_object()
+            .bucket(bucket)
+            .key(full_key.clone())
+            .body(ByteStream::from(Bytes::new()))
+            .send()
+            .await
+            .map_err(|e| {
+                warn!(error = %e, %name, %version, %id, key = %full_key, "S3 PutObject failed (deletion marker)");
+                LiminalDsError::S3(e.to_string())
+            })?;
+
+        Ok(())
+    }
+
     /// Writes a deletion marker for `name` to the last layer.
     ///
     /// The marker reuses the `(version, uuid)` of the latest version so that
@@ -758,32 +963,91 @@ impl LiminalDS {
 
         let name = validate_write_target(name, layer)?;
 
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        let bucket = bucket.to_string();
-
         let (version, id) = self
             .resolve_latest_version_key(&name)
             .await?
             .unwrap_or_else(|| (LdsTimestamp::now(), Uuid::nil()));
-        let del_key = deletion_key(&name, &version, &id);
-        let full_key = layer.full_key(&del_key);
 
-        self.client
-            .put_object()
-            .bucket(&bucket)
-            .key(full_key)
-            .body(ByteStream::from(Bytes::new()))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (deletion marker)");
-                LiminalDsError::S3(e.to_string())
-            })?;
+        self.write_deletion_marker(&name, &version, &id).await?;
 
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
+    }
+
+    /// Delete a specific version by UUID.
+    ///
+    /// Reads `metadata/{id}` to recover the item name and version, then
+    /// writes a deletion marker using the same `(version, id)`. Returns
+    /// `ItemNotFound` if `metadata/{id}` does not exist.
+    #[instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn delete_by_id(&self, id: &Uuid) -> Result<(), LiminalDsError> {
+        let t = Instant::now();
+
+        let (meta, _layer_idx) = self.get_metadata_by_id(id).await?;
+
+        self.write_deletion_marker(&meta.name, &meta.version, id).await?;
+
+        info!(name = %meta.name, %id, total_ms = t.elapsed().as_millis() as u64, "delete_by_id succeeded");
+        Ok(())
+    }
+
+    /// Delete multiple items by UUID concurrently.
+    ///
+    /// Each UUID is resolved via [`delete_by_id`]. Returns a
+    /// [`BatchDeleteResult`] with the same semantics as [`batch_delete`]:
+    /// successes and errors are collected separately.
+    ///
+    /// `concurrency` caps the number of in-flight operations. Defaults to 16.
+    #[instrument(level = "debug", skip(self, ids), fields(id_count = ids.len(), concurrency))]
+    pub async fn batch_delete_by_id(
+        &self,
+        ids: &[Uuid],
+        concurrency: Option<usize>,
+    ) -> BatchDeleteResult {
+        let t = Instant::now();
+        let concurrency = concurrency.unwrap_or(16);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
+
+        let mut result = BatchDeleteResult {
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+
+        if ids.is_empty() {
+            return result;
+        }
+
+        let store = self.clone();
+        let delete_results: Vec<(String, Result<(), LiminalDsError>)> =
+            stream::iter(ids.iter().copied())
+                .map(|id| {
+                    let store = store.clone();
+                    async move {
+                        let id_str = id.to_string();
+                        let res = store.delete_by_id(&id).await;
+                        (id_str, res)
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+
+        for (id_str, res) in delete_results {
+            match res {
+                Ok(()) => result.deleted.push(id_str),
+                Err(e) => result.errors.push((id_str, e)),
+            }
+        }
+
+        result.deleted.sort();
+        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
+        info!(
+            deleted = result.deleted.len(),
+            errors = result.errors.len(),
+            total_ms = t.elapsed().as_millis() as u64,
+            "batch_delete_by_id completed",
+        );
+        result
     }
 
     /// Logically delete multiple items by name and/or prefix.
@@ -917,15 +1181,16 @@ impl LiminalDS {
             .map(|(name, (version, id))| (name, version, id))
             .collect();
 
-        // Write deletion markers concurrently.
+        // Write deletion markers concurrently, reusing the pre-resolved
+        // layer and bucket to avoid redundant parsing per iteration.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let client = self.client.clone();
+        let store = self.clone();
         let layer = layer.clone();
 
         let mut handles = Vec::with_capacity(valid_targets.len());
         for (name, version, id) in valid_targets {
             let sem = semaphore.clone();
-            let client = client.clone();
+            let store = store.clone();
             let layer = layer.clone();
             let bucket = bucket.clone();
 
@@ -935,23 +1200,9 @@ impl LiminalDS {
                     .await
                     .expect("batch_delete semaphore closed unexpectedly");
 
-                let del_key = deletion_key(&name, &version, &id);
-                let full_key = layer.full_key(&del_key);
-
-                let put_result = client
-                    .put_object()
-                    .bucket(&bucket)
-                    .key(full_key)
-                    .body(ByteStream::from(Bytes::new()))
-                    .send()
-                    .await;
-
-                match put_result {
-                    Ok(_) => Ok(name),
-                    Err(e) => {
-                        warn!(error = %e, %name, "S3 PutObject failed (deletion marker)");
-                        Err((name, LiminalDsError::S3(e.to_string())))
-                    }
+                match store.write_deletion_marker_to(&name, &version, &id, &layer, &bucket).await {
+                    Ok(()) => Ok(name),
+                    Err(e) => Err((name, e)),
                 }
             }));
         }
