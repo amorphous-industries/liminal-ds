@@ -39,7 +39,7 @@ The store should support "layering":
 
 ## implementation notes
 - The store should use relative paths to the root location, so that it can be easily moved to a different location if needed.
-- The store should take advantage of lexicographical ordering when creating deletion markers, so that it can efficiently list all items in the store and determine which items are deleted. Deletion markers are written to the `objects/` prefix as `{name}.{version}.DELETED` — since `.DELETED` sorts after any `LDS` timestamp suffix, a lexicographic scan naturally surfaces the latest state of each item.
+- The store should take advantage of lexicographical ordering when creating deletion markers, so that it can efficiently list all items in the store and determine which items are deleted. Deletion markers are written to the `objects/` prefix as `{name}.{version}.{id}.DELETED` where `{id}` is `Uuid::nil()` (all zeros) — since `.DELETED` sorts after any `LDS` timestamp suffix, a lexicographic scan naturally surfaces the latest state of each item.
 - metadata will be json documents. All metadata documents include a `metadata_version` field for future schema evolution, and a `user_metadata` sub-object for arbitrary user-supplied key-value pairs (kept separate from system fields to support independent indexing). For structured (Arrow) data, the data payload is stored as Feather v2 (Arrow IPC file format) with the schema embedded in the file footer. The `content_type` field records the compression codec used:
   ```json
   {
