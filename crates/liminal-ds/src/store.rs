@@ -951,8 +951,8 @@ impl LiminalDS {
     /// Writes a deletion marker for `name` to the last layer.
     ///
     /// The marker reuses the `(version, uuid)` of the latest version so that
-    /// it shares the same dedup key in listings. If the item does not exist,
-    /// a marker with a fresh timestamp and nil UUID is written.
+    /// it shares the same dedup key in listings. Returns
+    /// [`LiminalDsError::ItemNotFound`] if the item does not exist.
     #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
         let t = Instant::now();
@@ -963,10 +963,10 @@ impl LiminalDS {
 
         let name = validate_write_target(name, layer)?;
 
-        let (version, id) = self
-            .resolve_latest_version_key(&name)
-            .await?
-            .unwrap_or_else(|| (LdsTimestamp::now(), Uuid::nil()));
+        let (version, id) = match self.resolve_latest_version_key(&name).await? {
+            Some(vk) => vk,
+            None => return Err(LiminalDsError::ItemNotFound { name }),
+        };
 
         self.write_deletion_marker(&name, &version, &id).await?;
 
@@ -1052,7 +1052,9 @@ impl LiminalDS {
 
     /// Logically delete multiple items by name and/or prefix.
     ///
-    /// For each entry in `names`, a deletion marker is written directly.
+    /// For each entry in `names`, the latest version is resolved and a deletion
+    /// marker is written. Names that do not exist are reported as
+    /// [`LiminalDsError::ItemNotFound`] in [`BatchDeleteResult::errors`].
     /// For each entry in `prefixes`, live items matching the prefix are
     /// discovered via [`list`] and then deletion markers are written for each.
     ///
@@ -1163,7 +1165,8 @@ impl LiminalDS {
                     targets.insert(canonical, (version, id));
                 }
                 Ok(None) => {
-                    targets.insert(canonical, (LdsTimestamp::now(), Uuid::nil()));
+                    let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
+                    result.errors.push((canonical, err));
                 }
                 Err(e) => {
                     result.errors.push((canonical, e));
