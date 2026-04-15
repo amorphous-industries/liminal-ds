@@ -334,7 +334,7 @@ impl LiminalDS {
             .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
         let meta_full_key = layer.full_key(&metadata_key(&entry.id));
         let metadata_bytes =
-            self.get_object_bytes(&bucket.to_string(), &meta_full_key, &name).await?;
+            self.get_object_bytes(bucket, &meta_full_key, &name).await?;
         let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata resolved");
         Ok((metadata, layer_idx))
@@ -1349,8 +1349,24 @@ fn adjacency_dedup<'a>(
                     // Same (name, version) — apply LWW.
                     let replace = if layer_idx != cur_layer {
                         layer_idx > cur_layer
+                    } else if entry.is_deleted != cur_entry.is_deleted {
+                        // Same layer: deletion marker wins over live.
+                        entry.is_deleted
                     } else {
-                        entry.is_deleted && !cur_entry.is_deleted
+                        // Same layer, same liveness — deterministic
+                        // tie-break on max UUID (pathological duplicate).
+                        if cur_entry.id != entry.id {
+                            warn!(
+                                name = %entry.name,
+                                version = %entry.version,
+                                id_a = %cur_entry.id,
+                                id_b = %entry.id,
+                                layer = cur_layer,
+                                "duplicate live objects for same (name, version) on one layer; \
+                                 picking max UUID"
+                            );
+                        }
+                        entry.id > cur_entry.id
                     };
                     if replace {
                         current = Some((entry, layer_idx));
