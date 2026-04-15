@@ -5,9 +5,11 @@ use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchIterator;
 use bytes::Bytes;
 use chrono::{Datelike, Timelike};
+use futures_util::stream::{self, StreamExt};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
+use uuid::Uuid;
 
 use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
@@ -351,6 +353,12 @@ fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
             .get_type()
             .name()
             .is_ok_and(|n| n == "bytearray" || n == "memoryview")
+}
+
+/// Parse a UUID string, returning `PyValueError` on invalid input.
+fn parse_uuid(s: &str) -> PyResult<Uuid> {
+    s.parse::<Uuid>()
+        .map_err(|e| PyValueError::new_err(format!("invalid UUID '{s}': {e}")))
 }
 
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes.
@@ -1610,6 +1618,277 @@ impl PyLiminalDS {
                     .iter()
                     .map(|(name, err)| {
                         let pair = PyTuple::new(py, &[name.as_str(), &err.to_string()])?;
+                        Ok(pair)
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let errors_list = PyList::new(py, &errors)?;
+                dict.set_item("errors", errors_list)?;
+
+                Ok(dict.into_any().unbind())
+            })
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // *_by_id methods
+    // ------------------------------------------------------------------
+
+    /// Fetch metadata for an item by UUID.
+    ///
+    /// Returns a metadata dict identical in shape to :meth:`get_metadata`.
+    /// Raises ``KeyError`` if no live item with this UUID exists.
+    fn get_metadata_by_id<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let uuid = parse_uuid(&id)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (meta, layer_idx) = inner
+                .get_metadata_by_id(&uuid)
+                .await
+                .map_err(map_err)?;
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| metadata_to_dict(py, meta, layer))
+        })
+    }
+
+    /// Retrieve an item by UUID. Returns ``(data, metadata_dict)``.
+    ///
+    /// Auto-deserializes based on stored content type (same as :meth:`get`).
+    /// Raises ``KeyError`` if no live item with this UUID exists.
+    fn get_by_id<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let uuid = parse_uuid(&id)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (data, meta, layer_idx) = inner
+                .get_by_id(&uuid)
+                .await
+                .map_err(map_err)?;
+
+            let parsed = match &meta.content_type {
+                ContentType::Json { compression } => {
+                    let decompressed = json_codec::decompress(data, *compression)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    let value: serde_json::Value = serde_json::from_slice(&decompressed)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    ParsedItem::Json(value)
+                }
+                ContentType::Feather { .. } => {
+                    let batch = liminal_ds::feather::decode(&data)
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                    ParsedItem::Feather(batch)
+                }
+                ContentType::Binary { .. } => ParsedItem::Binary(data),
+                ContentType::Deleted => {
+                    return Err(PyKeyError::new_err(format!(
+                        "Item not found: '{id}'"
+                    )));
+                }
+            };
+
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_data = match parsed {
+                    ParsedItem::Json(value) => serde_value_to_py(py, value)?,
+                    ParsedItem::Feather(batch) => recordbatch_to_py(py, batch)?,
+                    ParsedItem::Binary(data) => PyBytes::new(py, &data).into_any(),
+                };
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// Retrieve an item by UUID as a pyarrow RecordBatch.
+    /// Returns ``(RecordBatch, metadata_dict)``.
+    ///
+    /// Raises ``ValueError`` if the stored content type is not Feather.
+    /// Raises ``KeyError`` if no live item with this UUID exists.
+    fn get_feather_by_id<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let uuid = parse_uuid(&id)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (batch, meta, layer_idx) = inner
+                .get_feather_by_id(&uuid)
+                .await
+                .map_err(map_err)?;
+
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_batch = recordbatch_to_py(py, batch)?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_batch, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// Retrieve an item by UUID as a deserialized JSON value.
+    /// Returns ``(data, metadata_dict)``.
+    ///
+    /// Raises ``ValueError`` if the stored content type is not JSON.
+    /// Raises ``KeyError`` if no live item with this UUID exists.
+    fn get_json_by_id<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let uuid = parse_uuid(&id)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (value, meta, layer_idx) = inner
+                .get_json_by_id(&uuid)
+                .await
+                .map_err(map_err)?;
+
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let py_data = serde_value_to_py(py, value)?;
+                let py_meta: Bound<'_, PyAny> = metadata_to_dict(py, meta, layer)?.into_bound(py);
+                Ok(PyTuple::new(py, [py_data, py_meta])?.into_any().unbind())
+            })
+        })
+    }
+
+    /// Delete an item by UUID. Writes a deletion marker.
+    ///
+    /// Raises ``KeyError`` if no live item with this UUID exists.
+    fn delete_by_id<'py>(&self, py: Python<'py>, id: String) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let uuid = parse_uuid(&id)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete_by_id(&uuid).await.map_err(map_err)?;
+            Ok(())
+        })
+    }
+
+    /// Retrieve multiple items by UUID concurrently.
+    ///
+    /// Returns a list of the same length as `ids`. Each element is either a
+    /// ``(data, metadata_dict)`` tuple (on success) or an exception object
+    /// (on per-item failure). A failed item does **not** abort the batch.
+    #[pyo3(signature = (ids, *, concurrency=None))]
+    fn batch_get_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        ids: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let parsed_ids: Vec<Uuid> = ids
+            .iter()
+            .map(|s| parse_uuid(s))
+            .collect::<PyResult<Vec<_>>>()?;
+
+        let inner = self.inner.clone();
+        let concurrency = concurrency.unwrap_or(16);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let fetch_results: Vec<Result<(ParsedItem, SystemMetadata, usize), PyErr>> =
+                stream::iter(parsed_ids.into_iter())
+                    .map(|uuid| {
+                        let inner = inner.clone();
+                        async move {
+                            let (data, meta, layer_idx) = inner
+                                .get_by_id(&uuid)
+                                .await
+                                .map_err(map_err)?;
+
+                            let parsed = match &meta.content_type {
+                                ContentType::Json { compression } => {
+                                    let decompressed = json_codec::decompress(data, *compression)
+                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                    let value: serde_json::Value =
+                                        serde_json::from_slice(&decompressed)
+                                            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                    ParsedItem::Json(value)
+                                }
+                                ContentType::Feather { .. } => {
+                                    let batch = liminal_ds::feather::decode(&data)
+                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                    ParsedItem::Feather(batch)
+                                }
+                                ContentType::Binary { .. } => ParsedItem::Binary(data),
+                                ContentType::Deleted => {
+                                    return Err(PyKeyError::new_err(format!(
+                                        "Item not found: '{}'", uuid
+                                    )));
+                                }
+                            };
+                            Ok((parsed, meta, layer_idx))
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for result in fetch_results {
+                    match result {
+                        Ok((parsed, meta, layer_idx)) => {
+                            let py_obj = match parsed {
+                                ParsedItem::Json(value) => serde_value_to_py(py, value)?,
+                                ParsedItem::Feather(batch) => recordbatch_to_py(py, batch)?,
+                                ParsedItem::Binary(data) => PyBytes::new(py, &data).into_any(),
+                            };
+                            let layer = get_layer(&inner, layer_idx)?;
+                            let py_meta: Bound<'_, PyAny> =
+                                metadata_to_dict(py, meta, layer)?.into_bound(py);
+                            let tuple = PyTuple::new(py, [py_obj, py_meta])?;
+                            list.append(tuple)?;
+                        }
+                        Err(e) => {
+                            list.append(e.value(py))?;
+                        }
+                    }
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
+    /// Delete multiple items by UUID concurrently.
+    ///
+    /// Returns a dict with ``deleted`` (list of UUID strings) and ``errors``
+    /// (list of ``(id, message)`` pairs).
+    #[pyo3(signature = (ids, *, concurrency=None))]
+    fn batch_delete_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        ids: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        let parsed_ids: Vec<Uuid> = ids
+            .iter()
+            .map(|s| parse_uuid(s))
+            .collect::<PyResult<Vec<_>>>()?;
+
+        let inner = self.inner.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let result = inner.batch_delete_by_id(&parsed_ids, concurrency).await;
+
+            Python::attach(|py| {
+                let dict = PyDict::new(py);
+
+                let deleted = PyList::new(py, &result.deleted)?;
+                dict.set_item("deleted", deleted)?;
+
+                let errors: Vec<_> = result
+                    .errors
+                    .iter()
+                    .map(|(id, err)| {
+                        let pair = PyTuple::new(py, &[id.as_str(), &err.to_string()])?;
                         Ok(pair)
                     })
                     .collect::<PyResult<Vec<_>>>()?;
