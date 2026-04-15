@@ -41,7 +41,7 @@ def _run(coro: Any) -> Any:
 @click.command()
 @click.argument("prefix", required=False, default=None)
 @click.option("-l", "long", is_flag=True, help="Long format (fetch full metadata).")
-@click.option("-a", "all_", is_flag=True, help="Include deleted items.")
+@click.option("-a", "--include-deleted", "all_", is_flag=True, help="Include deleted items.")
 @click.option("-R", "--recursive", is_flag=True, help="List all items recursively.")
 @click.option("--versions", "versions_name", default=None, help="List all versions of NAME.")
 @click.option("--limit", type=int, default=None, help="Max items to show.")
@@ -88,7 +88,7 @@ def ls(
     if recursive or versions_name is not None:
         emit_items(items, long=long, json_output=json_output)
     else:
-        _emit_hierarchy(items, prefix, long=long, json_output=json_output)
+        _emit_hierarchy(items, prefix, long=long, json_output=json_output, limit=limit)
 
 
 def _emit_hierarchy(
@@ -97,6 +97,7 @@ def _emit_hierarchy(
     *,
     long: bool,
     json_output: bool,
+    limit: int | None = None,
 ) -> None:
     """Group items into first-level entries and directory prefixes."""
     # Normalize prefix so we can strip it from names.
@@ -118,14 +119,26 @@ def _emit_hierarchy(
             full_dir = strip + dir_name
             dirs[full_dir] = None
 
+    # Apply limit to the displayed entries (dirs + leaves combined).
+    dir_list = list(dirs)
+    if limit is not None:
+        total = len(dir_list) + len(leaves)
+        if total > limit:
+            # Directories are shown first; cap them, then cap remaining leaves.
+            if len(dir_list) >= limit:
+                dir_list = dir_list[:limit]
+                leaves = []
+            else:
+                leaves = leaves[: limit - len(dir_list)]
+
     if json_output:
-        entries: list[dict[str, Any]] = [{"name": d, "type": "prefix"} for d in dirs]
+        entries: list[dict[str, Any]] = [{"name": d, "type": "prefix"} for d in dir_list]
         entries.extend(item for item in leaves)
         emit_json(entries)
         return
 
     # Print directories first, then leaf items.
-    for d in dirs:
+    for d in dir_list:
         click.echo(d)
     if leaves:
         emit_items(leaves, long=long, json_output=False)
@@ -336,8 +349,7 @@ def rm(
     \b
     lds rm NAME              Soft-delete a single item.
     lds rm -R PREFIX         Soft-delete all items under PREFIX.
-    lds rm --hard NAME       Hard-delete a single item (physical S3 removal).
-    lds rm --hard -R PREFIX  Hard-delete all items under PREFIX.
+    lds rm --hard -R PREFIX  Hard-delete all items under PREFIX (physical S3 removal).
     """
     json_output = ctx.obj["json_output"]
 
@@ -346,6 +358,11 @@ def rm(
 
     if dry_run and not hard:
         raise click.UsageError("--dry-run can only be used with --hard.")
+
+    if hard and not recursive:
+        raise click.UsageError(
+            "--hard requires -R/--recursive (hard delete operates as a prefix match)."
+        )
 
     store = _store_for(ctx, name)
 

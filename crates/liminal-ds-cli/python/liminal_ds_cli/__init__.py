@@ -21,16 +21,21 @@ def _load_config() -> dict[str, Any]:
         return tomllib.load(f)
 
 
-def _all_stores(cli_stores: tuple[str, ...]) -> list[str]:
-    """Return ALL known store roots: config file stores + --store flags (deduplicated)."""
+def _config_stores() -> list[str]:
+    """Load and validate the stores list from the config file."""
     config = _load_config()
-    config_stores = config.get("stores", [])
-    if not isinstance(config_stores, list) or not all(isinstance(s, str) for s in config_stores):
+    stores = config.get("stores", [])
+    if not isinstance(stores, list) or not all(isinstance(s, str) for s in stores):
         click.echo(f"Error: 'stores' in {CONFIG_PATH} must be a list of strings.", err=True)
         sys.exit(1)
+    return stores
+
+
+def _all_stores(cli_stores: tuple[str, ...]) -> list[str]:
+    """Return ALL known store roots: config file stores + --store flags (deduplicated)."""
     seen: set[str] = set()
     result: list[str] = []
-    for s in list(config_stores) + list(cli_stores):
+    for s in list(_config_stores()) + list(cli_stores):
         if s not in seen:
             seen.add(s)
             result.append(s)
@@ -41,12 +46,7 @@ def _resolve_stores(cli_stores: tuple[str, ...]) -> list[str]:
     """Return the store list from --store flags, falling back to config file."""
     if cli_stores:
         return list(cli_stores)
-    config = _load_config()
-    stores = config.get("stores", [])
-    if not isinstance(stores, list) or not all(isinstance(s, str) for s in stores):
-        click.echo(f"Error: 'stores' in {CONFIG_PATH} must be a list of strings.", err=True)
-        sys.exit(1)
-    return stores
+    return _config_stores()
 
 
 def _s3_root_to_lds_path(s3_root: str) -> tuple[str, str] | None:
@@ -66,7 +66,7 @@ def _match_uri_to_store(uri: str, store_roots: list[str]) -> str | None:
 
     Returns the matching s3:// root, or None if no store matches.
     """
-    parsed = urlparse(uri.split("?")[0])  # strip ?version=...
+    parsed = urlparse(uri)
     if parsed.scheme != "lds" or not parsed.hostname:
         return None
 
