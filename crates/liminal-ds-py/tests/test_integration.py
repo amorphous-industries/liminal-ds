@@ -203,6 +203,11 @@ class TestListVersions:
         assert len(versions) == 1
         assert versions[0]["is_deleted"]
 
+    async def test_list_versions_versioned_uri_raises(self, store):
+        """list_versions with a versioned URI should raise ValueError synchronously."""
+        with pytest.raises(ValueError, match="[Vv]ersioned"):
+            store.list_versions("item?version=LDS20260308.143022.518734Z")
+
 
 # ---------------------------------------------------------------------------
 # delete
