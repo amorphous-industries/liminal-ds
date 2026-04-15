@@ -17,8 +17,12 @@ VersionArg = str | datetime.datetime
 #: Accepted user_metadata argument: any JSON-serialisable value.
 UserMetadata = Any
 
-#: Valid Arrow compression values.
+#: Valid Arrow compression codec values.
 Compression = Literal["lz4", "zstd", "none"]
+
+#: Compression argument for :meth:`~LiminalDS.put`, which additionally accepts
+#: ``"default"`` (resolves to ``"none"`` for JSON and ``"lz4"`` for Feather).
+PutCompression = Literal["lz4", "zstd", "none", "default"]
 
 # ---------------------------------------------------------------------------
 # Metadata dict
@@ -202,7 +206,7 @@ class LiminalDS:
         content_type: Literal["json", "feather", "binary"],
         user_metadata: UserMetadata | None = None,
         mime_type: str | None = None,
-        compression: Compression = "lz4",
+        compression: PutCompression = "default",
     ) -> MetadataDict:
         """Store *data* under *name* with automatic serialization. Returns a metadata dict.
 
@@ -549,6 +553,8 @@ class LiminalDS:
         name: str,
         data: Any,
         user_metadata: UserMetadata | None = None,
+        *,
+        compression: Compression = "none",
     ) -> MetadataDict:
         """Store a JSON-serializable Python object. Returns a metadata dict.
 
