@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import click
+
+from liminal_ds_cli._output import (
+    emit_hard_delete_result,
+    emit_items,
+    emit_json,
+    emit_metadata,
+    warn_binary_tty,
+)
+
+
+def _store(ctx: click.Context) -> Any:
+    from liminal_ds_cli import get_store
+
+    return get_store(ctx)
+
+
+def _run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------------
+# ls
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("prefix", required=False, default=None)
+@click.option("-l", "long", is_flag=True, help="Long format (fetch full metadata).")
+@click.option("-a", "all_", is_flag=True, help="Include deleted items.")
+@click.option("--versions", "versions_name", default=None, help="List all versions of NAME.")
+@click.option("--limit", type=int, default=None, help="Max items to show.")
+@click.pass_context
+def ls(
+    ctx: click.Context,
+    prefix: str | None,
+    long: bool,
+    all_: bool,
+    versions_name: str | None,
+    limit: int | None,
+) -> None:
+    """List items in the store."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    async def _ls() -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if versions_name is not None:
+            async for entry in store.list_versions(versions_name, fetch_metadata=long):
+                items.append(entry)
+                if limit and len(items) >= limit:
+                    break
+        else:
+            async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):
+                items.append(entry)
+                if limit and len(items) >= limit:
+                    break
+        return items
+
+    items = _run(_ls())
+    emit_items(items, long=long, json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# cat
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name")
+@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.pass_context
+def cat(ctx: click.Context, name: str, version_: str | None) -> None:
+    """Print item content to stdout."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    data, meta = _run(store.get(name, version=version_))
+    content_type = meta.get("content_type", {})
+    ct = content_type.get("type", "") if isinstance(content_type, dict) else str(content_type)
+
+    if json_output:
+        if ct == "json":
+            emit_json({"data": data, "metadata": meta})
+        elif ct == "feather":
+            emit_json({"data": _feather_summary(data), "metadata": meta})
+        else:
+            emit_json({"data": f"<{len(data)} bytes>", "metadata": meta})
+        return
+
+    if ct == "json":
+        click.echo(json.dumps(data, indent=2))
+    elif ct == "feather":
+        _print_feather(data)
+    else:
+        warn_binary_tty()
+        sys.stdout.buffer.write(data if isinstance(data, bytes) else bytes(data))
+
+
+# ---------------------------------------------------------------------------
+# get
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name")
+@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("-o", "--output", "output_path", required=True, help="Output file path.")
+@click.pass_context
+def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -> None:
+    """Download item data to a file."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    data, meta = _run(store.get(name, version=version_))
+    content_type = meta.get("content_type", {})
+    ct = content_type.get("type", "") if isinstance(content_type, dict) else str(content_type)
+
+    path = Path(output_path)
+    if ct == "json":
+        path.write_text(json.dumps(data, indent=2))
+    elif isinstance(data, bytes):
+        path.write_bytes(data)
+    else:
+        path.write_bytes(bytes(data))
+
+    if json_output:
+        emit_json({"file": str(path), "metadata": meta})
+    else:
+        click.echo(f"wrote {path} ({meta.get('size', '?')} bytes)")
+
+
+# ---------------------------------------------------------------------------
+# info
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name")
+@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.pass_context
+def info(ctx: click.Context, name: str, version_: str | None) -> None:
+    """Show metadata without downloading data."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    uri = name
+    if version_:
+        uri = f"{name}?version={version_}"
+
+    meta = _run(store.get_metadata(uri))
+    emit_metadata(meta, json_output)
+
+
+# ---------------------------------------------------------------------------
+# put
+# ---------------------------------------------------------------------------
+
+
+_EXT_TO_CONTENT_TYPE = {
+    ".json": "json",
+    ".feather": "feather",
+    ".arrow": "feather",
+}
+
+
+@click.command()
+@click.argument("name")
+@click.argument("file", type=click.Path(exists=True), required=False, default=None)
+@click.option(
+    "--content-type",
+    "content_type",
+    type=click.Choice(["json", "feather", "binary"]),
+    default=None,
+    help="Content type. Inferred from file extension if omitted.",
+)
+@click.option(
+    "--compression",
+    type=click.Choice(["none", "lz4", "zstd"]),
+    default=None,
+    help="Compression codec.",
+)
+@click.option("--user-metadata", default=None, help="JSON string for user_metadata.")
+@click.pass_context
+def put(
+    ctx: click.Context,
+    name: str,
+    file: str | None,
+    content_type: str | None,
+    compression: str | None,
+    user_metadata: str | None,
+) -> None:
+    """Store data from FILE or stdin."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    # Read data.
+    if file is None:
+        if sys.stdin.isatty():
+            click.echo("Reading from stdin (press Ctrl-D when done)...", err=True)
+        raw = sys.stdin.buffer.read()
+    else:
+        raw = Path(file).read_bytes()
+
+    # Infer content type from file extension if not specified.
+    if content_type is None and file is not None:
+        ext = Path(file).suffix.lower()
+        content_type = _EXT_TO_CONTENT_TYPE.get(ext)
+    if content_type is None:
+        content_type = "binary"
+
+    um = json.loads(user_metadata) if user_metadata else None
+
+    kwargs: dict[str, Any] = {"user_metadata": um}
+    if compression is not None:
+        kwargs["compression"] = compression
+
+    if content_type == "json":
+        data = json.loads(raw)
+        meta = _run(store.put_json(name, data, **kwargs))
+    else:
+        meta = _run(store.put(name, raw, content_type, **kwargs))
+
+    emit_metadata(meta, json_output)
+
+
+# ---------------------------------------------------------------------------
+# rm
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name", required=False, default=None)
+@click.option("--batch", is_flag=True, help="Batch delete mode.")
+@click.option("--hard", "hard_target", default=None, help="Hard delete TARGET.")
+@click.option("--dry-run", is_flag=True, help="Preview hard deletion without mutating.")
+@click.option("--name", "batch_names", multiple=True, help="Names for batch delete.")
+@click.option("--prefix", "batch_prefixes", multiple=True, help="Prefixes for batch delete.")
+@click.option("--concurrency", type=int, default=None, help="Concurrency for batch delete.")
+@click.pass_context
+def rm(
+    ctx: click.Context,
+    name: str | None,
+    batch: bool,
+    hard_target: str | None,
+    dry_run: bool,
+    batch_names: tuple[str, ...],
+    batch_prefixes: tuple[str, ...],
+    concurrency: int | None,
+) -> None:
+    """Delete items from the store."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    if hard_target is not None:
+        _rm_hard(store, hard_target, dry_run, json_output)
+    elif batch:
+        _rm_batch(store, batch_names, batch_prefixes, concurrency, json_output)
+    elif name is not None:
+        _run(store.delete(name))
+        if json_output:
+            emit_json({"deleted": name})
+        else:
+            click.echo(f"deleted: {name}")
+    else:
+        raise click.UsageError("Provide a NAME, --batch, or --hard TARGET.")
+
+
+def _rm_batch(
+    store: Any,
+    names: tuple[str, ...],
+    prefixes: tuple[str, ...],
+    concurrency: int | None,
+    json_output: bool,
+) -> None:
+    if not names and not prefixes:
+        raise click.UsageError("--batch requires at least one --name or --prefix.")
+    kwargs: dict[str, Any] = {}
+    if concurrency is not None:
+        kwargs["concurrency"] = concurrency
+    result = _run(store.batch_delete(names=list(names), prefixes=list(prefixes), **kwargs))
+    if json_output:
+        emit_json(result)
+    else:
+        for n in result.get("deleted", []):
+            click.echo(f"deleted: {n}")
+        for n, msg in result.get("errors", []):
+            click.echo(f"error: {n}: {msg}", err=True)
+
+
+def _rm_hard(store: Any, target: str, dry_run: bool, json_output: bool) -> None:
+    from liminal_ds_deleter import hard_delete
+
+    result = _run(hard_delete(store, target, dry_run=dry_run))
+    emit_hard_delete_result(result, json_output)
+
+
+# ---------------------------------------------------------------------------
+# layers
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.pass_context
+def layers(ctx: click.Context) -> None:
+    """Show configured store layers."""
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    layer_list = store.layers
+    if json_output:
+        emit_json(layer_list)
+    else:
+        for layer in layer_list:
+            click.echo(layer)
+
+
+# ---------------------------------------------------------------------------
+# lineage
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name")
+@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("--depth", type=int, default=None, help="Max hops to follow.")
+@click.option("--check-fresh", is_flag=True, help="Check if each item is at latest version.")
+@click.pass_context
+def lineage(
+    ctx: click.Context,
+    name: str,
+    version_: str | None,
+    depth: int | None,
+    check_fresh: bool,
+) -> None:
+    """Trace data provenance via parent metadata."""
+    from liminal_ds import get_lineage
+
+    store = _store(ctx)
+    json_output = ctx.obj["json_output"]
+
+    kwargs: dict[str, Any] = {}
+    if version_ is not None:
+        kwargs["version"] = version_
+    if depth is not None:
+        kwargs["depth"] = depth
+    if check_fresh:
+        kwargs["check_fresh"] = True
+
+    graph = _run(get_lineage([store], name, **kwargs))
+
+    if json_output:
+        emit_json(graph)
+        return
+
+    # Human-readable: show each node with its parents and children.
+    for uri, node in graph.items():
+        meta = node.get("metadata", {})
+        click.echo(f"{uri}")
+        click.echo(f"  version:  {meta.get('version', '?')}")
+        if node.get("latest_version"):
+            fresh = "yes" if meta.get("version") == node["latest_version"] else "no"
+            click.echo(f"  fresh:    {fresh} (latest: {node['latest_version']})")
+        parents = node.get("parents", [])
+        if parents:
+            click.echo(f"  parents:  {', '.join(parents)}")
+        children = node.get("children", [])
+        if children:
+            click.echo(f"  children: {', '.join(children)}")
+        click.echo()
+
+
+# ---------------------------------------------------------------------------
+# Feather helpers
+# ---------------------------------------------------------------------------
+
+
+def _feather_summary(data: Any) -> dict[str, Any]:
+    """Build a JSON-friendly summary of a feather RecordBatch."""
+    try:
+        return {
+            "num_rows": data.num_rows,
+            "num_columns": data.num_columns,
+            "schema": [{"name": field.name, "type": str(field.type)} for field in data.schema],
+        }
+    except Exception:
+        return {"repr": repr(data)}
+
+
+def _print_feather(data: Any) -> None:
+    """Print a human-readable summary of a feather RecordBatch."""
+    try:
+        click.echo(f"rows: {data.num_rows}  columns: {data.num_columns}")
+        click.echo()
+        for field in data.schema:
+            click.echo(f"  {field.name}: {field.type}")
+    except Exception:
+        click.echo(repr(data))
