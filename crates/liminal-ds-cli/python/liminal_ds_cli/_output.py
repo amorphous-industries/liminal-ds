@@ -85,9 +85,9 @@ def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> No
         return
 
     if long:
-        columns = ["name", "version", "size", "content_type", "written_at", "is_deleted"]
+        columns = ["name", "version", "size", "content_type", "written_at"]
     else:
-        columns = ["name", "version", "is_deleted"]
+        columns = ["name", "version"]
 
     # Filter columns to only those present in the data.
     present = [c for c in columns if c in items[0]]
