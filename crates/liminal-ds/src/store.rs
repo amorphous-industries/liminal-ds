@@ -6,7 +6,9 @@ use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::stream::{self, StreamExt};
+use async_stream::stream;
+use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
+use std::pin::Pin;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -252,7 +254,7 @@ impl LiminalDS {
                 let bucket = bucket.to_string();
                 layers_scanned += 1;
 
-                let parsed_keys = self.list_objects_prefix(layer, &version_prefix).await?;
+                let parsed_keys = self.list_objects_prefix(layer, &version_prefix).try_collect::<Vec<_>>().await?;
                 // Find the Version key matching our exact version (skip deletions).
                 // If multiple concrete keys exist for the same logical
                 // version, select deterministically by choosing the maximum
@@ -302,7 +304,7 @@ impl LiminalDS {
 
             let t_list = Instant::now();
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+                let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
                 for parsed in parsed_keys {
                     // The prefix `objects/{name}.` may over-match items whose
                     // names share a dot-prefix (e.g. "data" vs "data.csv").
@@ -386,63 +388,66 @@ impl LiminalDS {
     }
 
     /// Lists all `ParsedObjectKey`s under a given relative key prefix in a single layer.
-    /// Handles S3 pagination internally.
-    #[instrument(level = "debug", skip(self, layer), fields(prefix))]
-    async fn list_objects_prefix(
+    /// Handles S3 pagination internally, yielding each `ParsedObjectKey` individually.
+    fn list_objects_prefix(
         &self,
         layer: &Layer,
         prefix: &str,
-    ) -> Result<Vec<ParsedObjectKey>, LiminalDsError> {
-        let (bucket, key_prefix) = match layer.bucket_and_prefix() {
+    ) -> Pin<Box<dyn Stream<Item = Result<ParsedObjectKey, LiminalDsError>> + Send + '_>> {
+        let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
             Some(bp) => bp,
-            None => return Ok(vec![]),
+            None => return Box::pin(stream::empty()),
         };
-        let bucket = bucket.to_string();
-        let key_prefix = key_prefix.to_string();
+        let bucket = bucket_ref.to_string();
+        let key_prefix = key_prefix_ref.to_string();
         let full_prefix = layer.full_key(prefix);
+        let key_prefix_slash = format!("{key_prefix}/");
 
-        let mut results = Vec::new();
-        let mut continuation_token: Option<String> = None;
-        loop {
-            let mut req = self
-                .client
-                .list_objects_v2()
-                .bucket(&bucket)
-                .prefix(&full_prefix);
-            if let Some(ref token) = continuation_token {
-                req = req.continuation_token(token);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| {
-                    warn!(error = %e, "S3 ListObjectsV2 failed");
-                    LiminalDsError::S3(e.to_string())
-                })?;
+        Box::pin(stream! {
+            let mut continuation_token: Option<String> = None;
+            let mut total_keys: usize = 0;
+            debug!(%bucket, %full_prefix, "list_objects_prefix started");
+            loop {
+                let mut req = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&bucket)
+                    .prefix(&full_prefix);
+                if let Some(ref token) = continuation_token {
+                    req = req.continuation_token(token);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        warn!(error = %e, "S3 ListObjectsV2 failed");
+                        LiminalDsError::S3(e.to_string())
+                    })?;
 
-            for obj in resp.contents() {
-                if let Some(key) = obj.key() {
-                    let rel = if key_prefix.is_empty() {
-                        key.to_string()
-                    } else {
-                        key.strip_prefix(&format!("{key_prefix}/"))
-                            .unwrap_or(key)
-                            .to_string()
-                    };
-                    if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                        results.push(parsed);
+                for obj in resp.contents() {
+                    if let Some(key) = obj.key() {
+                        let rel = if key_prefix.is_empty() {
+                            key.to_string()
+                        } else {
+                            key.strip_prefix(&key_prefix_slash)
+                                .unwrap_or(key)
+                                .to_string()
+                        };
+                        if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                            total_keys += 1;
+                            yield Ok(parsed);
+                        }
                     }
                 }
-            }
 
-            if resp.is_truncated().unwrap_or(false) {
-                continuation_token = resp.next_continuation_token().map(|s| s.to_string());
-            } else {
-                break;
+                if resp.is_truncated().unwrap_or(false) {
+                    continuation_token = resp.next_continuation_token().map(|s| s.to_string());
+                } else {
+                    break;
+                }
             }
-        }
-        debug!(key_count = results.len(), "list_objects_prefix completed");
-        Ok(results)
+            debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_prefix completed");
+        })
     }
 
     /// For a Version key, fetches the metadata blob from `metadata/{id}`.
@@ -509,7 +514,7 @@ impl LiminalDS {
 
         let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
+            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).try_collect::<Vec<_>>().await?;
             for parsed in parsed_keys {
                 entries.push(Ok((ListEntry::from(parsed), layer_idx)));
             }
@@ -541,7 +546,7 @@ impl LiminalDS {
 
         let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).await?;
+            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).try_collect::<Vec<_>>().await?;
             for parsed in parsed_keys {
                 work.push((layer_idx, layer.clone(), parsed));
             }
@@ -594,7 +599,7 @@ impl LiminalDS {
 
         let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
             for parsed in parsed_keys {
                 if parsed.name() != name {
                     continue;
@@ -628,7 +633,7 @@ impl LiminalDS {
 
         let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
             for parsed in parsed_keys {
                 if parsed.name() != name {
                     continue;
@@ -874,7 +879,7 @@ impl LiminalDS {
         let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).await?;
+            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
             for parsed in parsed_keys {
                 if parsed.name() != name {
                     continue;
