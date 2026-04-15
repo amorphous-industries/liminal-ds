@@ -408,6 +408,20 @@ class LiminalDS:
         """
         ...
 
+    async def batch_get_metadata_by_id(
+        self,
+        ids: list[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[MetadataDict | Exception]:
+        """Fetch metadata for multiple items by UUID concurrently.
+
+        Each element of *ids* is a UUID string.  Returns a list of the same
+        length as *ids*.  Each element is either a metadata dict (on success)
+        or an exception object (on per-item failure).
+        """
+        ...
+
     async def batch_get_raw(
         self,
         uris: list[str],

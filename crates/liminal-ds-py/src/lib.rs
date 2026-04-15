@@ -935,6 +935,93 @@ impl PyLiminalDS {
         })
     }
 
+    /// Fetch metadata for multiple items by UUID concurrently.
+    ///
+    /// Each element of `ids` is a UUID string. Returns a list of the same
+    /// length as `ids`. Each element is either a metadata dict (on success)
+    /// or an exception object (on per-item failure).
+    ///
+    /// ```python
+    /// results = await store.batch_get_metadata_by_id(ids, concurrency=20)
+    /// for r in results:
+    ///     if isinstance(r, Exception):
+    ///         print("error:", r)
+    ///     else:
+    ///         print(r["name"], r["version"])
+    /// ```
+    #[pyo3(signature = (ids, *, concurrency=None))]
+    fn batch_get_metadata_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        ids: Vec<String>,
+        concurrency: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(c) = concurrency {
+            if c == 0 {
+                return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
+            }
+        }
+
+        // Parse UUIDs eagerly; record per-slot errors for invalid ones.
+        let parsed_ids: Vec<Result<Uuid, PyErr>> =
+            ids.into_iter().map(|s| parse_uuid(&s)).collect();
+
+        let inner = self.inner.clone();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut results: Vec<Option<Result<(SystemMetadata, usize), PyErr>>> =
+                (0..parsed_ids.len()).map(|_| None).collect();
+            let mut valid_indices: Vec<usize> = Vec::new();
+            let mut valid_uuids: Vec<Uuid> = Vec::new();
+
+            for (idx, parsed) in parsed_ids.into_iter().enumerate() {
+                match parsed {
+                    Ok(uuid) => {
+                        valid_indices.push(idx);
+                        valid_uuids.push(uuid);
+                    }
+                    Err(e) => {
+                        results[idx] = Some(Err(e));
+                    }
+                }
+            }
+
+            let fetch_results = inner
+                .batch_get_metadata_by_id(&valid_uuids, concurrency)
+                .await;
+
+            for (fetch_idx, fetch_result) in fetch_results.into_iter().enumerate() {
+                let orig_idx = valid_indices[fetch_idx];
+                results[orig_idx] = Some(match fetch_result {
+                    Ok(pair) => Ok(pair),
+                    Err(e) => Err(map_err(e)),
+                });
+            }
+
+            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                let list = PyList::empty(py);
+                for slot in results {
+                    let result = slot.ok_or_else(|| {
+                        PyRuntimeError::new_err(
+                            "internal error: missing batch_get_metadata_by_id result",
+                        )
+                    })?;
+                    match result {
+                        Ok((meta, layer_idx)) => {
+                            let layer = get_layer(&inner, layer_idx)?;
+                            let py_meta = metadata_to_dict(py, meta, layer)?;
+                            list.append(py_meta.into_bound(py))?;
+                        }
+                        Err(e) => {
+                            list.append(e.value(py))?;
+                        }
+                    }
+                }
+                Ok(list.into_any().unbind())
+            })
+        })
+    }
+
     /// Fetch raw bytes for multiple items concurrently.
     ///
     /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
