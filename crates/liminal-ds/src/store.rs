@@ -1165,10 +1165,8 @@ impl LiminalDS {
                     targets.insert(canonical, (version, id));
                 }
                 Ok(None) => {
-                    result.errors.push((
-                        canonical.clone(),
-                        LiminalDsError::ItemNotFound { name: canonical },
-                    ));
+                    let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
+                    result.errors.push((canonical, err));
                 }
                 Err(e) => {
                     result.errors.push((canonical, e));
