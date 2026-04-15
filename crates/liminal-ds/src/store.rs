@@ -8,7 +8,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
 use async_stream::{stream, try_stream};
-use futures_util::{Stream, TryStreamExt, future::try_join_all, stream::{self, StreamExt}};
+use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use std::collections::BinaryHeap;
 use std::pin::Pin;
 use tracing::{debug, info, instrument, warn, Span};
@@ -290,134 +290,54 @@ impl LiminalDS {
         version: Option<&LdsTimestamp>,
     ) -> Result<(SystemMetadata, usize), LiminalDsError> {
         let (name, effective_version) = resolve_read_target(name, version, &self.layers)?;
-        let version = effective_version.as_ref();
 
-        if let Some(v) = version {
-            // Specific version: scan layers from last to first so that the
-            // returned layer_idx reflects last-layer-wins semantics.
-            //
-            // Object keys now include a UUID segment that we don't know at
-            // lookup time, so we use a prefix listing to find the key that
-            // matches the requested version.
-            debug!(%v, "resolving specific version");
-            let version_prefix = format!("objects/{name}.{v}.");
-            let t = Instant::now();
-            let mut layers_scanned: u32 = 0;
-            for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
-                let (bucket, _) = match layer.bucket_and_prefix() {
-                    Some(bp) => bp,
-                    None => continue,
-                };
-                let bucket = bucket.to_string();
-                layers_scanned += 1;
+        // Build the S3 prefix: narrow to a single version if specified,
+        // or all versions for latest-version resolution.
+        let s3_prefix = match &effective_version {
+            Some(v) => format!("objects/{name}.{v}."),
+            None => objects_prefix(&name),
+        };
 
-                let parsed_keys = self.list_objects_prefix(layer, &version_prefix).try_collect::<Vec<_>>().await?;
-                // Find the Version key matching our exact version (skip deletions).
-                // If multiple concrete keys exist for the same logical
-                // version, select deterministically by choosing the maximum
-                // UUID so this path does not depend on listing order.
-                let mut duplicate_match = false;
-                let matching = parsed_keys
-                    .into_iter()
-                    .filter_map(|pk| match pk {
-                        ParsedObjectKey::Version { name: ref n, version: ver, id } if ver == *v && n == &name => {
-                            Some((ver, id))
-                        }
-                        _ => None,
-                    })
-                    .fold(None, |best: Option<(LdsTimestamp, Uuid)>, candidate| {
-                        if best.is_some() {
-                            duplicate_match = true;
-                        }
-                        match best {
-                            Some(current) if current.1 >= candidate.1 => Some(current),
-                            _ => Some(candidate),
-                        }
-                    });
-                if duplicate_match {
-                    warn!(name = %name, version = %v, "multiple objects found for exact version; using max UUID tie-break");
-                }
-                if let Some((_ver, id)) = matching {
-                    let full_key = layer.full_key(&metadata_key(&id));
-                    match self.get_object_bytes(&bucket, &full_key, &name).await {
-                        Ok(metadata_bytes) => {
-                            debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan");
-                            let metadata: SystemMetadata =
-                                serde_json::from_slice(&metadata_bytes)?;
-                            return Ok((metadata, layer_idx));
-                        }
-                        Err(LiminalDsError::ItemNotFound { .. }) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            debug!(elapsed_ms = t.elapsed().as_millis() as u64, layers_scanned, "version scan (not found)");
-            Err(LiminalDsError::ItemNotFound { name })
+        let t = Instant::now();
+        let stream = self.version_entry_stream(&name, &s3_prefix);
+        futures_util::pin_mut!(stream);
+
+        // For specific version: the stream should yield exactly one entry
+        // (or its deletion marker). For latest: consume to the end and
+        // take the last entry (highest version wins via sorted merge).
+        let winning = if effective_version.is_some() {
+            // Specific version: take the first (and only) deduped entry.
+            stream.next().await
         } else {
-            // Latest version: list all layers, collect all version/deletion keys, apply LWW.
-            debug!("resolving latest version");
-            let prefix = objects_prefix(&name);
-            let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
-
-            let t_list = Instant::now();
-            let layer_results = try_join_all(
-                self.layers.iter().enumerate().map(|(layer_idx, layer)| {
-                    let prefix = &prefix;
-                    let name = &name;
-                    async move {
-                        let parsed_keys = self.list_objects_prefix(layer, prefix).try_collect::<Vec<_>>().await?;
-                        let entries: Vec<_> = parsed_keys
-                            .into_iter()
-                            .filter(|parsed| parsed.name() == name.as_str())
-                            .map(|parsed| {
-                                let ts = match &parsed {
-                                    ParsedObjectKey::Version { version, .. } => *version,
-                                    ParsedObjectKey::Deletion { version, .. } => *version,
-                                };
-                                (ts, layer_idx, parsed)
-                            })
-                            .collect();
-                        Ok::<_, LiminalDsError>(entries)
-                    }
-                })
-            ).await?;
-            for entries in layer_results {
-                all_entries.extend(entries);
+            // Latest version: consume the entire stream, keep the last entry.
+            let mut last = None;
+            while let Some(result) = stream.next().await {
+                last = Some(result);
             }
-            debug!(elapsed_ms = t_list.elapsed().as_millis() as u64, entry_count = all_entries.len(), "list layers for latest version");
+            last
+        };
 
-            if all_entries.is_empty() {
-                return Err(LiminalDsError::ItemNotFound { name });
-            }
+        let (entry, layer_idx) = match winning {
+            Some(result) => result?,
+            None => return Err(LiminalDsError::ItemNotFound { name }),
+        };
 
-            // Last-writer-wins: highest timestamp wins; ties broken by layer_idx
-            // so the last (highest-index) layer takes precedence.
-            let (_, layer_idx, winning) = all_entries
-                .into_iter()
-                .max_by_key(|(ts, layer_idx, _)| (*ts, *layer_idx))
-                .unwrap();
-
-            match winning {
-                ParsedObjectKey::Deletion { .. } => {
-                    debug!(name = %name, "latest version is a deletion marker");
-                    Err(LiminalDsError::ItemNotFound { name })
-                }
-                ParsedObjectKey::Version { id, .. } => {
-                    let layer = &self.layers[layer_idx];
-                    let (bucket, _) = layer
-                        .bucket_and_prefix()
-                        .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-                    let bucket = bucket.to_string();
-                    let meta_full_key = layer.full_key(&metadata_key(&id));
-                    let t_fetch = Instant::now();
-                    let metadata_bytes =
-                        self.get_object_bytes(&bucket, &meta_full_key, &name).await?;
-                    let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
-                    debug!(elapsed_ms = t_fetch.elapsed().as_millis() as u64, "fetch winning metadata");
-                    Ok((metadata, layer_idx))
-                }
-            }
+        if entry.is_deleted {
+            debug!(name = %name, "version is a deletion marker");
+            return Err(LiminalDsError::ItemNotFound { name });
         }
+
+        // Fetch the metadata blob for the winning entry.
+        let layer = &self.layers[layer_idx];
+        let (bucket, _) = layer
+            .bucket_and_prefix()
+            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
+        let meta_full_key = layer.full_key(&metadata_key(&entry.id));
+        let metadata_bytes =
+            self.get_object_bytes(&bucket.to_string(), &meta_full_key, &name).await?;
+        let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata resolved");
+        Ok((metadata, layer_idx))
     }
 
     /// Retrieves a specific version of `name`, or the latest version if
@@ -648,8 +568,28 @@ impl LiminalDS {
                 uri: name.to_string(),
             });
         }
-        let name = resolved_name;
-        let prefix = objects_prefix(&name);
+        let prefix = objects_prefix(&resolved_name);
+        Ok(self.version_entry_stream(&resolved_name, &prefix))
+    }
+
+    /// Build a merged, deduped stream of `(ListEntry, layer_idx)` pairs from
+    /// all layers.
+    ///
+    /// `name` is the exact item name to filter on (the S3 prefix may be broader
+    /// than the exact name).  `s3_prefix` controls the `ListObjectsV2` prefix
+    /// sent to each layer — callers choose between:
+    /// - `objects/{name}.` — all versions of this item
+    /// - `objects/{name}.{version}.` — a single version across layers
+    ///
+    /// The returned stream is sorted by version (oldest first) with cross-layer
+    /// LWW dedup applied.  Deletion markers are always included.
+    fn version_entry_stream(
+        &self,
+        name: &str,
+        s3_prefix: &str,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let name = name.to_string();
+        let s3_prefix = s3_prefix.to_string();
 
         let layer_streams: Vec<_> = self
             .layers
@@ -657,10 +597,9 @@ impl LiminalDS {
             .enumerate()
             .map(|(layer_idx, layer)| {
                 let name = name.clone();
-                let s = self.list_objects_prefix(layer, &prefix);
-                // The S3 prefix `objects/{name}.` may match longer names
-                // (e.g. prefix "foo" matches "foobar"), so we still need
-                // an exact-name filter here.
+                let s = self.list_objects_prefix(layer, &s3_prefix);
+                // The S3 prefix may match longer names (e.g. prefix "foo"
+                // matches "foobar"), so we still need an exact-name filter.
                 Box::pin(s.filter_map(move |r| {
                     let name = name.clone();
                     async move {
@@ -678,9 +617,9 @@ impl LiminalDS {
             .collect();
 
         let merged = kway_merge(layer_streams);
-        // list_versions always includes deletions
+        // Always include deletions so callers can detect deleted items.
         let deduped = adjacency_dedup(merged, true);
-        Ok(Box::pin(deduped))
+        Box::pin(deduped)
     }
 
     /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
@@ -796,35 +735,13 @@ impl LiminalDS {
         name: &str,
     ) -> Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError> {
         let prefix = objects_prefix(name);
-        let layer_results = try_join_all(
-            self.layers.iter().enumerate().map(|(layer_idx, layer)| {
-                let prefix = &prefix;
-                async move {
-                    let parsed_keys = self.list_objects_prefix(layer, prefix).try_collect::<Vec<_>>().await?;
-                    let entries: Vec<_> = parsed_keys
-                        .into_iter()
-                        .filter(|parsed| parsed.name() == name)
-                        .map(|parsed| {
-                            let ts = *parsed.version();
-                            (ts, layer_idx, parsed)
-                        })
-                        .collect();
-                    Ok::<_, LiminalDsError>(entries)
-                }
-            })
-        ).await?;
-        let all_entries: Vec<_> = layer_results.into_iter().flatten().collect();
-
-        if all_entries.is_empty() {
-            return Ok(None);
+        let stream = self.version_entry_stream(name, &prefix);
+        futures_util::pin_mut!(stream);
+        let mut last: Option<(ListEntry, usize)> = None;
+        while let Some(result) = stream.next().await {
+            last = Some(result?);
         }
-
-        let (_, _, winning) = all_entries
-            .into_iter()
-            .max_by_key(|(ts, layer_idx, _)| (*ts, *layer_idx))
-            .unwrap();
-
-        Ok(Some((*winning.version(), winning.id())))
+        Ok(last.map(|(entry, _)| (entry.version, entry.id)))
     }
 
     /// Write a deletion marker for `(name, version, id)` to the write layer.
