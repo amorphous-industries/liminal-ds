@@ -5,6 +5,7 @@
 
 PYTHON_DIR := crates/liminal-ds-py
 DELETER_DIR := crates/liminal-ds-deleter
+CLI_DIR    := crates/liminal-ds-cli
 NOTEBOOKS  := notebooks
 
 help: ## Show this help
@@ -18,16 +19,20 @@ help: ## Show this help
 lint: ## Run ruff linter
 	cd $(PYTHON_DIR) && ruff check python/ tests/ ../../$(NOTEBOOKS)/
 	cd $(DELETER_DIR) && ruff check python/ tests/
+	cd $(CLI_DIR) && ruff check python/
 
 fmt: ## Check formatting (ruff)
 	cd $(PYTHON_DIR) && ruff format --check python/ tests/ ../../$(NOTEBOOKS)/
 	cd $(DELETER_DIR) && ruff format --check python/ tests/
+	cd $(CLI_DIR) && ruff format --check python/
 
 fmt-fix: ## Auto-fix formatting
 	cd $(PYTHON_DIR) && ruff format python/ tests/ ../../$(NOTEBOOKS)/
 	cd $(PYTHON_DIR) && ruff check --fix python/ tests/ ../../$(NOTEBOOKS)/
 	cd $(DELETER_DIR) && ruff format python/ tests/
 	cd $(DELETER_DIR) && ruff check --fix python/ tests/
+	cd $(CLI_DIR) && ruff format python/
+	cd $(CLI_DIR) && ruff check --fix python/
 
 typecheck: ## Run pyright type-checker
 	cd $(PYTHON_DIR) && pyright
