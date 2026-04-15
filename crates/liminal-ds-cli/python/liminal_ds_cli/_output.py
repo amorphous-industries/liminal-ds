@@ -14,7 +14,7 @@ def _serialize(obj: Any) -> Any:
         return obj.isoformat()
     if isinstance(obj, bytes):
         return f"<{len(obj)} bytes>"
-    return obj
+    return repr(obj)
 
 
 def emit_json(data: Any) -> None:

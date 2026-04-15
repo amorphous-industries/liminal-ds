@@ -88,7 +88,7 @@ def ls(
 
 @click.command()
 @click.argument("name")
-@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("--version", "version_", default=None, help="LDS timestamp.")
 @click.pass_context
 def cat(ctx: click.Context, name: str, version_: str | None) -> None:
     """Print item content to stdout."""
@@ -124,7 +124,7 @@ def cat(ctx: click.Context, name: str, version_: str | None) -> None:
 
 @click.command()
 @click.argument("name")
-@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("--version", "version_", default=None, help="LDS timestamp.")
 @click.option("-o", "--output", "output_path", required=True, help="Output file path.")
 @click.pass_context
 def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -> None:
@@ -157,12 +157,15 @@ def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -
 
 @click.command()
 @click.argument("name")
-@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("--version", "version_", default=None, help="LDS timestamp.")
 @click.pass_context
 def info(ctx: click.Context, name: str, version_: str | None) -> None:
     """Show metadata without downloading data."""
     store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
+
+    if version_ and "?" in name:
+        raise click.UsageError("Cannot use --version when NAME already contains a query string.")
 
     uri = name
     if version_:
@@ -186,7 +189,7 @@ _EXT_TO_CONTENT_TYPE = {
 
 @click.command()
 @click.argument("name")
-@click.argument("file", type=click.Path(exists=True), required=False, default=None)
+@click.argument("file", required=False, default=None)
 @click.option(
     "--content-type",
     "content_type",
@@ -215,12 +218,16 @@ def put(
     json_output = ctx.obj["json_output"]
 
     # Read data.
-    if file is None:
-        if sys.stdin.isatty():
+    if file is None or file == "-":
+        if file is None and sys.stdin.isatty():
             click.echo("Reading from stdin (press Ctrl-D when done)...", err=True)
         raw = sys.stdin.buffer.read()
+        file = None  # normalize "-" to None for extension inference below
     else:
-        raw = Path(file).read_bytes()
+        path = Path(file)
+        if not path.exists():
+            raise click.BadParameter(f"Path '{file}' does not exist.", param_hint="'FILE'")
+        raw = path.read_bytes()
 
     # Infer content type from file extension if not specified.
     if content_type is None and file is not None:
@@ -229,14 +236,24 @@ def put(
     if content_type is None:
         content_type = "binary"
 
-    um = json.loads(user_metadata) if user_metadata else None
+    if user_metadata:
+        try:
+            um = json.loads(user_metadata)
+        except json.JSONDecodeError as exc:
+            raise click.BadParameter("Invalid JSON for --user-metadata.") from exc
+    else:
+        um = None
 
     kwargs: dict[str, Any] = {"user_metadata": um}
     if compression is not None:
         kwargs["compression"] = compression
 
     if content_type == "json":
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            source = f"file '{file}'" if file is not None else "stdin"
+            raise click.ClickException(f"Invalid JSON from {source}.") from exc
         meta = _run(store.put_json(name, data, **kwargs))
     else:
         meta = _run(store.put(name, raw, content_type, **kwargs))
@@ -271,21 +288,26 @@ def rm(
     """Delete items from the store."""
     json_output = ctx.obj["json_output"]
 
+    if dry_run and hard_target is None:
+        raise click.UsageError("--dry-run can only be used with --hard TARGET.")
+
+    selected_modes = sum((name is not None, batch, hard_target is not None))
+    if selected_modes != 1:
+        raise click.UsageError("Provide exactly one of NAME, --batch, or --hard TARGET.")
+
     if hard_target is not None:
         store = _store_for(ctx, hard_target)
         _rm_hard(store, hard_target, dry_run, json_output)
     elif batch:
         store = _default_store(ctx)
         _rm_batch(store, batch_names, batch_prefixes, concurrency, json_output)
-    elif name is not None:
+    else:
         store = _store_for(ctx, name)
         _run(store.delete(name))
         if json_output:
             emit_json({"deleted": name})
         else:
             click.echo(f"deleted: {name}")
-    else:
-        raise click.UsageError("Provide a NAME, --batch, or --hard TARGET.")
 
 
 def _rm_batch(
@@ -344,7 +366,7 @@ def layers(ctx: click.Context) -> None:
 
 @click.command()
 @click.argument("name")
-@click.option("--version", "version_", default=None, help="LDS timestamp or lds:// URI.")
+@click.option("--version", "version_", default=None, help="LDS timestamp.")
 @click.option("--depth", type=int, default=None, help="Max hops to follow.")
 @click.option("--check-fresh", is_flag=True, help="Check if each item is at latest version.")
 @click.pass_context
