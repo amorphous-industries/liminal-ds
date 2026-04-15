@@ -1663,7 +1663,7 @@ impl PyLiminalDS {
     /// Return an async iterator over list results.
     ///
     /// When ``fetch_metadata`` is ``False`` (default), yields lightweight dicts
-    /// with keys ``name``, ``version``, ``is_deleted``, ``uri``.
+    /// with keys ``id``, ``name``, ``version``, ``is_deleted``, ``uri``.
     /// When ``True``, yields full metadata dicts.
     ///
     /// This streams results incrementally — memory usage is bounded
@@ -1678,40 +1678,60 @@ impl PyLiminalDS {
         let inner = self.inner.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
-        tokio::spawn(async move {
+        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             let inner2 = inner.clone();
             if fetch_metadata {
                 let stream = inner.list_with_metadata_stream(prefix.as_deref(), include_deleted);
                 futures_util::pin_mut!(stream);
-                while let Some(result) = stream.next().await {
-                    let py_result = match result {
-                        Err(e) => Err(map_err(e)),
-                        Ok((meta, layer_idx)) => {
-                            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                let layer = get_layer(&inner2, layer_idx)?;
-                                metadata_to_dict(py, meta, layer)
-                            })
+                loop {
+                    tokio::select! {
+                        item = stream.next() => {
+                            match item {
+                                None => break,
+                                Some(result) => {
+                                    let py_result = match result {
+                                        Err(e) => Err(map_err(e)),
+                                        Ok((meta, layer_idx)) => {
+                                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                let layer = get_layer(&inner2, layer_idx)?;
+                                                metadata_to_dict(py, meta, layer)
+                                            })
+                                        }
+                                    };
+                                    if tx.send(py_result).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if tx.send(py_result).await.is_err() {
-                        break;
+                        _ = tx.closed() => break,
                     }
                 }
             } else {
                 let stream = inner.list_stream(prefix.as_deref(), include_deleted);
                 futures_util::pin_mut!(stream);
-                while let Some(result) = stream.next().await {
-                    let py_result = match result {
-                        Err(e) => Err(map_err(e)),
-                        Ok((entry, layer_idx)) => {
-                            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                let layer = get_layer(&inner2, layer_idx)?;
-                                list_entry_to_dict(py, entry, layer)
-                            })
+                loop {
+                    tokio::select! {
+                        item = stream.next() => {
+                            match item {
+                                None => break,
+                                Some(result) => {
+                                    let py_result = match result {
+                                        Err(e) => Err(map_err(e)),
+                                        Ok((entry, layer_idx)) => {
+                                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                let layer = get_layer(&inner2, layer_idx)?;
+                                                list_entry_to_dict(py, entry, layer)
+                                            })
+                                        }
+                                    };
+                                    if tx.send(py_result).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if tx.send(py_result).await.is_err() {
-                        break;
+                        _ = tx.closed() => break,
                     }
                 }
             }
@@ -1719,6 +1739,7 @@ impl PyLiminalDS {
 
         Ok(PyListIter {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _handle: handle,
         })
     }
 
@@ -1733,54 +1754,77 @@ impl PyLiminalDS {
         fetch_metadata: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
+
+        // Validate the name eagerly so errors like VersionedUriNotAccepted
+        // surface immediately instead of being deferred to __anext__.
+        if fetch_metadata {
+            drop(
+                inner
+                    .list_versions_with_metadata_stream(&name)
+                    .map_err(map_err)?,
+            );
+        } else {
+            drop(inner.list_versions_stream(&name).map_err(map_err)?);
+        }
+
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
-        tokio::spawn(async move {
+        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             let inner2 = inner.clone();
             if fetch_metadata {
-                let stream = match inner.list_versions_with_metadata_stream(&name) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = tx.send(Err(map_err(e))).await;
-                        return;
-                    }
-                };
+                // Safe to unwrap: we validated above.
+                let stream = inner.list_versions_with_metadata_stream(&name).unwrap();
                 futures_util::pin_mut!(stream);
-                while let Some(result) = stream.next().await {
-                    let py_result = match result {
-                        Err(e) => Err(map_err(e)),
-                        Ok((meta, layer_idx)) => {
-                            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                let layer = get_layer(&inner2, layer_idx)?;
-                                metadata_to_dict(py, meta, layer)
-                            })
+                loop {
+                    tokio::select! {
+                        item = stream.next() => {
+                            match item {
+                                None => break,
+                                Some(result) => {
+                                    let py_result = match result {
+                                        Err(e) => Err(map_err(e)),
+                                        Ok((meta, layer_idx)) => {
+                                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                let layer = get_layer(&inner2, layer_idx)?;
+                                                metadata_to_dict(py, meta, layer)
+                                            })
+                                        }
+                                    };
+                                    if tx.send(py_result).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if tx.send(py_result).await.is_err() {
-                        break;
+                        _ = tx.closed() => break,
                     }
                 }
             } else {
-                let stream = match inner.list_versions_stream(&name) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = tx.send(Err(map_err(e))).await;
-                        return;
-                    }
-                };
+                // Safe to unwrap: we validated above.
+                let stream = inner.list_versions_stream(&name).unwrap();
                 futures_util::pin_mut!(stream);
-                while let Some(result) = stream.next().await {
-                    let py_result = match result {
-                        Err(e) => Err(map_err(e)),
-                        Ok((entry, layer_idx)) => {
-                            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                let layer = get_layer(&inner2, layer_idx)?;
-                                list_entry_to_dict(py, entry, layer)
-                            })
+                loop {
+                    tokio::select! {
+                        item = stream.next() => {
+                            match item {
+                                None => break,
+                                Some(result) => {
+                                    let py_result = match result {
+                                        Err(e) => Err(map_err(e)),
+                                        Ok((entry, layer_idx)) => {
+                                            Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                let layer = get_layer(&inner2, layer_idx)?;
+                                                list_entry_to_dict(py, entry, layer)
+                                            })
+                                        }
+                                    };
+                                    if tx.send(py_result).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if tx.send(py_result).await.is_err() {
-                        break;
+                        _ = tx.closed() => break,
                     }
                 }
             }
@@ -1788,6 +1832,7 @@ impl PyLiminalDS {
 
         Ok(PyListIter {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _handle: handle,
         })
     }
 
@@ -2447,9 +2492,19 @@ fn get_lineage<'py>(
 ///
 /// Implements `__aiter__` (returns self) and `__anext__` (returns next item
 /// or raises `StopAsyncIteration`).
+///
+/// When the iterator is dropped (e.g. Python breaks out of `async for`), the
+/// background task is aborted so that no further I/O is performed.
 #[pyclass(name = "ListIter", module = "liminal_ds")]
 struct PyListIter {
     rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<Py<PyAny>, PyErr>>>>,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PyListIter {
+    fn drop(&mut self) {
+        self._handle.abort();
+    }
 }
 
 #[pymethods]
