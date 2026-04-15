@@ -29,8 +29,14 @@ def _store_for(ctx: click.Context, name: str) -> Any:
     return get_store_for_name(ctx, name)
 
 
-def _run(coro: Any) -> Any:
-    return asyncio.run(coro)
+def _run(coro_or_fn: Any) -> Any:
+    if callable(coro_or_fn):
+
+        async def _wrap() -> Any:
+            return await coro_or_fn()
+
+        return asyncio.run(_wrap())
+    return asyncio.run(coro_or_fn)
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +164,7 @@ def cat(ctx: click.Context, name: str, version_: str | None) -> None:
     store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
-    data, meta = _run(store.get(name, version=version_))
+    data, meta = _run(lambda: store.get(name, version=version_))
     content_type = meta.get("content_type", {})
     ct = content_type.get("type", "") if isinstance(content_type, dict) else str(content_type)
 
@@ -195,7 +201,7 @@ def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -
     store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
-    data, meta = _run(store.get(name, version=version_))
+    data, meta = _run(lambda: store.get(name, version=version_))
     content_type = meta.get("content_type", {})
     ct = content_type.get("type", "") if isinstance(content_type, dict) else str(content_type)
 
@@ -234,7 +240,7 @@ def info(ctx: click.Context, name: str, version_: str | None) -> None:
     if version_:
         uri = f"{name}?version={version_}"
 
-    meta = _run(store.get_metadata(uri))
+    meta = _run(lambda: store.get_metadata(uri))
     emit_metadata(meta, json_output)
 
 
@@ -317,9 +323,9 @@ def put(
         except json.JSONDecodeError as exc:
             source = f"file '{file}'" if file is not None else "stdin"
             raise click.ClickException(f"Invalid JSON from {source}.") from exc
-        meta = _run(store.put_json(name, data, **kwargs))
+        meta = _run(lambda: store.put_json(name, data, **kwargs))
     else:
-        meta = _run(store.put(name, raw, content_type, **kwargs))
+        meta = _run(lambda: store.put(name, raw, content_type, **kwargs))
 
     emit_metadata(meta, json_output)
 
@@ -371,7 +377,7 @@ def rm(
     elif recursive:
         _rm_recursive(store, name, concurrency, json_output)
     else:
-        _run(store.delete(name))
+        _run(lambda: store.delete(name))
         if json_output:
             emit_json({"deleted": name})
         else:
@@ -387,7 +393,7 @@ def _rm_recursive(
     kwargs: dict[str, Any] = {}
     if concurrency is not None:
         kwargs["concurrency"] = concurrency
-    result = _run(store.batch_delete(prefixes=[prefix], **kwargs))
+    result = _run(lambda: store.batch_delete(prefixes=[prefix], **kwargs))
     if json_output:
         emit_json(result)
     else:
@@ -400,7 +406,7 @@ def _rm_recursive(
 def _rm_hard(store: Any, target: str, dry_run: bool, json_output: bool) -> None:
     from liminal_ds_deleter import hard_delete
 
-    result = _run(hard_delete(store, target, dry_run=dry_run))
+    result = _run(lambda: hard_delete(store, target, dry_run=dry_run))
     emit_hard_delete_result(result, json_output)
 
 
@@ -456,7 +462,7 @@ def lineage(
     if check_fresh:
         kwargs["check_fresh"] = True
 
-    graph = _run(get_lineage([store], name, **kwargs))
+    graph = _run(lambda: get_lineage([store], name, **kwargs))
 
     if json_output:
         emit_json(graph)
