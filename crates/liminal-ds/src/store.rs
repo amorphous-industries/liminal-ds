@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
@@ -10,7 +11,7 @@ use async_stream::{stream, try_stream};
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use std::collections::BinaryHeap;
 use std::pin::Pin;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
 use crate::feather as feather_codec;
@@ -51,6 +52,61 @@ pub struct BatchDeleteResult {
     pub deleted: Vec<String>,
     /// `(name, error)` pairs for items that failed.
     pub errors: Vec<(String, LiminalDsError)>,
+}
+
+/// Guard that logs item count and elapsed time when a list stream is dropped.
+struct ListStreamGuard {
+    span: Span,
+    start: Instant,
+    item_count: Arc<AtomicUsize>,
+    error_count: Arc<AtomicUsize>,
+    method: &'static str,
+}
+
+impl Drop for ListStreamGuard {
+    fn drop(&mut self) {
+        let _enter = self.span.enter();
+        let item_count = self.item_count.load(Ordering::Relaxed);
+        let error_count = self.error_count.load(Ordering::Relaxed);
+        info!(
+            method = self.method,
+            item_count,
+            error_count,
+            total_ms = self.start.elapsed().as_millis() as u64,
+            "{} stream dropped", self.method,
+        );
+    }
+}
+
+/// Wraps a fallible stream with a [`ListStreamGuard`] that counts yielded
+/// `Ok` items and errors, and logs on drop (when the stream is consumed or
+/// abandoned).
+fn instrumented_list_stream<'a, T: Send + 'a>(
+    inner: Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>>,
+    span: Span,
+    method: &'static str,
+) -> Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>> {
+    let item_count = Arc::new(AtomicUsize::new(0));
+    let error_count = Arc::new(AtomicUsize::new(0));
+    let guard = ListStreamGuard {
+        span,
+        start: Instant::now(),
+        item_count: Arc::clone(&item_count),
+        error_count: Arc::clone(&error_count),
+        method,
+    };
+    Box::pin(
+        inner
+            .inspect_ok(move |_| {
+                // Keep the guard owned by this combinator so it is dropped
+                // with the stream, without adding an extra identity map.
+                let _keep = &guard;
+                item_count.fetch_add(1, Ordering::Relaxed);
+            })
+            .inspect_err(move |_| {
+                error_count.fetch_add(1, Ordering::Relaxed);
+            }),
+    )
 }
 
 /// An S3-backed append-only distributed data store.
@@ -490,16 +546,11 @@ impl LiminalDS {
     /// `list_with_metadata` / `list_versions_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
-    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
-    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
-    /// and same-layer dedup (deletion markers win).
-    ///
-    /// Memory usage is O(k) where k is the number of layers.
-    ///
-    /// Unlike [`list_versions`], this method returns the stream
-    /// directly (no `Result` wrapper) because construction cannot fail —
-    /// there is no URI validation step.
-    pub fn list(
+    /// Uninstrumented core of [`list`] — builds the merged, deduped stream
+    /// without wrapping it in a tracing guard.  Called by both `list` (which
+    /// adds its own span) and `list_with_metadata` (which instruments at
+    /// the outer level only).
+    fn list_raw(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
@@ -521,8 +572,26 @@ impl LiminalDS {
             .collect();
 
         let merged = kway_merge(layer_streams);
-        let deduped = adjacency_dedup(merged, include_deleted);
-        Box::pin(deduped)
+        Box::pin(adjacency_dedup(merged, include_deleted))
+    }
+
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
+    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
+    /// and same-layer dedup (deletion markers win).
+    ///
+    /// Memory usage is O(k) where k is the number of layers.
+    ///
+    /// Unlike [`list_versions`], this method returns the stream
+    /// directly (no `Result` wrapper) because construction cannot fail —
+    /// there is no URI validation step.
+    pub fn list(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list stream created");
+        instrumented_list_stream(self.list_raw(prefix, include_deleted), span, "list")
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
@@ -536,9 +605,12 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>> {
-        let entry_stream = self.list(prefix, include_deleted);
+        let span = tracing::debug_span!("list_with_metadata", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list_with_metadata stream created");
+
+        let entry_stream = self.list_raw(prefix, include_deleted);
         let store = self.clone();
-        Box::pin(
+        let inner = Box::pin(
             entry_stream
                 .map(move |result| {
                     let store = store.clone();
@@ -549,13 +621,13 @@ impl LiminalDS {
                     }
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
-        )
+        );
+        instrumented_list_stream(inner, span, "list_with_metadata")
     }
 
-    /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
-    /// of a single item, sorted by version (oldest first), with cross-layer
-    /// dedup applied. Deletion markers are always included.
-    pub fn list_versions(
+    /// Uninstrumented core of [`list_versions`] — resolves the name, builds
+    /// the merged/deduped stream, but does not wrap it in a tracing guard.
+    fn list_versions_raw(
         &self,
         name: &str,
     ) -> Result<
@@ -603,6 +675,22 @@ impl LiminalDS {
         Ok(Box::pin(deduped))
     }
 
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
+    /// of a single item, sorted by version (oldest first), with cross-layer
+    /// dedup applied. Deletion markers are always included.
+    pub fn list_versions(
+        &self,
+        name: &str,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
+        LiminalDsError,
+    > {
+        let raw = self.list_versions_raw(name)?;
+        let span = tracing::debug_span!("list_versions", %name);
+        debug!(parent: &span, "list_versions stream created");
+        Ok(instrumented_list_stream(raw, span, "list_versions"))
+    }
+
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
     /// versions of a single item, sorted by version (oldest first), with
     /// cross-layer dedup applied.
@@ -617,9 +705,11 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let entry_stream = self.list_versions(name)?;
+        let entry_stream = self.list_versions_raw(name)?;
+        let span = tracing::debug_span!("list_versions_with_metadata", %name);
+        debug!(parent: &span, "list_versions_with_metadata stream created");
         let store = self.clone();
-        Ok(Box::pin(
+        let inner = Box::pin(
             entry_stream
                 .map(move |result| {
                     let store = store.clone();
@@ -630,7 +720,8 @@ impl LiminalDS {
                     }
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
-        ))
+        );
+        Ok(instrumented_list_stream(inner, span, "list_versions_with_metadata"))
     }
 
     /// Write an Arrow RecordBatch as a new version of `name`.
