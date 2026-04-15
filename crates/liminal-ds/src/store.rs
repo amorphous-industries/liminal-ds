@@ -1342,6 +1342,56 @@ impl LiminalDS {
         out
     }
 
+    /// Retrieve multiple items by UUID concurrently.
+    ///
+    /// Results are returned in the same order as the input slice. One failed
+    /// item does not abort the batch — its slot holds an `Err`.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// 64. Panics if `concurrency` is `Some(0)`.
+    #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
+    pub async fn batch_get_by_id(
+        &self,
+        ids: &[Uuid],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
+        let t = Instant::now();
+        let concurrency = concurrency.unwrap_or(64);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
+
+        if ids.is_empty() {
+            return vec![];
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let store = Arc::new(self.clone());
+
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids.iter() {
+            let sem = semaphore.clone();
+            let store = store.clone();
+            let id = *id;
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_get_by_id semaphore closed unexpectedly");
+                store.get_by_id(&id).await
+            }));
+        }
+
+        let mut out = Vec::with_capacity(ids.len());
+        for handle in handles {
+            out.push(match handle.await {
+                Ok(result) => result,
+                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+            });
+        }
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_by_id succeeded");
+        out
+    }
+
     /// Fetch raw bytes for multiple items concurrently.
     ///
     /// Each element of `items` is `(name, version)`. Results are returned in
