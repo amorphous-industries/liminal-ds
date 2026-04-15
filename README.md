@@ -32,7 +32,7 @@ Every write to the store creates three S3 objects in order:
 
 1. **Data blob** — the raw payload, at `data/{UUID_HEX}`.
 2. **Metadata blob** — the JSON metadata document, at `metadata/{UUID_HEX}`.
-3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}.{uuid}`.
+3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}.{UUID_HEX}`.
 
 If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
 
