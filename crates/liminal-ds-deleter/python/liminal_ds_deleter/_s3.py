@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 from typing import Any
-from urllib.parse import urlparse
 
 import boto3
 
@@ -22,83 +20,33 @@ def parse_s3_root(s3_url: str) -> tuple[str, str]:
     return rest[:slash], rest[slash + 1 :].rstrip("/")
 
 
-def parse_lds_uri(uri: str) -> tuple[str, str, str | None]:
-    """Parse ``lds://bucket/path?version=...`` into ``(bucket, path, version|None)``."""
-    parsed = urlparse(uri)
-    bucket = parsed.netloc
-    path = parsed.path.lstrip("/")
-    version = None
-    if parsed.query.startswith("version="):
-        version = parsed.query[len("version=") :]
-    return bucket, path, version
-
-
 def _join_prefix(prefix: str, relative_key: str) -> str:
     if prefix:
         return f"{prefix}/{relative_key}"
     return relative_key
 
 
-def s3_keys_for_version(
-    version_meta: dict[str, Any],
-    layer_roots: list[str],
+def s3_keys_for_deletion(
+    versions: list[dict[str, Any]],
+    layer_root: str,
 ) -> tuple[str, list[str]]:
-    """Construct S3 keys to delete for a single version.
+    """Construct all S3 keys to delete for a list of versions.
 
-    Returns ``(bucket, [full_s3_keys])``.
+    Takes the single layer root and returns ``(bucket, [full_s3_keys])``.
     """
-    uri: str = version_meta["uri"]
-    name: str = version_meta["name"]
-    version: str = version_meta["version"]
-    item_id: str = version_meta["id"]
-    is_deleted = version_meta["is_deleted"]
-
-    bucket, path_after_bucket, _ = parse_lds_uri(uri)
-    prefix = _find_prefix_for_uri(bucket, path_after_bucket, name, layer_roots)
-
-    id_hex = item_id.replace("-", "")
+    bucket, prefix = parse_s3_root(layer_root)
     keys: list[str] = []
-    if is_deleted:
-        keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}.DELETED"))
-    else:
-        keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}"))
-        if item_id != NIL_UUID:
-            keys.append(_join_prefix(prefix, f"data/{id_hex}"))
-
+    for v in versions:
+        id_hex = v["id"].replace("-", "")
+        name, version = v["name"], v["version"]
+        if v["is_deleted"]:
+            keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}.DELETED"))
+        else:
+            keys.append(_join_prefix(prefix, f"objects/{name}.{version}.{id_hex}"))
+            if v["id"] != NIL_UUID:
+                keys.append(_join_prefix(prefix, f"metadata/{id_hex}"))
+                keys.append(_join_prefix(prefix, f"data/{id_hex}"))
     return bucket, keys
-
-
-def _find_prefix_for_uri(
-    bucket: str,
-    path_after_bucket: str,
-    name: str,
-    layer_roots: list[str],
-) -> str:
-    """Determine the S3 key prefix by matching the URI against known layer roots."""
-    for root in layer_roots:
-        root_bucket, root_prefix = parse_s3_root(root)
-        if root_bucket != bucket:
-            continue
-        if path_after_bucket.endswith(name):
-            candidate = path_after_bucket[: -(len(name))].rstrip("/")
-            if candidate == root_prefix:
-                return root_prefix
-    # Fallback: derive prefix from path
-    if path_after_bucket.endswith(name):
-        return path_after_bucket[: -(len(name))].rstrip("/")
-    return ""
-
-
-def collect_s3_keys(
-    all_versions: list[dict[str, Any]],
-    layer_roots: list[str],
-) -> dict[str, list[str]]:
-    """Collect S3 keys to delete, grouped by bucket."""
-    keys_by_bucket: dict[str, list[str]] = defaultdict(list)
-    for meta in all_versions:
-        bucket, keys = s3_keys_for_version(meta, layer_roots)
-        keys_by_bucket[bucket].extend(keys)
-    return dict(keys_by_bucket)
 
 
 async def batch_delete_s3_keys(

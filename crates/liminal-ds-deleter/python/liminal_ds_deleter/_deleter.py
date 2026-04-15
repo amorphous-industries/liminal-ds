@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from liminal_ds import LdsUri
 
-from liminal_ds_deleter._s3 import NIL_UUID, batch_delete_s3_keys, collect_s3_keys
+from liminal_ds_deleter._s3 import NIL_UUID, batch_delete_s3_keys, s3_keys_for_deletion
 from liminal_ds_deleter._types import HardDeleteResult, ItemDeleteDetail
 
 if TYPE_CHECKING:
@@ -35,6 +35,9 @@ async def hard_delete(
     When *dry_run* is ``True``, no mutations are performed and phase 3
     is skipped entirely — the result reports what *would* be deleted.
     """
+    if len(store.layers) != 1:
+        raise ValueError(f"hard_delete requires exactly 1 layer, got {len(store.layers)}")
+
     result = HardDeleteResult(target=target, dry_run=dry_run)
 
     # --- Phase 1: Bulk enumerate all versions ---
@@ -60,14 +63,13 @@ async def hard_delete(
         )
 
     # --- Build per-item result details ---
-    layer_roots: list[str] = store.layers
     for name in sorted(versions_by_name):
         versions = versions_by_name[name]
         latest = versions[-1] if versions else None
         already_deleted = latest["is_deleted"] if latest else True
 
         if dry_run:
-            # Live versions have 2 S3 keys (objects/, data/)
+            # Live versions have 3 S3 keys (objects/, metadata/, data/)
             # unless the version has a nil UUID (only the objects/ key).
             # Deletion markers have 1 (objects/*.DELETED).
             # A new deletion marker will also be written for live items.
@@ -78,12 +80,12 @@ async def hard_delete(
                 elif v.get("id") == NIL_UUID:
                     s3_keys_targeted += 1  # objects/ key only
                 else:
-                    s3_keys_targeted += 2
+                    s3_keys_targeted += 3
             if not already_deleted:
                 s3_keys_targeted += 1  # the new deletion marker
         else:
-            item_keys = collect_s3_keys(versions, layer_roots)
-            s3_keys_targeted = sum(len(keys) for keys in item_keys.values())
+            _, item_keys = s3_keys_for_deletion(versions, store.layers[0])
+            s3_keys_targeted = len(item_keys)
         result.items.append(
             ItemDeleteDetail(
                 name=name,
@@ -112,8 +114,8 @@ async def _bulk_enumerate(
     Returns a dict mapping item names to their version lists (sorted
     ascending by timestamp, as returned by the store).
 
-    In dry_run mode, uses lightweight listing (no metadata fetches).
-    Otherwise, fetches full metadata needed for S3 key construction.
+    Uses lightweight listing without metadata fetches — the deleter
+    constructs S3 keys directly from version fields.
     """
     resolved_target = target
     if target.startswith("lds://"):
@@ -124,7 +126,7 @@ async def _bulk_enumerate(
             result.errors.append(f"Failed to parse URI {target!r}: {exc}")
             return {}
 
-    fetch_metadata = not dry_run
+    fetch_metadata = False
 
     # list(prefix=...) returns both exact-name matches and children.
     try:
@@ -194,7 +196,6 @@ async def _physical_delete(
     Items that were logically deleted in phase 2 are re-fetched so the
     new deletion marker is included in the S3 key set.
     """
-    layer_roots: list[str] = store.layers
     sem = asyncio.Semaphore(16)
 
     # Re-fetch only items that got a new deletion marker in phase 2.
@@ -203,7 +204,7 @@ async def _physical_delete(
         async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
             async with sem:
                 try:
-                    versions = await store.list_versions(name, fetch_metadata=True)
+                    versions = await store.list_versions(name)
                 except Exception as exc:
                     raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
                 return name, versions
@@ -225,7 +226,8 @@ async def _physical_delete(
     for name in sorted(versions_by_name):
         all_versions_flat.extend(versions_by_name[name])
 
-    keys_by_bucket = collect_s3_keys(all_versions_flat, layer_roots)
+    bucket, keys = s3_keys_for_deletion(all_versions_flat, store.layers[0])
+    keys_by_bucket = {bucket: keys}
 
     deleted_count, failed_keys = await batch_delete_s3_keys(keys_by_bucket)
 
