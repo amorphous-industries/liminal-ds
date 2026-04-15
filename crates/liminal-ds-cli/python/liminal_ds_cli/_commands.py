@@ -17,10 +17,16 @@ from liminal_ds_cli._output import (
 )
 
 
-def _store(ctx: click.Context) -> Any:
+def _default_store(ctx: click.Context) -> Any:
     from liminal_ds_cli import get_store
 
     return get_store(ctx)
+
+
+def _store_for(ctx: click.Context, name: str) -> Any:
+    from liminal_ds_cli import get_store_for_name
+
+    return get_store_for_name(ctx, name)
 
 
 def _run(coro: Any) -> Any:
@@ -48,8 +54,14 @@ def ls(
     limit: int | None,
 ) -> None:
     """List items in the store."""
-    store = _store(ctx)
     json_output = ctx.obj["json_output"]
+
+    if versions_name is not None:
+        store = _store_for(ctx, versions_name)
+    elif prefix is not None:
+        store = _store_for(ctx, prefix)
+    else:
+        store = _default_store(ctx)
 
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -80,7 +92,7 @@ def ls(
 @click.pass_context
 def cat(ctx: click.Context, name: str, version_: str | None) -> None:
     """Print item content to stdout."""
-    store = _store(ctx)
+    store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
     data, meta = _run(store.get(name, version=version_))
@@ -117,7 +129,7 @@ def cat(ctx: click.Context, name: str, version_: str | None) -> None:
 @click.pass_context
 def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -> None:
     """Download item data to a file."""
-    store = _store(ctx)
+    store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
     data, meta = _run(store.get(name, version=version_))
@@ -149,7 +161,7 @@ def get(ctx: click.Context, name: str, version_: str | None, output_path: str) -
 @click.pass_context
 def info(ctx: click.Context, name: str, version_: str | None) -> None:
     """Show metadata without downloading data."""
-    store = _store(ctx)
+    store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
     uri = name
@@ -199,7 +211,7 @@ def put(
     user_metadata: str | None,
 ) -> None:
     """Store data from FILE or stdin."""
-    store = _store(ctx)
+    store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
     # Read data.
@@ -257,14 +269,16 @@ def rm(
     concurrency: int | None,
 ) -> None:
     """Delete items from the store."""
-    store = _store(ctx)
     json_output = ctx.obj["json_output"]
 
     if hard_target is not None:
+        store = _store_for(ctx, hard_target)
         _rm_hard(store, hard_target, dry_run, json_output)
     elif batch:
+        store = _default_store(ctx)
         _rm_batch(store, batch_names, batch_prefixes, concurrency, json_output)
     elif name is not None:
+        store = _store_for(ctx, name)
         _run(store.delete(name))
         if json_output:
             emit_json({"deleted": name})
@@ -312,7 +326,7 @@ def _rm_hard(store: Any, target: str, dry_run: bool, json_output: bool) -> None:
 @click.pass_context
 def layers(ctx: click.Context) -> None:
     """Show configured store layers."""
-    store = _store(ctx)
+    store = _default_store(ctx)
     json_output = ctx.obj["json_output"]
 
     layer_list = store.layers
@@ -344,7 +358,7 @@ def lineage(
     """Trace data provenance via parent metadata."""
     from liminal_ds import get_lineage
 
-    store = _store(ctx)
+    store = _store_for(ctx, name)
     json_output = ctx.obj["json_output"]
 
     kwargs: dict[str, Any] = {}
