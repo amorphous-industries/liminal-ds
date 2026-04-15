@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
@@ -57,40 +58,57 @@ pub struct BatchDeleteResult {
 struct ListStreamGuard {
     span: Span,
     start: Instant,
-    item_count: usize,
+    item_count: Arc<AtomicUsize>,
+    error_count: Arc<AtomicUsize>,
     method: &'static str,
 }
 
 impl Drop for ListStreamGuard {
     fn drop(&mut self) {
         let _enter = self.span.enter();
+        let item_count = self.item_count.load(Ordering::Relaxed);
+        let error_count = self.error_count.load(Ordering::Relaxed);
         info!(
             method = self.method,
-            item_count = self.item_count,
+            item_count,
+            error_count,
             total_ms = self.start.elapsed().as_millis() as u64,
-            "{} stream completed", self.method,
+            "{} stream dropped", self.method,
         );
     }
 }
 
 /// Wraps a fallible stream with a [`ListStreamGuard`] that counts yielded
-/// `Ok` items and logs on drop (when the stream is consumed or abandoned).
-fn instrumented_list_stream<'a, T: 'static + Send>(
+/// `Ok` items and errors, and logs on drop (when the stream is consumed or
+/// abandoned).
+fn instrumented_list_stream<'a, T: Send + 'a>(
     inner: Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>>,
     span: Span,
     method: &'static str,
 ) -> Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>> {
-    let guard = Arc::new(std::sync::Mutex::new(ListStreamGuard {
+    let item_count = Arc::new(AtomicUsize::new(0));
+    let error_count = Arc::new(AtomicUsize::new(0));
+    let guard = ListStreamGuard {
         span,
         start: Instant::now(),
-        item_count: 0,
+        item_count: Arc::clone(&item_count),
+        error_count: Arc::clone(&error_count),
         method,
-    }));
-    Box::pin(inner.inspect_ok(move |_| {
-        if let Ok(mut g) = guard.lock() {
-            g.item_count += 1;
-        }
-    }))
+    };
+    Box::pin(
+        inner
+            .inspect_ok(move |_| {
+                item_count.fetch_add(1, Ordering::Relaxed);
+            })
+            .inspect_err(move |_| {
+                error_count.fetch_add(1, Ordering::Relaxed);
+            })
+            .map(move |item| {
+                // Hold a reference to the guard so it is dropped with the stream.
+                let _keep = &guard;
+                item
+            }),
+    )
 }
 
 /// An S3-backed append-only distributed data store.
@@ -609,9 +627,6 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let span = tracing::debug_span!("list_versions", %name);
-        debug!(parent: &span, "list_versions stream created");
-
         let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
             return Err(LiminalDsError::VersionedUriNotAccepted {
@@ -619,6 +634,9 @@ impl LiminalDS {
             });
         }
         let name = resolved_name;
+
+        let span = tracing::debug_span!("list_versions", %name);
+        debug!(parent: &span, "list_versions stream created");
         let prefix = objects_prefix(&name);
 
         let layer_streams: Vec<_> = self
@@ -667,10 +685,10 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
+        let entry_stream = self.list_versions(name)?;
+
         let span = tracing::debug_span!("list_versions_with_metadata", %name);
         debug!(parent: &span, "list_versions_with_metadata stream created");
-
-        let entry_stream = self.list_versions(name)?;
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
