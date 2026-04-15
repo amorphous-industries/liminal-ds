@@ -98,15 +98,13 @@ fn instrumented_list_stream<'a, T: Send + 'a>(
     Box::pin(
         inner
             .inspect_ok(move |_| {
+                // Keep the guard owned by this combinator so it is dropped
+                // with the stream, without adding an extra identity map.
+                let _keep = &guard;
                 item_count.fetch_add(1, Ordering::Relaxed);
             })
             .inspect_err(move |_| {
                 error_count.fetch_add(1, Ordering::Relaxed);
-            })
-            .map(move |item| {
-                // Hold a reference to the guard so it is dropped with the stream.
-                let _keep = &guard;
-                item
             }),
     )
 }
@@ -687,9 +685,10 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
+        let raw = self.list_versions_raw(name)?;
         let span = tracing::debug_span!("list_versions", %name);
         debug!(parent: &span, "list_versions stream created");
-        Ok(instrumented_list_stream(self.list_versions_raw(name)?, span, "list_versions"))
+        Ok(instrumented_list_stream(raw, span, "list_versions"))
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
@@ -706,10 +705,9 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
+        let entry_stream = self.list_versions_raw(name)?;
         let span = tracing::debug_span!("list_versions_with_metadata", %name);
         debug!(parent: &span, "list_versions_with_metadata stream created");
-
-        let entry_stream = self.list_versions_raw(name)?;
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
