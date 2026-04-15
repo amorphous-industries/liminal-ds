@@ -44,7 +44,8 @@ fn map_err(e: LiminalDsError) -> PyErr {
         | LiminalDsError::ReadLayerMismatch { .. }
         | LiminalDsError::VersionedUriNotAccepted { .. }
         | LiminalDsError::InvalidParentUri { .. }
-        | LiminalDsError::InvalidLdsUri { .. } => {
+        | LiminalDsError::InvalidLdsUri { .. }
+        | LiminalDsError::InvalidParameter { .. } => {
             tracing::debug!(error = %e, "validation error");
             PyValueError::new_err(e.to_string())
         }

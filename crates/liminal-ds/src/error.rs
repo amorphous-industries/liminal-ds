@@ -46,6 +46,9 @@ pub enum LiminalDsError {
 
     #[error("Invalid parent URI '{uri}': {reason}")]
     InvalidParentUri { uri: String, reason: String },
+
+    #[error("Invalid parameter '{name}': {reason}")]
+    InvalidParameter { name: String, reason: String },
 }
 
 impl From<serde_json::Error> for LiminalDsError {

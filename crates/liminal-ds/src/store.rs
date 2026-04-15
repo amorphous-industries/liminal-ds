@@ -2002,9 +2002,9 @@ pub async fn get_lineage(
     let t = Instant::now();
     if let Some(c) = concurrency {
         if c == 0 {
-            return Err(LiminalDsError::InvalidLdsUri {
-                value: "concurrency".to_string(),
-                reason: "concurrency must be >= 1, got 0".to_string(),
+            return Err(LiminalDsError::InvalidParameter {
+                name: "concurrency".to_string(),
+                reason: "must be >= 1, got 0".to_string(),
             });
         }
     }
@@ -2516,5 +2516,24 @@ mod tests {
         // "a" is deleted in layer 1 (wins), filtered out; only "b" remains.
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0.name, "b");
+    }
+
+    #[tokio::test]
+    async fn get_lineage_rejects_zero_concurrency() {
+        let store = LiminalDS::with_client(dummy_client(), vec!["s3://a/x".into()]);
+        let err = get_lineage(&[&store], "any/item", None, None, false, Some(0))
+            .await
+            .unwrap_err();
+        match err {
+            LiminalDsError::InvalidParameter { ref name, .. } => {
+                assert_eq!(name, "concurrency");
+            }
+            other => panic!("expected InvalidParameter, got: {other}"),
+        }
+        assert!(
+            err.to_string().contains("must be >= 1"),
+            "error message should mention the constraint: {}",
+            err
+        );
     }
 }
