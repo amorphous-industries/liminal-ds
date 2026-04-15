@@ -456,6 +456,7 @@ impl LiminalDS {
     /// For live entries, fetches the metadata blob from `metadata/{id}`.
     /// For deletion entries, constructs a synthetic `SystemMetadata` with
     /// `content_type: ContentType::Deleted` and sentinel zero values.
+    #[instrument(level = "debug", skip(self, entry))]
     async fn fetch_metadata_for_entry(
         &self,
         entry: &ListEntry,
@@ -671,6 +672,10 @@ impl LiminalDS {
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
     /// versions of a single item, sorted by version (oldest first), with
     /// cross-layer dedup applied.
+    ///
+    /// Metadata fetches are pipelined with up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
+    /// `buffer_unordered`) to preserve sort order.
     pub fn list_versions_with_metadata_stream(
         &self,
         name: &str,
