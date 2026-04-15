@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use liminal_ds::{ContentType, FeatherCompression, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
@@ -62,8 +63,10 @@ async fn test_delete_appears_in_list_versions() {
 
     store.delete("sensor").await.expect("delete should succeed");
 
-    let versions = store
+    let versions: Vec<_> = store
         .list_versions("sensor")
+        .expect("list_versions stream")
+        .try_collect()
         .await
         .expect("list_versions should succeed");
 
@@ -333,14 +336,14 @@ async fn test_delete_removes_from_list() {
     store.delete("vanish").await.expect("delete should succeed");
 
     // Default list should NOT show the deleted item.
-    let results = store.list(None, false).await.expect("list should succeed");
+    let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
     assert!(
         !results.iter().any(|(e, _)| e.name == "vanish"),
         "deleted item should not appear in list(include_deleted=false)"
     );
 
     // With include_deleted, it should appear as deleted.
-    let results = store.list(None, true).await.expect("list should succeed");
+    let results: Vec<_> = store.list(None, true).try_collect().await.expect("list should succeed");
     let deleted_entries: Vec<_> = results.iter().filter(|(e, _)| e.name == "vanish").collect();
     assert_eq!(deleted_entries.len(), 1, "deleted item should appear once in list(include_deleted=true)");
     assert!(deleted_entries[0].0.is_deleted, "entry should be marked as deleted");
@@ -365,7 +368,7 @@ async fn test_delete_already_deleted_is_idempotent() {
     store.delete("idem").await.expect("first delete should succeed");
     store.delete("idem").await.expect("second delete should succeed");
 
-    let results = store.list(None, false).await.expect("list should succeed");
+    let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
     assert!(
         !results.iter().any(|(e, _)| e.name == "idem"),
         "item should not appear in list after double delete"
@@ -388,7 +391,7 @@ async fn test_batch_delete_removes_from_list() {
     let result = store.batch_delete(&["bl/a"], &["bl/b"], None).await;
     assert!(result.errors.is_empty());
 
-    let results = store.list(Some("bl/"), false).await.expect("list should succeed");
+    let results: Vec<_> = store.list(Some("bl/"), false).try_collect().await.expect("list should succeed");
     let names: Vec<&str> = results.iter().map(|(e, _)| e.name.as_str()).collect();
     assert!(!names.contains(&"bl/a"), "bl/a should not appear after batch delete");
     assert!(!names.contains(&"bl/b"), "bl/b should not appear after batch delete");
@@ -415,7 +418,7 @@ async fn test_batch_delete_with_absolute_uri() {
     assert_eq!(result.deleted.len(), 1);
 
     // Item should be gone from list.
-    let results = store.list(Some("uri/"), false).await.unwrap();
+    let results: Vec<_> = store.list(Some("uri/"), false).try_collect().await.unwrap();
     assert!(
         !results.iter().any(|(e, _)| e.name == "uri/item"),
         "item deleted via lds:// URI should not appear in list"

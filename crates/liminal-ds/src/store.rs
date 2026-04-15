@@ -496,10 +496,10 @@ impl LiminalDS {
     ///
     /// Memory usage is O(k) where k is the number of layers.
     ///
-    /// Unlike [`list_versions_stream`], this method returns the stream
+    /// Unlike [`list_versions`], this method returns the stream
     /// directly (no `Result` wrapper) because construction cannot fail —
     /// there is no URI validation step.
-    pub fn list_stream(
+    pub fn list(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
@@ -525,44 +525,18 @@ impl LiminalDS {
         Box::pin(deduped)
     }
 
-    /// Lists items across all layers, optionally filtered by name prefix.
-    ///
-    /// Returns lightweight [`ListEntry`] values derived from S3 object keys
-    /// — no per-item `GetObject` calls.  Use [`list_with_metadata`] when
-    /// full [`SystemMetadata`] is needed.
-    ///
-    /// Deletion markers are excluded by default.  Pass `include_deleted = true`
-    /// to include them.
-    /// Results are sorted lexicographically by `(name, version)`.
-    ///
-    /// Each result includes the index of the layer the item was found on.
-    #[instrument(level = "debug", skip(self), fields(prefix))]
-    pub async fn list(
-        &self,
-        prefix: Option<&str>,
-        include_deleted: bool,
-    ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
-        let t = Instant::now();
-        let results: Vec<(ListEntry, usize)> = self
-            .list_stream(prefix, include_deleted)
-            .try_collect()
-            .await?;
-        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
-        Ok(results)
-    }
-
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
     /// sorted by `(name, version)`, with cross-layer dedup applied.
     ///
     /// Metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
     /// `buffer_unordered`) to preserve sort order.
-    pub fn list_with_metadata_stream(
+    pub fn list_with_metadata(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>> {
-        let entry_stream = self.list_stream(prefix, include_deleted);
+        let entry_stream = self.list(prefix, include_deleted);
         let store = self.clone();
         Box::pin(
             entry_stream
@@ -578,28 +552,10 @@ impl LiminalDS {
         )
     }
 
-    /// Like [`list`], but fetches the full [`SystemMetadata`] for each item
-    /// via concurrent S3 `GetObject` calls (up to
-    /// [`LIST_METADATA_CONCURRENCY`] in-flight).
-    #[instrument(level = "debug", skip(self), fields(prefix))]
-    pub async fn list_with_metadata(
-        &self,
-        prefix: Option<&str>,
-        include_deleted: bool,
-    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        let t = Instant::now();
-        let results: Vec<(SystemMetadata, usize)> = self
-            .list_with_metadata_stream(prefix, include_deleted)
-            .try_collect()
-            .await?;
-        info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_with_metadata succeeded");
-        Ok(results)
-    }
-
     /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
     /// of a single item, sorted by version (oldest first), with cross-layer
     /// dedup applied. Deletion markers are always included.
-    pub fn list_versions_stream(
+    pub fn list_versions(
         &self,
         name: &str,
     ) -> Result<
@@ -647,28 +603,6 @@ impl LiminalDS {
         Ok(Box::pin(deduped))
     }
 
-    /// Lists all versions of a specific item across all layers, ordered by
-    /// LDS timestamp (oldest first).  Deletion markers are included.
-    ///
-    /// Returns lightweight [`ListEntry`] values — no per-item `GetObject`
-    /// calls.  Use [`list_versions_with_metadata`] when full
-    /// [`SystemMetadata`] is needed.
-    ///
-    /// Each result includes the index of the layer the item was found on.
-    #[instrument(level = "debug", skip(self), fields(name))]
-    pub async fn list_versions(
-        &self,
-        name: &str,
-    ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
-        let t = Instant::now();
-        let results: Vec<(ListEntry, usize)> = self
-            .list_versions_stream(name)?
-            .try_collect()
-            .await?;
-        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
-        Ok(results)
-    }
-
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
     /// versions of a single item, sorted by version (oldest first), with
     /// cross-layer dedup applied.
@@ -676,14 +610,14 @@ impl LiminalDS {
     /// Metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
     /// `buffer_unordered`) to preserve sort order.
-    pub fn list_versions_with_metadata_stream(
+    pub fn list_versions_with_metadata(
         &self,
         name: &str,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let entry_stream = self.list_versions_stream(name)?;
+        let entry_stream = self.list_versions(name)?;
         let store = self.clone();
         Ok(Box::pin(
             entry_stream
@@ -697,22 +631,6 @@ impl LiminalDS {
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
         ))
-    }
-
-    /// Like [`list_versions`], but fetches the full [`SystemMetadata`] for
-    /// each version via concurrent S3 `GetObject` calls.
-    #[instrument(level = "debug", skip(self), fields(name))]
-    pub async fn list_versions_with_metadata(
-        &self,
-        name: &str,
-    ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
-        let t = Instant::now();
-        let results: Vec<(SystemMetadata, usize)> = self
-            .list_versions_with_metadata_stream(name)?
-            .try_collect()
-            .await?;
-        info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions_with_metadata succeeded");
-        Ok(results)
     }
 
     /// Write an Arrow RecordBatch as a new version of `name`.
@@ -1173,7 +1091,11 @@ impl LiminalDS {
         let mut targets: HashMap<String, (LdsTimestamp, Uuid)> = HashMap::new();
 
         for prefix in prefixes {
-            match self.list(Some(prefix), false).await {
+            match self
+                .list(Some(prefix), false)
+                .try_collect::<Vec<_>>()
+                .await
+            {
                 Ok(entries) => {
                     for (entry, _layer_idx) in entries {
                         targets
@@ -2216,7 +2138,10 @@ pub async fn get_lineage(
             .map(|((si, name), node_uris)| {
                 let store = stores[si].clone();
                 async move {
-                    let versions = store.list_versions(&name).await;
+                    let versions: Result<Vec<_>, _> = match store.list_versions(&name) {
+                        Ok(stream) => stream.try_collect().await,
+                        Err(e) => Err(e),
+                    };
                     (node_uris, versions)
                 }
             })

@@ -1616,104 +1616,15 @@ impl PyLiminalDS {
 
     /// List items, optionally filtered by `prefix`.
     ///
-    /// When `fetch_metadata` is ``False`` (default), returns lightweight dicts
-    /// with keys ``name``, ``version``, ``is_deleted``, ``uri`` — no extra S3
-    /// round-trips.  When ``True``, returns full metadata dicts (adds ``id``,
-    /// ``size``, ``content_type``, ``written_at``, ``user_metadata``).
+    /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
+    /// (default), yields lightweight dicts with keys ``id``, ``name``,
+    /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
+    /// metadata dicts.
+    ///
+    /// Streams results incrementally — memory usage is bounded regardless
+    /// of the number of items.
     #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false))]
-    fn list<'py>(
-        &self,
-        py: Python<'py>,
-        prefix: Option<String>,
-        include_deleted: bool,
-        fetch_metadata: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            if fetch_metadata {
-                let results = inner
-                    .list_with_metadata(prefix.as_deref(), include_deleted)
-                    .await
-                    .map_err(map_err)?;
-                Python::attach(|py| -> PyResult<Py<PyAny>> {
-                    let list = PyList::empty(py);
-                    for (meta, layer_idx) in results {
-                        let layer = get_layer(&inner, layer_idx)?;
-                        list.append(metadata_to_dict(py, meta, layer)?)?;
-                    }
-                    Ok(list.into_any().unbind())
-                })
-            } else {
-                let results = inner
-                    .list(prefix.as_deref(), include_deleted)
-                    .await
-                    .map_err(map_err)?;
-                Python::attach(|py| -> PyResult<Py<PyAny>> {
-                    let list = PyList::empty(py);
-                    for (entry, layer_idx) in results {
-                        let layer = get_layer(&inner, layer_idx)?;
-                        list.append(list_entry_to_dict(py, entry, layer)?)?;
-                    }
-                    Ok(list.into_any().unbind())
-                })
-            }
-        })
-    }
-
-    /// List all versions of `name`.
-    ///
-    /// `name` may be a bare item name or an `lds://` URI.
-    ///
-    /// When `fetch_metadata` is ``False`` (default), returns lightweight dicts.
-    /// When ``True``, returns full metadata dicts.
-    #[pyo3(signature = (name, fetch_metadata=false))]
-    fn list_versions<'py>(
-        &self,
-        py: Python<'py>,
-        name: String,
-        fetch_metadata: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            if fetch_metadata {
-                let results = inner
-                    .list_versions_with_metadata(&name)
-                    .await
-                    .map_err(map_err)?;
-                Python::attach(|py| -> PyResult<Py<PyAny>> {
-                    let list = PyList::empty(py);
-                    for (meta, layer_idx) in results {
-                        let layer = get_layer(&inner, layer_idx)?;
-                        list.append(metadata_to_dict(py, meta, layer)?)?;
-                    }
-                    Ok(list.into_any().unbind())
-                })
-            } else {
-                let results = inner.list_versions(&name).await.map_err(map_err)?;
-                Python::attach(|py| -> PyResult<Py<PyAny>> {
-                    let list = PyList::empty(py);
-                    for (entry, layer_idx) in results {
-                        let layer = get_layer(&inner, layer_idx)?;
-                        list.append(list_entry_to_dict(py, entry, layer)?)?;
-                    }
-                    Ok(list.into_any().unbind())
-                })
-            }
-        })
-    }
-
-    /// Return an async iterator over list results.
-    ///
-    /// When ``fetch_metadata`` is ``False`` (default), yields lightweight dicts
-    /// with keys ``id``, ``name``, ``version``, ``is_deleted``, ``uri``.
-    /// When ``True``, yields full metadata dicts.
-    ///
-    /// This streams results incrementally — memory usage is bounded
-    /// regardless of the number of items.
-    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false))]
-    fn list_iter(
+    fn list(
         &self,
         prefix: Option<String>,
         include_deleted: bool,
@@ -1724,10 +1635,10 @@ impl PyLiminalDS {
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             if fetch_metadata {
-                let stream = inner.list_with_metadata_stream(prefix.as_deref(), include_deleted);
+                let stream = inner.list_with_metadata(prefix.as_deref(), include_deleted);
                 drain_stream!(stream, tx, inner, metadata_to_dict);
             } else {
-                let stream = inner.list_stream(prefix.as_deref(), include_deleted);
+                let stream = inner.list(prefix.as_deref(), include_deleted);
                 drain_stream!(stream, tx, inner, list_entry_to_dict);
             }
         });
@@ -1738,12 +1649,13 @@ impl PyLiminalDS {
         })
     }
 
-    /// Return an async iterator over all versions of ``name``.
+    /// List all versions of ``name``.
     ///
-    /// When ``fetch_metadata`` is ``False`` (default), yields lightweight dicts.
-    /// When ``True``, yields full metadata dicts.
+    /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
+    /// (default), yields lightweight dicts.  When ``True``, yields full
+    /// metadata dicts.
     #[pyo3(signature = (name, fetch_metadata=false))]
-    fn list_versions_iter(
+    fn list_versions(
         &self,
         name: String,
         fetch_metadata: bool,
@@ -1755,18 +1667,18 @@ impl PyLiminalDS {
         if fetch_metadata {
             drop(
                 inner
-                    .list_versions_with_metadata_stream(&name)
+                    .list_versions_with_metadata(&name)
                     .map_err(map_err)?,
             );
         } else {
-            drop(inner.list_versions_stream(&name).map_err(map_err)?);
+            drop(inner.list_versions(&name).map_err(map_err)?);
         }
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             if fetch_metadata {
-                match inner.list_versions_with_metadata_stream(&name) {
+                match inner.list_versions_with_metadata(&name) {
                     Ok(stream) => {
                         drain_stream!(stream, tx, inner, metadata_to_dict);
                     }
@@ -1775,7 +1687,7 @@ impl PyLiminalDS {
                     }
                 }
             } else {
-                match inner.list_versions_stream(&name) {
+                match inner.list_versions(&name) {
                     Ok(stream) => {
                         drain_stream!(stream, tx, inner, list_entry_to_dict);
                     }
@@ -2441,7 +2353,7 @@ fn get_lineage<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// Async iterators for list_iter / list_versions_iter
+// Async iterators for list / list_versions
 // ---------------------------------------------------------------------------
 
 /// Async iterator that yields list entries from a background Rust stream.

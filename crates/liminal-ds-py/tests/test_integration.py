@@ -142,7 +142,7 @@ class TestList:
         await store.put("a/item", b"data", "binary")
         await store.put("b/item", b"data", "binary")
 
-        results = await store.list()
+        results = [item async for item in store.list()]
         names = [m["name"] for m in results]
         assert "a/item" in names
         assert "b/item" in names
@@ -152,7 +152,7 @@ class TestList:
         await store.put("sensors/humidity", b"2", "binary")
         await store.put("logs/app", b"3", "binary")
 
-        results = await store.list(prefix="sensors")
+        results = [item async for item in store.list(prefix="sensors")]
         names = [m["name"] for m in results]
         assert all(n.startswith("sensors/") for n in names)
         assert "logs/app" not in names
@@ -161,18 +161,18 @@ class TestList:
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
-        results = await store.list()
+        results = [item async for item in store.list()]
         assert all(not m["is_deleted"] for m in results)
 
     async def test_list_include_deleted(self, store):
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
-        results = await store.list(include_deleted=True)
+        results = [item async for item in store.list(include_deleted=True)]
         assert any(m["is_deleted"] for m in results)
 
     async def test_list_empty_store(self, store):
-        results = await store.list()
+        results = [item async for item in store.list()]
         assert results == []
 
 
@@ -187,7 +187,7 @@ class TestListVersions:
         await store.put("item", b"v2", "binary")
         await store.put("item", b"v3", "binary")
 
-        versions = await store.list_versions("item")
+        versions = [v async for v in store.list_versions("item")]
         assert len(versions) == 3
         # Versions should be in ascending LDS timestamp order
         cds_versions = [v["version"] for v in versions]
@@ -199,7 +199,7 @@ class TestListVersions:
 
         # Deletion marker reuses the same (version, uuid) as the live version,
         # so dedup collapses them into one entry — the deletion marker wins.
-        versions = await store.list_versions("item")
+        versions = [v async for v in store.list_versions("item")]
         assert len(versions) == 1
         assert versions[0]["is_deleted"]
 
@@ -377,7 +377,7 @@ class TestJsonMethods:
         await store.put_json("config/multi", {"v": 1})
         await store.put_json("config/multi", {"v": 2})
 
-        versions = await store.list_versions("config/multi")
+        versions = [v async for v in store.list_versions("config/multi")]
         assert len(versions) == 2
         v_strs = [v["version"] for v in versions]
         assert v_strs == sorted(v_strs)
@@ -429,7 +429,7 @@ class TestFeatherMethods:
         await store.put_feather("typed/arrow_versions", batch)
         await store.put_feather("typed/arrow_versions", batch)
 
-        versions = await store.list_versions("typed/arrow_versions")
+        versions = [v async for v in store.list_versions("typed/arrow_versions")]
         assert len(versions) == 2
 
         await store.delete("typed/arrow_versions")
@@ -490,7 +490,7 @@ class TestBinaryMethods:
         await store.put("typed/bin_versions", b"v1", "binary")
         await store.put("typed/bin_versions", b"v2", "binary")
 
-        versions = await store.list_versions("typed/bin_versions")
+        versions = [v async for v in store.list_versions("typed/bin_versions")]
         assert len(versions) == 2
 
         await store.delete("typed/bin_versions")
@@ -613,14 +613,14 @@ class TestMetadataUri:
 
     async def test_list_returns_uri(self, store):
         await store.put("items/foo", b"data", "binary")
-        items = await store.list()
+        items = [item async for item in store.list()]
         assert all("uri" in m for m in items)
         assert all(m["uri"].startswith("lds://") for m in items)
 
     async def test_list_versions_returns_uri(self, store):
         await store.put("items/foo", b"v1", "binary")
         await store.put("items/foo", b"v2", "binary")
-        versions = await store.list_versions("items/foo")
+        versions = [v async for v in store.list_versions("items/foo")]
         assert all("uri" in m for m in versions)
         # Each version should have a distinct URI
         uris = [m["uri"] for m in versions]
