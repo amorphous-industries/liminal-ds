@@ -6,8 +6,9 @@ use arrow::array::RecordBatch;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
-use async_stream::stream;
+use async_stream::{stream, try_stream};
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
+use std::collections::BinaryHeap;
 use std::pin::Pin;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
@@ -489,6 +490,41 @@ impl LiminalDS {
     /// `list_with_metadata` / `list_versions_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
+    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
+    /// and same-layer dedup (deletion markers win).
+    ///
+    /// Memory usage is O(k) where k is the number of layers.
+    ///
+    /// Unlike [`list_versions_stream`], this method returns the stream
+    /// directly (no `Result` wrapper) because construction cannot fail —
+    /// there is no URI validation step.
+    pub fn list_stream(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+
+        let layer_streams: Vec<_> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                let s = self.list_objects_prefix(layer, &s3_prefix);
+                Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
+                    as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+            })
+            .collect();
+
+        let merged = kway_merge(layer_streams);
+        let deduped = adjacency_dedup(merged, include_deleted);
+        Box::pin(deduped)
+    }
+
     /// Lists items across all layers, optionally filtered by name prefix.
     ///
     /// Returns lightweight [`ListEntry`] values derived from S3 object keys
@@ -507,24 +543,10 @@ impl LiminalDS {
         include_deleted: bool,
     ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
         let t = Instant::now();
-        let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}"),
-            _ => "objects/".to_string(),
-        };
-
-        let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).try_collect::<Vec<_>>().await?;
-            for parsed in parsed_keys {
-                entries.push(Ok((ListEntry::from(parsed), layer_idx)));
-            }
-        }
-
-        let mut results = dedup_by_layer(entries)?;
-        if !include_deleted {
-            results.retain(|(entry, _)| !entry.is_deleted);
-        }
-        results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        let results: Vec<(ListEntry, usize)> = self
+            .list_stream(prefix, include_deleted)
+            .try_collect()
+            .await?;
         info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list succeeded");
         Ok(results)
     }
@@ -574,6 +596,57 @@ impl LiminalDS {
         Ok(results)
     }
 
+    /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
+    /// of a single item, sorted by version (oldest first), with cross-layer
+    /// dedup applied. Deletion markers are always included.
+    pub fn list_versions_stream(
+        &self,
+        name: &str,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
+        LiminalDsError,
+    > {
+        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
+        if effective_version.is_some() {
+            return Err(LiminalDsError::VersionedUriNotAccepted {
+                uri: name.to_string(),
+            });
+        }
+        let name = resolved_name;
+        let prefix = objects_prefix(&name);
+
+        let layer_streams: Vec<_> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                let name = name.clone();
+                let s = self.list_objects_prefix(layer, &prefix);
+                // The S3 prefix `objects/{name}.` may match longer names
+                // (e.g. prefix "foo" matches "foobar"), so we still need
+                // an exact-name filter here.
+                Box::pin(s.filter_map(move |r| {
+                    let name = name.clone();
+                    async move {
+                        match r {
+                            Err(e) => Some(Err(e)),
+                            Ok(pk) if pk.name() == name => {
+                                Some(Ok((ListEntry::from(pk), layer_idx)))
+                            }
+                            _ => None,
+                        }
+                    }
+                }))
+                    as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+            })
+            .collect();
+
+        let merged = kway_merge(layer_streams);
+        // list_versions always includes deletions
+        let deduped = adjacency_dedup(merged, true);
+        Ok(Box::pin(deduped))
+    }
+
     /// Lists all versions of a specific item across all layers, ordered by
     /// LDS timestamp (oldest first).  Deletion markers are included.
     ///
@@ -588,28 +661,10 @@ impl LiminalDS {
         name: &str,
     ) -> Result<Vec<(ListEntry, usize)>, LiminalDsError> {
         let t = Instant::now();
-        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
-        if effective_version.is_some() {
-            return Err(LiminalDsError::VersionedUriNotAccepted {
-                uri: name.to_string(),
-            });
-        }
-        let name = resolved_name;
-        let prefix = objects_prefix(&name);
-
-        let mut entries: Vec<Result<(ListEntry, usize), LiminalDsError>> = Vec::new();
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
-            for parsed in parsed_keys {
-                if parsed.name() != name {
-                    continue;
-                }
-                entries.push(Ok((ListEntry::from(parsed), layer_idx)));
-            }
-        }
-
-        let mut results = dedup_by_layer(entries)?;
-        results.sort_by_key(|(entry, _)| entry.version);
+        let results: Vec<(ListEntry, usize)> = self
+            .list_versions_stream(name)?
+            .try_collect()
+            .await?;
         info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions succeeded");
         Ok(results)
     }
@@ -1596,6 +1651,119 @@ impl LiminalDS {
     }
 }
 
+/// Wrapper for the min-heap: ordered by `ListEntry` with a reversed `Ord`
+/// impl so `BinaryHeap` (a max-heap) yields the smallest entry first.
+struct HeapItem {
+    entry: ListEntry,
+    layer_idx: usize,
+    /// Index into the `streams` vec so we know which stream to pull from next.
+    stream_idx: usize, // not part of Ord — used only for stream bookkeeping
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry == other.entry
+    }
+}
+impl Eq for HeapItem {}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse because BinaryHeap is a max-heap — we want the smallest
+        // (name, version) to come out first.  Break ties by layer_idx
+        // (higher layer wins) so adjacency_dedup sees the winner first.
+        other
+            .entry
+            .cmp(&self.entry)
+            .then(self.layer_idx.cmp(&other.layer_idx))
+    }
+}
+
+/// K-way merge of k sorted streams into a single globally-sorted stream.
+///
+/// Each input stream must yield `(ListEntry, layer_idx)` pairs in sorted
+/// order (by name, then version). The output is globally sorted.
+fn kway_merge<'a>(
+    streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>>,
+) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
+    Box::pin(try_stream! {
+        let mut streams = streams;
+        let mut heap = BinaryHeap::new();
+
+        // Seed the heap with the first item from each stream.
+        for (stream_idx, s) in streams.iter_mut().enumerate() {
+            if let Some(result) = s.next().await {
+                let (entry, layer_idx) = result?;
+                heap.push(HeapItem { entry, layer_idx, stream_idx });
+            }
+        }
+
+        while let Some(HeapItem { entry, layer_idx, stream_idx }) = heap.pop() {
+            // Pull the next item from the same stream to maintain the heap invariant.
+            if let Some(result) = streams[stream_idx].next().await {
+                let (next_entry, next_layer_idx) = result?;
+                heap.push(HeapItem { entry: next_entry, layer_idx: next_layer_idx, stream_idx });
+            }
+            yield (entry, layer_idx);
+        }
+    })
+}
+
+/// Adjacency-based dedup over a globally sorted stream of `(ListEntry, layer_idx)`.
+///
+/// Since the input is sorted by `(name, version)`, entries sharing the same
+/// key are adjacent. For each group:
+/// - Highest `layer_idx` wins across layers.
+/// - Deletion markers win within the same layer.
+/// - If the winner is a deletion and `include_deleted` is false, it is skipped.
+fn adjacency_dedup<'a>(
+    stream: Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>,
+    include_deleted: bool,
+) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
+    Box::pin(try_stream! {
+        let mut stream = stream;
+        let mut current: Option<(ListEntry, usize)> = None;
+
+        while let Some(result) = stream.next().await {
+            let (entry, layer_idx) = result?;
+
+            if let Some((ref cur_entry, cur_layer)) = current {
+                if cur_entry.name == entry.name && cur_entry.version == entry.version {
+                    // Same (name, version) — apply LWW.
+                    let replace = if layer_idx != cur_layer {
+                        layer_idx > cur_layer
+                    } else {
+                        entry.is_deleted && !cur_entry.is_deleted
+                    };
+                    if replace {
+                        current = Some((entry, layer_idx));
+                    }
+                    continue;
+                }
+                // Different key — emit the previous winner.
+                let (winner, winner_layer) = current.take().unwrap();
+                if include_deleted || !winner.is_deleted {
+                    yield (winner, winner_layer);
+                }
+            }
+            current = Some((entry, layer_idx));
+        }
+
+        // Emit the final buffered entry.
+        if let Some((winner, winner_layer)) = current {
+            if include_deleted || !winner.is_deleted {
+                yield (winner, winner_layer);
+            }
+        }
+    })
+}
+
 /// Trait for types that carry a (name, version) dedup key.
 trait HasNameVersion {
     fn dedup_key(&self) -> (&str, LdsTimestamp);
@@ -2384,5 +2552,132 @@ mod tests {
             _ => "objects/".to_string(),
         };
         assert_eq!(s3_prefix_none, "objects/");
+    }
+
+    // --- kway_merge / adjacency_dedup unit tests ---
+
+    fn make_entry(name: &str, version_secs: i64, is_deleted: bool) -> ListEntry {
+        use chrono::TimeZone;
+        let dt = chrono::Utc.timestamp_opt(version_secs, 0).unwrap();
+        ListEntry {
+            name: name.to_string(),
+            version: LdsTimestamp::from_datetime(dt),
+            is_deleted,
+            id: Uuid::new_v4(),
+        }
+    }
+
+    fn entry_stream(
+        items: Vec<(ListEntry, usize)>,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>> {
+        Box::pin(futures_util::stream::iter(
+            items.into_iter().map(Ok).collect::<Vec<_>>(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn kway_merge_single_stream() {
+        let a = make_entry("a", 1, false);
+        let b = make_entry("b", 2, false);
+        let stream = entry_stream(vec![(a.clone(), 0), (b.clone(), 0)]);
+
+        let merged: Vec<_> = kway_merge(vec![stream]).try_collect().await.unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0.name, "a");
+        assert_eq!(merged[1].0.name, "b");
+    }
+
+    #[tokio::test]
+    async fn kway_merge_interleaves_sorted() {
+        let a1 = make_entry("a", 1, false);
+        let c1 = make_entry("c", 3, false);
+        let b1 = make_entry("b", 2, false);
+        let d1 = make_entry("d", 4, false);
+
+        let s0 = entry_stream(vec![(a1.clone(), 0), (c1.clone(), 0)]);
+        let s1 = entry_stream(vec![(b1.clone(), 1), (d1.clone(), 1)]);
+
+        let merged: Vec<_> = kway_merge(vec![s0, s1]).try_collect().await.unwrap();
+        let names: Vec<&str> = merged.iter().map(|(e, _)| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn kway_merge_empty_streams() {
+        let s0: Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>> =
+            Box::pin(futures_util::stream::empty());
+        let s1 = entry_stream(vec![(make_entry("a", 1, false), 0)]);
+
+        let merged: Vec<_> = kway_merge(vec![s0, s1]).try_collect().await.unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.name, "a");
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_cross_layer_lww() {
+        // Same (name, version) in two layers — higher layer_idx wins.
+        let e0 = make_entry("x", 10, false);
+        let mut e1 = e0.clone();
+        e1.id = Uuid::new_v4(); // different entry from higher layer
+
+        let stream = entry_stream(vec![(e0.clone(), 0), (e1.clone(), 1)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, 1); // layer 1 wins
+        assert_eq!(result[0].0.id, e1.id);
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_same_layer_deletion_wins() {
+        // Same (name, version, layer) — deletion marker wins over live.
+        let live = make_entry("x", 10, false);
+        let mut deleted = live.clone();
+        deleted.is_deleted = true;
+        deleted.id = Uuid::new_v4();
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].0.is_deleted);
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_filters_deleted_when_not_included() {
+        let live = make_entry("a", 1, false);
+        let deleted = make_entry("b", 2, true);
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, false).try_collect().await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0.name, "a");
+    }
+
+    #[tokio::test]
+    async fn adjacency_dedup_includes_deleted_when_requested() {
+        let live = make_entry("a", 1, false);
+        let deleted = make_entry("b", 2, true);
+
+        let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
+        let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
+        assert_eq!(result.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kway_merge_then_dedup_integration() {
+        // Two layers with overlapping entries: layer 1 deletes "a".
+        let a_live = make_entry("a", 1, false);
+        let b_live = make_entry("b", 2, false);
+        let mut a_del = a_live.clone();
+        a_del.is_deleted = true;
+        a_del.id = Uuid::new_v4();
+
+        let s0 = entry_stream(vec![(a_live.clone(), 0), (b_live.clone(), 0)]);
+        let s1 = entry_stream(vec![(a_del.clone(), 1)]);
+
+        let merged = kway_merge(vec![s0, s1]);
+        let result: Vec<_> = adjacency_dedup(merged, false).try_collect().await.unwrap();
+        // "a" is deleted in layer 1 (wins), filtered out; only "b" remains.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0.name, "b");
     }
 }
