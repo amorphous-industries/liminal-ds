@@ -78,16 +78,16 @@ async fn test_delete_appears_in_list_versions() {
 
 #[tokio::test]
 #[ignore]
-async fn test_delete_nonexistent_is_ok() {
-    // delete is unconditional — writing a deletion marker for an item that
-    // was never put is a valid (if unusual) operation.
+async fn test_delete_nonexistent_returns_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
-        .delete("ghost/item")
-        .await
-        .expect("delete of nonexistent item should succeed");
+    let result = store.delete("ghost/item").await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound for nonexistent item, got: {:?}",
+        result
+    );
 }
 
 #[tokio::test]

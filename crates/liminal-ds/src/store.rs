@@ -963,10 +963,10 @@ impl LiminalDS {
 
         let name = validate_write_target(name, layer)?;
 
-        let (version, id) = self
-            .resolve_latest_version_key(&name)
-            .await?
-            .unwrap_or_else(|| (LdsTimestamp::now(), Uuid::nil()));
+        let (version, id) = match self.resolve_latest_version_key(&name).await? {
+            Some(vk) => vk,
+            None => return Err(LiminalDsError::ItemNotFound { name }),
+        };
 
         self.write_deletion_marker(&name, &version, &id).await?;
 
@@ -1163,7 +1163,10 @@ impl LiminalDS {
                     targets.insert(canonical, (version, id));
                 }
                 Ok(None) => {
-                    targets.insert(canonical, (LdsTimestamp::now(), Uuid::nil()));
+                    result.errors.push((
+                        canonical.clone(),
+                        LiminalDsError::ItemNotFound { name: canonical },
+                    ));
                 }
                 Err(e) => {
                     result.errors.push((canonical, e));
