@@ -257,22 +257,15 @@ while let Some((entry, layer_idx)) = stream.try_next().await? {
 let items: Vec<_> = store.list_with_metadata(Some("sensors"), false).try_collect().await?;
 let versions: Vec<_> = store.list_versions_with_metadata("config/settings")?.try_collect().await?;
 
-// By-ID access — retrieve data or metadata using the UUID directly.
-let (data, meta, _) = store.get_by_id(&uuid).await?;
 let (meta, _) = store.get_metadata("config/settings", None).await?;
-let (meta, _) = store.get_metadata_by_id(&uuid).await?;
 
 // Batch operations — returns Vec<Result<...>> in input order.
 let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).await;
 let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
-let results = store.batch_get_by_id(&[uuid1, uuid2], None).await;
-let results = store.batch_get_metadata_by_id(&[uuid1], None).await;
 
 store.delete("sensors/temperature/station42").await?;
-store.delete_by_id(&uuid).await?;
 let result = store.batch_delete(&["item1", "item2"], &["prefix/"], None).await;
-let result = store.batch_delete_by_id(&[uuid1, uuid2], None).await;
 
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
@@ -343,23 +336,16 @@ async def main():
     async for version in store.list_versions("config/settings", fetch_metadata=True):
         print(version["version"], version["written_at"])
 
-    # By-ID access — retrieve data or metadata using the UUID directly.
-    data, meta = await store.get_by_id("550e8400-e29b-41d4-a716-446655440000")
     meta = await store.get_metadata("lds://mybucket/myapp/store/config/settings")
-    meta = await store.get_metadata_by_id("550e8400-e29b-41d4-a716-446655440000")
 
     # Batch operations — returns a list of (result) or Exception per slot, in input order.
     results = await store.batch_get(["lds://mybucket/myapp/store/item1", "lds://mybucket/myapp/store/item2"])
     results = await store.batch_get_feather(["embeddings/v1"])
     results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
-    results = await store.batch_get_by_id(["550e8400-e29b-41d4-a716-446655440000"])
-    results = await store.batch_get_metadata_by_id(["550e8400-e29b-41d4-a716-446655440000"])
 
     await store.delete("sensors/temperature/station42")
-    await store.delete_by_id("550e8400-e29b-41d4-a716-446655440000")
     result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
-    result = await store.batch_delete_by_id(["550e8400-e29b-41d4-a716-446655440000"])
 
     # Lineage — trace data provenance across stores via user_metadata references.
     from liminal_ds import get_lineage
@@ -392,25 +378,17 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_feather` | Read Feather as RecordBatch |
 | | `get_dataframe` | Read Feather as pandas DataFrame (Python only) |
 | | `get_metadata` | Read metadata without fetching the data payload |
-| **Read by ID** | `get_by_id` | Read data by UUID |
-| | `get_json_by_id` | Read JSON by UUID |
-| | `get_feather_by_id` | Read Feather by UUID |
-| | `get_metadata_by_id` | Read metadata by UUID |
 | **Batch read** | `batch_get` | Batch read with auto-deserialization (Python only) |
 | | `batch_get_raw` | Batch read raw bytes |
 | | `batch_get_json` | Batch read JSON (Python only) |
 | | `batch_get_feather` | Batch read Feather |
 | | `batch_get_metadata` | Batch read metadata |
-| | `batch_get_by_id` | Batch read by UUID |
-| | `batch_get_metadata_by_id` | Batch read metadata by UUID |
 | **List** | `list` | List latest version of each item (Stream in Rust, AsyncIterator in Python) |
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | | `list_versions` | List all versions of a single item (Stream/AsyncIterator) |
 | | `list_versions_with_metadata` | List versions with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker |
-| | `delete_by_id` | Write a deletion marker by UUID |
 | | `batch_delete` | Batch delete by names and/or prefixes |
-| | `batch_delete_by_id` | Batch delete by UUIDs |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
 ### Hard Deletion (`liminal-ds-deleter`)

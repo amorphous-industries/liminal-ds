@@ -95,7 +95,7 @@ class LdsUri:
         ...
 
     @staticmethod
-    def relative(name: str, version: str, id: str | None = None) -> LdsUri:
+    def relative(name: str, version: str) -> LdsUri:
         """Create a relative URI pinned to a specific version."""
         ...
 
@@ -105,7 +105,7 @@ class LdsUri:
         ...
 
     @staticmethod
-    def absolute(s3_root: str, name: str, version: str, id: str | None = None) -> LdsUri:
+    def absolute(s3_root: str, name: str, version: str) -> LdsUri:
         """Create an absolute URI from an S3 root URL, item name, and version."""
         ...
 
@@ -122,11 +122,6 @@ class LdsUri:
     @property
     def version(self) -> str | None:
         """Version string, or ``None`` if unversioned."""
-        ...
-
-    @property
-    def id(self) -> str | None:
-        """UUID of the item version, or ``None`` if not present."""
         ...
 
     @property
@@ -262,15 +257,6 @@ class LiminalDS:
         """
         ...
 
-    async def get_by_id(self, id: str) -> tuple[Any, MetadataDict]:
-        """Retrieve an item by UUID with automatic deserialization.
-
-        Returns ``(data, metadata_dict)``.  Auto-deserializes based on stored
-        content type (same as :meth:`get`).  Raises ``KeyError`` if no live
-        item with this UUID exists.
-        """
-        ...
-
     async def get_metadata(self, uri: str) -> MetadataDict:
         """Fetch metadata for *uri* without downloading the data blob.
 
@@ -283,15 +269,6 @@ class LiminalDS:
         """
         ...
 
-    async def get_metadata_by_id(self, id: str) -> MetadataDict:
-        """Fetch metadata for an item by UUID without downloading the data blob.
-
-        *id* is a UUID string.  Returns a metadata dict identical in shape to
-        the one returned by :meth:`get_metadata`.  Raises ``KeyError`` if no
-        live item with this UUID exists.
-        """
-        ...
-
     async def get_feather(
         self,
         name: str,
@@ -300,15 +277,6 @@ class LiminalDS:
         """Retrieve *name* as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``.
 
         *name* may be a bare item name or an ``lds://`` URI.
-        """
-        ...
-
-    async def get_feather_by_id(self, id: str) -> tuple[Any, MetadataDict]:
-        """Retrieve an item by UUID as a pyarrow RecordBatch.
-
-        Returns ``(RecordBatch, metadata_dict)``.  Raises ``ValueError`` if the
-        stored content type is not Feather.  Raises ``KeyError`` if no live item
-        with this UUID exists.
         """
         ...
 
@@ -411,13 +379,6 @@ class LiminalDS:
         """
         ...
 
-    async def delete_by_id(self, id: str) -> None:
-        """Delete an item by UUID. Writes a deletion marker.
-
-        Raises ``KeyError`` if no live item with this UUID exists.
-        """
-        ...
-
     async def batch_delete(
         self,
         names: list[str] = ...,
@@ -446,20 +407,6 @@ class LiminalDS:
 
         Returns a list of the same length as *uris*.  Each element is either
         a metadata dict (on success) or an exception object (on per-item failure).
-        """
-        ...
-
-    async def batch_get_metadata_by_id(
-        self,
-        ids: list[str],
-        *,
-        concurrency: int | None = None,
-    ) -> list[MetadataDict | Exception]:
-        """Fetch metadata for multiple items by UUID concurrently.
-
-        Each element of *ids* is a UUID string.  Returns a list of the same
-        length as *ids*.  Each element is either a metadata dict (on success)
-        or an exception object (on per-item failure).
         """
         ...
 
@@ -519,33 +466,6 @@ class LiminalDS:
         """
         ...
 
-    async def batch_get_by_id(
-        self,
-        ids: list[str],
-        *,
-        concurrency: int | None = None,
-    ) -> list[tuple[Any, MetadataDict] | Exception]:
-        """Fetch multiple items by UUID concurrently with automatic deserialization.
-
-        Each element of *ids* is a UUID string.  Returns a list of the same
-        length as *ids*.  Each element is either a ``(data, metadata_dict)``
-        tuple or an exception object.
-        """
-        ...
-
-    async def batch_delete_by_id(
-        self,
-        ids: list[str],
-        *,
-        concurrency: int | None = None,
-    ) -> dict[str, list]:
-        """Delete multiple items by UUID concurrently.
-
-        Returns a dict with ``deleted`` (list of UUID strings) and ``errors``
-        (list of ``(id, message)`` pairs).
-        """
-        ...
-
     # -- Typed methods --------------------------------------------------------
 
     async def put_json(
@@ -571,15 +491,6 @@ class LiminalDS:
         """Retrieve *name* as a deserialized Python object. Returns ``(data, metadata_dict)``.
 
         *name* may be a bare item name or an ``lds://`` URI.
-        """
-        ...
-
-    async def get_json_by_id(self, id: str) -> tuple[Any, MetadataDict]:
-        """Retrieve an item by UUID as a deserialized JSON value.
-
-        Returns ``(data, metadata_dict)``.  Raises ``ValueError`` if the stored
-        content type is not JSON.  Raises ``KeyError`` if no live item with this
-        UUID exists.
         """
         ...
 

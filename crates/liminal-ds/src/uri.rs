@@ -1,8 +1,6 @@
 use std::fmt;
 use std::str::FromStr;
 
-use uuid::Uuid;
-
 use crate::error::LiminalDsError;
 use crate::layer::Layer;
 use crate::object_key::validate_item_name;
@@ -15,7 +13,6 @@ use crate::timestamp::LdsTimestamp;
 /// | Form | Example |
 /// |------|---------|
 /// | Absolute + versioned | `lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z` |
-/// | Absolute + versioned + id | `lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400-e29b-41d4-a716-446655440000` |
 /// | Absolute, unversioned | `lds://my-bucket/relatrix/features/extraction` |
 /// | Relative + versioned | `features/extraction?version=LDS20260308.143022.518734Z` |
 /// | Relative, unversioned | `features/extraction` |
@@ -50,10 +47,6 @@ pub struct LdsUri {
     pub name: String,
     /// Version.  `None` means "latest" / unspecified.
     pub version: Option<LdsTimestamp>,
-    /// UUID of the item version.  An optimization hint that enables direct
-    /// `metadata/{id}` fetch instead of name+version listing resolution.
-    /// `None` means the hint is absent; callers fall back to listing.
-    pub id: Option<Uuid>,
 }
 
 impl LdsUri {
@@ -67,13 +60,12 @@ impl LdsUri {
     }
 
     /// Create a relative URI from an item name and version.
-    pub fn relative(name: &str, version: &LdsTimestamp, id: Option<Uuid>) -> Self {
+    pub fn relative(name: &str, version: &LdsTimestamp) -> Self {
         LdsUri {
             bucket: None,
             prefix: None,
             name: name.to_string(),
             version: Some(*version),
-            id,
         }
     }
 
@@ -84,7 +76,6 @@ impl LdsUri {
             prefix: None,
             name: name.to_string(),
             version: None,
-            id: None,
         }
     }
 
@@ -94,7 +85,7 @@ impl LdsUri {
     ///
     /// Panics if `layer` does not have a valid `s3://` root URL.  All
     /// [`Layer`] values constructed from well-formed S3 roots satisfy this.
-    pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp, id: Option<Uuid>) -> Self {
+    pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp) -> Self {
         let (bucket, prefix) = layer
             .bucket_and_prefix()
             .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
@@ -103,7 +94,6 @@ impl LdsUri {
             prefix: Some(prefix.to_string()),
             name: name.to_string(),
             version: Some(*version),
-            id,
         }
     }
 
@@ -121,7 +111,6 @@ impl LdsUri {
             prefix: Some(prefix.to_string()),
             name: name.to_string(),
             version: None,
-            id: None,
         }
     }
 
@@ -330,13 +319,8 @@ impl fmt::Display for LdsUri {
             Some(bucket) => write!(f, "lds://{}/{}", bucket, self.full_path())?,
             None => write!(f, "{}", self.name)?,
         }
-        let mut sep = '?';
         if let Some(v) = &self.version {
-            write!(f, "{sep}version={v}")?;
-            sep = '&';
-        }
-        if let Some(id) = &self.id {
-            write!(f, "{sep}id={}", id.as_simple())?;
+            write!(f, "?version={v}")?;
         }
         Ok(())
     }
@@ -352,7 +336,7 @@ impl FromStr for LdsUri {
         };
 
         if let Some(rest) = s.strip_prefix("lds://") {
-            // Absolute URI: lds://{bucket}/{path}[?version={v}[&id={uuid}]]
+            // Absolute URI: lds://{bucket}/{path}[?version={v}]
             let (bucket_str, path_with_query) = rest
                 .split_once('/')
                 .ok_or_else(|| err("absolute URI must have at least one '/' after 'lds://{bucket}'"))?;
@@ -361,7 +345,7 @@ impl FromStr for LdsUri {
                 return Err(err("bucket must not be empty"));
             }
 
-            let (path, version, id) = split_path_and_query(path_with_query, &err)?;
+            let (path, version) = split_path_and_query(path_with_query, &err)?;
 
             if path.is_empty() {
                 return Err(err("path must not be empty"));
@@ -372,11 +356,10 @@ impl FromStr for LdsUri {
                 prefix: None, // boundary unknown without a Layer
                 name: path,
                 version,
-                id,
             })
         } else {
-            // Relative URI: {item_name}[?version={v}[&id={uuid}]]
-            let (name, version, id) = split_path_and_query(s, &err)?;
+            // Relative URI: {item_name}[?version={v}]
+            let (name, version) = split_path_and_query(s, &err)?;
 
             if name.is_empty() {
                 return Err(err("item name must not be empty"));
@@ -387,43 +370,35 @@ impl FromStr for LdsUri {
                 prefix: None,
                 name,
                 version,
-                id,
             })
         }
     }
 }
 
-/// Split `"some/path[?key=val&...]"` into `("some/path", version, id)`.
+/// Split `"some/path[?key=val&...]"` into `("some/path", version)`.
 ///
 /// Parses `&`-separated `key=value` query parameters.  The `version` key is
-/// extracted as an [`LdsTimestamp`] and `id` as a [`Uuid`]; all other keys
-/// are silently ignored, allowing future parameters to be added without
-/// breaking existing URIs.
+/// extracted as an [`LdsTimestamp`]; all other keys are silently ignored,
+/// allowing future parameters to be added without breaking existing URIs.
 fn split_path_and_query(
     s: &str,
     err: &impl Fn(&str) -> LiminalDsError,
-) -> Result<(String, Option<LdsTimestamp>, Option<Uuid>), LiminalDsError> {
+) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
     match s.split_once('?') {
         Some((path, query)) => {
             let mut version: Option<LdsTimestamp> = None;
-            let mut id: Option<Uuid> = None;
             for pair in query.split('&') {
                 if let Some(v) = pair.strip_prefix("version=") {
                     let ts = v
                         .parse::<LdsTimestamp>()
                         .map_err(|_| err(&format!("invalid version string '{v}'")))?;
                     version = Some(ts);
-                } else if let Some(v) = pair.strip_prefix("id=") {
-                    let uuid = v
-                        .parse::<Uuid>()
-                        .map_err(|_| err(&format!("invalid id '{v}'")))?;
-                    id = Some(uuid);
                 }
                 // Unknown keys are ignored for forward-compatibility.
             }
-            Ok((path.to_string(), version, id))
+            Ok((path.to_string(), version))
         }
-        None => Ok((s.to_string(), None, None)),
+        None => Ok((s.to_string(), None)),
     }
 }
 
@@ -445,7 +420,7 @@ mod tests {
 
     #[test]
     fn relative_versioned_display() {
-        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"), None);
+        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"));
         assert_eq!(
             uri.to_string(),
             "features/extraction?version=LDS20260308.143022.518734Z"
@@ -455,7 +430,7 @@ mod tests {
     #[test]
     fn absolute_versioned_display() {
         let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), None);
+        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
         assert_eq!(
             uri.to_string(),
             "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
@@ -465,7 +440,7 @@ mod tests {
     #[test]
     fn absolute_no_prefix_display() {
         let l = layer("s3://my-bucket");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), None);
+        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
         assert_eq!(
             uri.to_string(),
             "lds://my-bucket/features/extraction?version=LDS20260308.143022.518734Z"
@@ -564,7 +539,7 @@ mod tests {
     #[test]
     fn resolve_relative_to_absolute() {
         let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"), None)
+        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"))
             .resolve(&l);
         assert!(uri.is_absolute());
         assert_eq!(uri.bucket.as_deref(), Some("my-bucket"));
@@ -587,7 +562,7 @@ mod tests {
     #[test]
     fn resolve_already_resolved_is_noop() {
         let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), None);
+        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
         let uri2 = uri.clone().resolve(&l);
         assert_eq!(uri, uri2);
     }
@@ -596,7 +571,7 @@ mod tests {
     fn resolve_layer_no_prefix() {
         let l = layer("s3://my-bucket");
         let uri =
-            LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"), None).resolve(&l);
+            LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z")).resolve(&l);
         assert_eq!(uri.bucket.as_deref(), Some("my-bucket"));
         assert_eq!(uri.prefix.as_deref(), Some(""));
         assert_eq!(uri.name, "features/extraction");
@@ -863,76 +838,4 @@ mod tests {
         assert_eq!(name, "config/settings");
     }
 
-    // -----------------------------------------------------------------------
-    // id query parameter
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn round_trip_with_version_and_id() {
-        let s = "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400-e29b-41d4-a716-446655440000";
-        let uri: LdsUri = s.parse().unwrap();
-        // Display emits the simple (hyphen-free) form
-        assert_eq!(uri.to_string(), "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400e29b41d4a716446655440000");
-        assert!(uri.is_versioned());
-        assert_eq!(
-            uri.id.unwrap().to_string(),
-            "550e8400-e29b-41d4-a716-446655440000"
-        );
-    }
-
-    #[test]
-    fn parse_id_only_no_version() {
-        let uri: LdsUri = "features/extraction?id=550e8400-e29b-41d4-a716-446655440000"
-            .parse()
-            .unwrap();
-        assert_eq!(uri.name, "features/extraction");
-        assert!(!uri.is_versioned());
-        assert_eq!(
-            uri.id.unwrap().to_string(),
-            "550e8400-e29b-41d4-a716-446655440000"
-        );
-        // Display: id-only (no version) uses `?id=...` in simple (hyphen-free) form
-        assert_eq!(
-            uri.to_string(),
-            "features/extraction?id=550e8400e29b41d4a716446655440000"
-        );
-    }
-
-    #[test]
-    fn parse_invalid_id_returns_error() {
-        assert!("features/extraction?id=not-a-uuid"
-            .parse::<LdsUri>()
-            .is_err());
-    }
-
-    #[test]
-    fn absolute_with_id_includes_id_in_display() {
-        let l = layer("s3://my-bucket/relatrix");
-        let id = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), Some(id));
-        assert_eq!(
-            uri.to_string(),
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400e29b41d4a716446655440000"
-        );
-    }
-
-    #[test]
-    fn absolute_with_none_id_omits_id() {
-        let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), None);
-        assert_eq!(
-            uri.to_string(),
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-        );
-    }
-
-    #[test]
-    fn resolve_preserves_id() {
-        let l = layer("s3://my-bucket/relatrix");
-        let id: Uuid = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
-        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"), Some(id))
-            .resolve(&l);
-        assert!(uri.is_absolute());
-        assert_eq!(uri.id, Some(id));
-    }
 }
