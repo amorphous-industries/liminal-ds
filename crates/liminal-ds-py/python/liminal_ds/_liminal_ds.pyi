@@ -18,7 +18,7 @@ VersionArg = str | datetime.datetime
 UserMetadata = Any
 
 #: Valid Arrow compression values.
-Compression = Literal["lz4", "zstd", "none"]
+Compression = Literal["lz4", "zstd", "none", "default"]
 
 # ---------------------------------------------------------------------------
 # Metadata dict
@@ -202,7 +202,7 @@ class LiminalDS:
         content_type: Literal["json", "feather", "binary"],
         user_metadata: UserMetadata | None = None,
         mime_type: str | None = None,
-        compression: Compression = "lz4",
+        compression: Compression = "default",
     ) -> MetadataDict:
         """Store *data* under *name* with automatic serialization. Returns a metadata dict.
 
@@ -549,6 +549,8 @@ class LiminalDS:
         name: str,
         data: Any,
         user_metadata: UserMetadata | None = None,
+        *,
+        compression: Compression = "none",
     ) -> MetadataDict:
         """Store a JSON-serializable Python object. Returns a metadata dict.
 
