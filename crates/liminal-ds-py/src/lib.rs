@@ -360,6 +360,11 @@ fn parse_uuid(s: &str) -> PyResult<Uuid> {
         .map_err(|e| PyValueError::new_err(format!("invalid UUID '{s}': {e}")))
 }
 
+/// Parse an optional UUID string, returning `PyValueError` on invalid input.
+fn parse_optional_uuid(s: Option<&str>) -> PyResult<Option<Uuid>> {
+    s.map(parse_uuid).transpose()
+}
+
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes.
 ///
 /// Phase 1 briefly holds the GIL to transfer data from pyarrow to Rust
@@ -1983,10 +1988,7 @@ impl PyLdsUri {
         let ts = version
             .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let uuid = id
-            .map(|s| s.parse::<Uuid>())
-            .transpose()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let uuid = parse_optional_uuid(id)?;
         Ok(PyLdsUri {
             inner: LdsUri::relative(name, &ts, uuid),
         })
@@ -2021,10 +2023,7 @@ impl PyLdsUri {
         let ts = version
             .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let uuid = id
-            .map(|s| s.parse::<Uuid>())
-            .transpose()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let uuid = parse_optional_uuid(id)?;
         Ok(PyLdsUri {
             inner: LdsUri::absolute(&layer, name, &ts, uuid),
         })

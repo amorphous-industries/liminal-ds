@@ -336,7 +336,7 @@ impl fmt::Display for LdsUri {
             sep = '&';
         }
         if let Some(id) = &self.id {
-            write!(f, "{sep}id={id}")?;
+            write!(f, "{sep}id={}", id.as_simple())?;
         }
         Ok(())
     }
@@ -871,7 +871,8 @@ mod tests {
     fn round_trip_with_version_and_id() {
         let s = "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400-e29b-41d4-a716-446655440000";
         let uri: LdsUri = s.parse().unwrap();
-        assert_eq!(uri.to_string(), s);
+        // Display emits the simple (hyphen-free) form
+        assert_eq!(uri.to_string(), "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400e29b41d4a716446655440000");
         assert!(uri.is_versioned());
         assert_eq!(
             uri.id.unwrap().to_string(),
@@ -890,10 +891,10 @@ mod tests {
             uri.id.unwrap().to_string(),
             "550e8400-e29b-41d4-a716-446655440000"
         );
-        // Display: id-only (no version) uses `?id=...`
+        // Display: id-only (no version) uses `?id=...` in simple (hyphen-free) form
         assert_eq!(
             uri.to_string(),
-            "features/extraction?id=550e8400-e29b-41d4-a716-446655440000"
+            "features/extraction?id=550e8400e29b41d4a716446655440000"
         );
     }
 
@@ -911,7 +912,7 @@ mod tests {
         let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"), Some(id));
         assert_eq!(
             uri.to_string(),
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400-e29b-41d4-a716-446655440000"
+            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z&id=550e8400e29b41d4a716446655440000"
         );
     }
 
