@@ -534,8 +534,8 @@ enum ParsedItem {
 
 /// Parse raw item bytes into a `ParsedItem` based on content type.
 ///
-/// Shared by `get`, `get_by_id`, `batch_get`, and `batch_get_by_id` so that
-/// content-type handling stays in one place.
+/// Shared by `get`, `get_by_id`, and `batch_get_by_id` so that content-type
+/// handling stays in one place for those code paths.
 fn parse_item_bytes(data: Bytes, content_type: &ContentType) -> PyResult<ParsedItem> {
     match content_type {
         ContentType::Json { compression } => {
