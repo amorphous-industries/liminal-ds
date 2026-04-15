@@ -10,7 +10,7 @@ use async_stream::{stream, try_stream};
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use std::collections::BinaryHeap;
 use std::pin::Pin;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
 use crate::feather as feather_codec;
@@ -51,6 +51,46 @@ pub struct BatchDeleteResult {
     pub deleted: Vec<String>,
     /// `(name, error)` pairs for items that failed.
     pub errors: Vec<(String, LiminalDsError)>,
+}
+
+/// Guard that logs item count and elapsed time when a list stream is dropped.
+struct ListStreamGuard {
+    span: Span,
+    start: Instant,
+    item_count: usize,
+    method: &'static str,
+}
+
+impl Drop for ListStreamGuard {
+    fn drop(&mut self) {
+        let _enter = self.span.enter();
+        info!(
+            method = self.method,
+            item_count = self.item_count,
+            total_ms = self.start.elapsed().as_millis() as u64,
+            "{} stream completed", self.method,
+        );
+    }
+}
+
+/// Wraps a fallible stream with a [`ListStreamGuard`] that counts yielded
+/// `Ok` items and logs on drop (when the stream is consumed or abandoned).
+fn instrumented_list_stream<'a, T: 'static + Send>(
+    inner: Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>>,
+    span: Span,
+    method: &'static str,
+) -> Pin<Box<dyn Stream<Item = Result<T, LiminalDsError>> + Send + 'a>> {
+    let guard = Arc::new(std::sync::Mutex::new(ListStreamGuard {
+        span,
+        start: Instant::now(),
+        item_count: 0,
+        method,
+    }));
+    Box::pin(inner.inspect_ok(move |_| {
+        if let Ok(mut g) = guard.lock() {
+            g.item_count += 1;
+        }
+    }))
 }
 
 /// An S3-backed append-only distributed data store.
@@ -504,6 +544,9 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list stream created");
+
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
@@ -522,7 +565,7 @@ impl LiminalDS {
 
         let merged = kway_merge(layer_streams);
         let deduped = adjacency_dedup(merged, include_deleted);
-        Box::pin(deduped)
+        instrumented_list_stream(Box::pin(deduped), span, "list")
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
@@ -536,9 +579,12 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list_with_metadata", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list_with_metadata stream created");
+
         let entry_stream = self.list(prefix, include_deleted);
         let store = self.clone();
-        Box::pin(
+        let inner = Box::pin(
             entry_stream
                 .map(move |result| {
                     let store = store.clone();
@@ -549,7 +595,8 @@ impl LiminalDS {
                     }
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
-        )
+        );
+        instrumented_list_stream(inner, span, "list_with_metadata")
     }
 
     /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
@@ -562,6 +609,9 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
+        let span = tracing::debug_span!("list_versions", %name);
+        debug!(parent: &span, "list_versions stream created");
+
         let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
         if effective_version.is_some() {
             return Err(LiminalDsError::VersionedUriNotAccepted {
@@ -600,7 +650,7 @@ impl LiminalDS {
         let merged = kway_merge(layer_streams);
         // list_versions always includes deletions
         let deduped = adjacency_dedup(merged, true);
-        Ok(Box::pin(deduped))
+        Ok(instrumented_list_stream(Box::pin(deduped), span, "list_versions"))
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
@@ -617,9 +667,12 @@ impl LiminalDS {
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
+        let span = tracing::debug_span!("list_versions_with_metadata", %name);
+        debug!(parent: &span, "list_versions_with_metadata stream created");
+
         let entry_stream = self.list_versions(name)?;
         let store = self.clone();
-        Ok(Box::pin(
+        let inner = Box::pin(
             entry_stream
                 .map(move |result| {
                     let store = store.clone();
@@ -630,7 +683,8 @@ impl LiminalDS {
                     }
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
-        ))
+        );
+        Ok(instrumented_list_stream(inner, span, "list_versions_with_metadata"))
     }
 
     /// Write an Arrow RecordBatch as a new version of `name`.
