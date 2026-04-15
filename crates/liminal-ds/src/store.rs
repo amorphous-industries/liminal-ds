@@ -8,7 +8,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use chrono::Utc;
 use async_stream::{stream, try_stream};
-use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
+use futures_util::{Stream, TryStreamExt, future::try_join_all, stream::{self, StreamExt}};
 use std::collections::BinaryHeap;
 use std::pin::Pin;
 use tracing::{debug, info, instrument, warn, Span};
@@ -360,21 +360,29 @@ impl LiminalDS {
             let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
 
             let t_list = Instant::now();
-            for (layer_idx, layer) in self.layers.iter().enumerate() {
-                let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
-                for parsed in parsed_keys {
-                    // The prefix `objects/{name}.` may over-match items whose
-                    // names share a dot-prefix (e.g. "data" vs "data.csv").
-                    // Filter to exact name match after parsing.
-                    if parsed.name() != name {
-                        continue;
+            let layer_results = try_join_all(
+                self.layers.iter().enumerate().map(|(layer_idx, layer)| {
+                    let prefix = &prefix;
+                    let name = &name;
+                    async move {
+                        let parsed_keys = self.list_objects_prefix(layer, prefix).try_collect::<Vec<_>>().await?;
+                        let entries: Vec<_> = parsed_keys
+                            .into_iter()
+                            .filter(|parsed| parsed.name() == *name)
+                            .map(|parsed| {
+                                let ts = match &parsed {
+                                    ParsedObjectKey::Version { version, .. } => *version,
+                                    ParsedObjectKey::Deletion { version, .. } => *version,
+                                };
+                                (ts, layer_idx, parsed)
+                            })
+                            .collect();
+                        Ok::<_, LiminalDsError>(entries)
                     }
-                    let ts = match &parsed {
-                        ParsedObjectKey::Version { version, .. } => *version,
-                        ParsedObjectKey::Deletion { version, .. } => *version,
-                    };
-                    all_entries.push((ts, layer_idx, parsed));
-                }
+                })
+            ).await?;
+            for entries in layer_results {
+                all_entries.extend(entries);
             }
             debug!(elapsed_ms = t_list.elapsed().as_millis() as u64, entry_count = all_entries.len(), "list layers for latest version");
 
@@ -939,18 +947,24 @@ impl LiminalDS {
         name: &str,
     ) -> Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError> {
         let prefix = objects_prefix(name);
-        let mut all_entries: Vec<(LdsTimestamp, usize, ParsedObjectKey)> = Vec::new();
-
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
-            for parsed in parsed_keys {
-                if parsed.name() != name {
-                    continue;
+        let layer_results = try_join_all(
+            self.layers.iter().enumerate().map(|(layer_idx, layer)| {
+                let prefix = &prefix;
+                async move {
+                    let parsed_keys = self.list_objects_prefix(layer, prefix).try_collect::<Vec<_>>().await?;
+                    let entries: Vec<_> = parsed_keys
+                        .into_iter()
+                        .filter(|parsed| parsed.name() == name)
+                        .map(|parsed| {
+                            let ts = *parsed.version();
+                            (ts, layer_idx, parsed)
+                        })
+                        .collect();
+                    Ok::<_, LiminalDsError>(entries)
                 }
-                let ts = *parsed.version();
-                all_entries.push((ts, layer_idx, parsed));
-            }
-        }
+            })
+        ).await?;
+        let all_entries: Vec<_> = layer_results.into_iter().flatten().collect();
 
         if all_entries.is_empty() {
             return Ok(None);
