@@ -1289,6 +1289,7 @@ impl LiminalDS {
     /// Analogous to [`batch_get_metadata`] but uses direct `metadata/{id}`
     /// lookups instead of name+version listing. Results are returned in the
     /// same order as the input slice.
+    #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
     pub async fn batch_get_metadata_by_id(
         &self,
         ids: &[Uuid],
@@ -1903,6 +1904,12 @@ pub async fn get_lineage(
     // 4. BFS level loop.
     // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
     // so cycles in metadata (A→B→A) terminate without infinite loops.
+    //
+    // Alias map: parent URIs from metadata may lack `id`, but graph nodes are
+    // keyed by canonical URIs (which always include `id`). The alias map
+    // tracks original_uri → canonical_uri so we can correctly detect visited
+    // nodes and back-fill children edges.
+    let mut aliases: HashMap<String, String> = HashMap::new();
     let mut frontier: Vec<String> = parents;
     let mut current_depth: usize = 0;
 
@@ -1921,7 +1928,7 @@ pub async fn get_lineage(
             HashMap::new();
 
         for parent_uri in &frontier {
-            if graph.contains_key(parent_uri) {
+            if graph.contains_key(parent_uri) || aliases.contains_key(parent_uri) {
                 continue;
             }
             let (si, name, version, id) = resolve_uri_multi_store(parent_uri, stores)?;
@@ -1988,7 +1995,7 @@ pub async fn get_lineage(
 
         for batch in all_results {
             for (parent_uri, si, result) in batch {
-                if graph.contains_key(&parent_uri) {
+                if graph.contains_key(&parent_uri) || aliases.contains_key(&parent_uri) {
                     continue;
                 }
 
@@ -2005,11 +2012,16 @@ pub async fn get_lineage(
                 let canonical_uri =
                     LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id)).to_string();
 
+                // Record alias if the original URI differs from canonical.
+                if parent_uri != canonical_uri {
+                    aliases.insert(parent_uri, canonical_uri.clone());
+                }
+
                 let parents = extract_parents(&meta);
                 next_frontier.extend(
                     parents
                         .iter()
-                        .filter(|p| !graph.contains_key(*p))
+                        .filter(|p| !graph.contains_key(*p) && !aliases.contains_key(*p))
                         .cloned(),
                 );
 
@@ -2033,11 +2045,14 @@ pub async fn get_lineage(
     }
 
     // 7. Back-fill children.
+    // Parent URIs in metadata may be non-canonical (missing `id`), so we
+    // resolve through the alias map before looking up the graph node.
     let uris: Vec<String> = graph.keys().cloned().collect();
     for uri in &uris {
         let parents = graph[uri].parents.clone();
         for parent_uri in &parents {
-            if let Some(parent_node) = graph.get_mut(parent_uri) {
+            let canonical = aliases.get(parent_uri).unwrap_or(parent_uri);
+            if let Some(parent_node) = graph.get_mut(canonical) {
                 parent_node.children.push(uri.clone());
             }
         }
