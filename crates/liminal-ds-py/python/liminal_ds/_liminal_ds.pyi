@@ -90,7 +90,7 @@ class LdsUri:
         ...
 
     @staticmethod
-    def relative(name: str, version: str) -> LdsUri:
+    def relative(name: str, version: str, id: str | None = None) -> LdsUri:
         """Create a relative URI pinned to a specific version."""
         ...
 
@@ -100,7 +100,7 @@ class LdsUri:
         ...
 
     @staticmethod
-    def absolute(s3_root: str, name: str, version: str) -> LdsUri:
+    def absolute(s3_root: str, name: str, version: str, id: str | None = None) -> LdsUri:
         """Create an absolute URI from an S3 root URL, item name, and version."""
         ...
 
@@ -117,6 +117,11 @@ class LdsUri:
     @property
     def version(self) -> str | None:
         """Version string, or ``None`` if unversioned."""
+        ...
+
+    @property
+    def id(self) -> str | None:
+        """UUID of the item version, or ``None`` if not present."""
         ...
 
     @property

@@ -1835,7 +1835,7 @@ pub async fn get_lineage(
         .layer(seed_layer_idx)
         .expect("layer_idx from get_metadata must be valid");
     let seed_canonical =
-        LdsUri::absolute(seed_layer, &seed_meta.name, &seed_meta.version).to_string();
+        LdsUri::absolute(seed_layer, &seed_meta.name, &seed_meta.version, Some(seed_meta.id)).to_string();
 
     let parents = extract_parents(&seed_meta);
     let mut graph: HashMap<String, LineageNode> = HashMap::new();
@@ -1930,7 +1930,7 @@ pub async fn get_lineage(
                     .layer(layer_idx)
                     .expect("layer_idx from batch_get_metadata must be valid");
                 let canonical_uri =
-                    LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
+                    LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id)).to_string();
 
                 let parents = extract_parents(&meta);
                 next_frontier.extend(

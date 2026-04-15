@@ -173,7 +173,7 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyRe
     dict.set_item("is_deleted", is_deleted)?;
 
     // Absolute versioned URI for this item.
-    let uri = LdsUri::absolute(layer, &meta.name, &meta.version);
+    let uri = LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id));
     dict.set_item("uri", uri.to_string())?;
 
     Ok(dict.into_any().unbind())
@@ -187,7 +187,7 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
     dict.set_item("version", entry.version.to_string())?;
     dict.set_item("is_deleted", entry.is_deleted)?;
     dict.set_item("id", entry.id.to_string())?;
-    let uri = LdsUri::absolute(layer, &entry.name, &entry.version);
+    let uri = LdsUri::absolute(layer, &entry.name, &entry.version, Some(entry.id));
     dict.set_item("uri", uri.to_string())?;
     Ok(dict.into_any().unbind())
 }
@@ -358,6 +358,11 @@ fn is_bytes_like(data: &Bound<'_, PyAny>) -> bool {
 fn parse_uuid(s: &str) -> PyResult<Uuid> {
     s.parse::<Uuid>()
         .map_err(|e| PyValueError::new_err(format!("invalid UUID '{s}': {e}")))
+}
+
+/// Parse an optional UUID string, returning `PyValueError` on invalid input.
+fn parse_optional_uuid(s: Option<&str>) -> PyResult<Option<Uuid>> {
+    s.map(parse_uuid).transpose()
 }
 
 /// Serialize a pyarrow RecordBatch/Table to Feather v2 bytes.
@@ -1978,12 +1983,14 @@ impl PyLdsUri {
 
     /// Create a relative URI pinned to a specific version.
     #[staticmethod]
-    fn relative(name: &str, version: &str) -> PyResult<Self> {
+    #[pyo3(signature = (name, version, id=None))]
+    fn relative(name: &str, version: &str, id: Option<&str>) -> PyResult<Self> {
         let ts = version
             .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let uuid = parse_optional_uuid(id)?;
         Ok(PyLdsUri {
-            inner: LdsUri::relative(name, &ts),
+            inner: LdsUri::relative(name, &ts, uuid),
         })
     }
 
@@ -2002,7 +2009,8 @@ impl PyLdsUri {
     /// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
     /// ```
     #[staticmethod]
-    fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
+    #[pyo3(signature = (s3_root, name, version, id=None))]
+    fn absolute(s3_root: &str, name: &str, version: &str, id: Option<&str>) -> PyResult<Self> {
         let layer = liminal_ds::Layer::new(s3_root);
         match layer.bucket_and_prefix() {
             Some((bucket, _)) if !bucket.is_empty() => {}
@@ -2015,8 +2023,9 @@ impl PyLdsUri {
         let ts = version
             .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let uuid = parse_optional_uuid(id)?;
         Ok(PyLdsUri {
-            inner: LdsUri::absolute(&layer, name, &ts),
+            inner: LdsUri::absolute(&layer, name, &ts, uuid),
         })
     }
 
@@ -2059,6 +2068,12 @@ impl PyLdsUri {
     #[getter]
     fn prefix(&self) -> Option<&str> {
         self.inner.prefix.as_deref()
+    }
+
+    /// UUID of the item version, or None if not present.
+    #[getter]
+    fn id(&self) -> Option<String> {
+        self.inner.id.map(|id| id.to_string())
     }
 
     /// True if this URI specifies a version.

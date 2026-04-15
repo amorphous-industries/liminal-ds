@@ -29,7 +29,7 @@ async fn put_with_parents(
         .expect("put should succeed");
 
     let layer = store.write_layer().expect("must have a write layer");
-    LdsUri::absolute(layer, &meta.name, &meta.version).to_string()
+    LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id)).to_string()
 }
 
 #[tokio::test]
