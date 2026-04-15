@@ -201,7 +201,7 @@ print("✓ Last-writer-wins: overlay version returned")
 # by LDS timestamp.
 
 # %%
-config_versions = await layered_store.list_versions("config")
+config_versions = [v async for v in layered_store.list_versions("config")]
 print(f"config versions: {len(config_versions)}")
 for v in config_versions:
     print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
@@ -245,7 +245,7 @@ except KeyError:
 # %%
 # list_versions shows the deletion marker (it replaces the live version via dedup
 # because they share the same version timestamp and uuid)
-dataset_versions = await layered_store.list_versions("dataset")
+dataset_versions = [v async for v in layered_store.list_versions("dataset")]
 print(f"\ndataset versions: {len(dataset_versions)}")
 for v in dataset_versions:
     print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
@@ -273,8 +273,8 @@ print("✓ Base-only store still sees the live item")
 await layered_store.put_json("experiment/notes", {"trial": 1, "status": "running"})
 
 # %%
-layered_items = await layered_store.list()
-base_items = await base_store.list()
+layered_items = [item async for item in layered_store.list()]
+base_items = [item async for item in base_store.list()]
 
 layered_names = sorted({m["name"] for m in layered_items})
 base_names = sorted({m["name"] for m in base_items})
