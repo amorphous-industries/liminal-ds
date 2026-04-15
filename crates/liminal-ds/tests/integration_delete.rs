@@ -284,11 +284,14 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
     let result = store.batch_delete(&["good", "bad.LDS.name"], &[], None).await;
-    // "good" succeeds (deletion marker for nonexistent item is valid).
-    assert!(result.deleted.contains(&"good".to_string()));
-    // "bad.LDS.name" should be an error.
-    assert_eq!(result.errors.len(), 1);
+    // Neither item exists — both are errors now.
+    assert!(result.deleted.is_empty());
+    assert_eq!(result.errors.len(), 2);
+    // Errors are sorted by name.
     assert_eq!(result.errors[0].0, "bad.LDS.name");
+    assert!(matches!(result.errors[0].1, LiminalDsError::InvalidItemName { .. }));
+    assert_eq!(result.errors[1].0, "good");
+    assert!(matches!(result.errors[1].1, LiminalDsError::ItemNotFound { .. }));
 }
 
 #[tokio::test]
