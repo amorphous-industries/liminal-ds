@@ -451,38 +451,38 @@ impl LiminalDS {
         })
     }
 
-    /// For a Version key, fetches the metadata blob from `metadata/{id}`.
-    /// For a Deletion key, constructs a synthetic `SystemMetadata` with
+    /// Fetches the full [`SystemMetadata`] for a [`ListEntry`].
+    ///
+    /// For live entries, fetches the metadata blob from `metadata/{id}`.
+    /// For deletion entries, constructs a synthetic `SystemMetadata` with
     /// `content_type: ContentType::Deleted` and sentinel zero values.
-    #[instrument(level = "debug", skip(self, layer, parsed))]
-    async fn fetch_metadata_for_key(
+    #[instrument(level = "debug", skip(self, entry))]
+    async fn fetch_metadata_for_entry(
         &self,
-        layer: &Layer,
-        parsed: &ParsedObjectKey,
+        entry: &ListEntry,
+        layer_idx: usize,
     ) -> Result<SystemMetadata, LiminalDsError> {
-        match parsed {
-            ParsedObjectKey::Version { name, id, .. } => {
-                let (bucket, _) = layer
-                    .bucket_and_prefix()
-                    .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-                let bucket = bucket.to_string();
-                let full_key = layer.full_key(&metadata_key(id));
-                let bytes = self.get_object_bytes(&bucket, &full_key, name).await?;
-                let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
-                Ok(metadata)
-            }
-            ParsedObjectKey::Deletion { name, version, id } => Ok(SystemMetadata {
+        let layer = &self.layers[layer_idx];
+        if entry.is_deleted {
+            Ok(SystemMetadata {
                 metadata_version: 1,
-                id: *id,
-                name: name.clone(),
-                version: *version,
+                id: entry.id,
+                name: entry.name.clone(),
+                version: entry.version,
                 size: 0,
                 content_type: ContentType::Deleted,
-                // Use the actual deletion time encoded in the version timestamp,
-                // not the current wall clock time.
-                written_at: *version.as_datetime(),
+                written_at: *entry.version.as_datetime(),
                 user_metadata: serde_json::Value::Null,
-            }),
+            })
+        } else {
+            let (bucket, _) = layer
+                .bucket_and_prefix()
+                .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
+            let bucket = bucket.to_string();
+            let full_key = layer.full_key(&metadata_key(&entry.id));
+            let bytes = self.get_object_bytes(&bucket, &full_key, &entry.name).await?;
+            let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+            Ok(metadata)
         }
     }
 
@@ -551,6 +551,33 @@ impl LiminalDS {
         Ok(results)
     }
 
+    /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
+    /// sorted by `(name, version)`, with cross-layer dedup applied.
+    ///
+    /// Metadata fetches are pipelined with up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
+    /// `buffer_unordered`) to preserve sort order.
+    pub fn list_with_metadata_stream(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>> {
+        let entry_stream = self.list_stream(prefix, include_deleted);
+        let store = self.clone();
+        Box::pin(
+            entry_stream
+                .map(move |result| {
+                    let store = store.clone();
+                    async move {
+                        let (entry, layer_idx) = result?;
+                        let metadata = store.fetch_metadata_for_entry(&entry, layer_idx).await?;
+                        Ok((metadata, layer_idx))
+                    }
+                })
+                .buffered(Self::LIST_METADATA_CONCURRENCY),
+        )
+    }
+
     /// Like [`list`], but fetches the full [`SystemMetadata`] for each item
     /// via concurrent S3 `GetObject` calls (up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight).
@@ -561,37 +588,10 @@ impl LiminalDS {
         include_deleted: bool,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let t = Instant::now();
-        let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}"),
-            _ => "objects/".to_string(),
-        };
-
-        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &s3_prefix).try_collect::<Vec<_>>().await?;
-            for parsed in parsed_keys {
-                work.push((layer_idx, layer.clone(), parsed));
-            }
-        }
-
-        let store = self.clone();
-        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
-            .map(|(layer_idx, layer, parsed)| {
-                let store = store.clone();
-                async move {
-                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
-                    Ok((metadata, layer_idx))
-                }
-            })
-            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
-            .collect()
-            .await;
-
-        let mut results = dedup_by_layer(results)?;
-        if !include_deleted {
-            results.retain(|(meta, _)| meta.content_type != ContentType::Deleted);
-        }
-        results.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        let results: Vec<(SystemMetadata, usize)> = self
+            .list_with_metadata_stream(prefix, include_deleted)
+            .try_collect()
+            .await?;
         info!(prefix = ?prefix, include_deleted, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_with_metadata succeeded");
         Ok(results)
     }
@@ -669,6 +669,36 @@ impl LiminalDS {
         Ok(results)
     }
 
+    /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
+    /// versions of a single item, sorted by version (oldest first), with
+    /// cross-layer dedup applied.
+    ///
+    /// Metadata fetches are pipelined with up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
+    /// `buffer_unordered`) to preserve sort order.
+    pub fn list_versions_with_metadata_stream(
+        &self,
+        name: &str,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
+        LiminalDsError,
+    > {
+        let entry_stream = self.list_versions_stream(name)?;
+        let store = self.clone();
+        Ok(Box::pin(
+            entry_stream
+                .map(move |result| {
+                    let store = store.clone();
+                    async move {
+                        let (entry, layer_idx) = result?;
+                        let metadata = store.fetch_metadata_for_entry(&entry, layer_idx).await?;
+                        Ok((metadata, layer_idx))
+                    }
+                })
+                .buffered(Self::LIST_METADATA_CONCURRENCY),
+        ))
+    }
+
     /// Like [`list_versions`], but fetches the full [`SystemMetadata`] for
     /// each version via concurrent S3 `GetObject` calls.
     #[instrument(level = "debug", skip(self), fields(name))]
@@ -677,41 +707,10 @@ impl LiminalDS {
         name: &str,
     ) -> Result<Vec<(SystemMetadata, usize)>, LiminalDsError> {
         let t = Instant::now();
-        let (resolved_name, effective_version) = resolve_read_target(name, None, &self.layers)?;
-        if effective_version.is_some() {
-            return Err(LiminalDsError::VersionedUriNotAccepted {
-                uri: name.to_string(),
-            });
-        }
-        let name = resolved_name;
-        let prefix = objects_prefix(&name);
-
-        let mut work: Vec<(usize, Layer, ParsedObjectKey)> = Vec::new();
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let parsed_keys = self.list_objects_prefix(layer, &prefix).try_collect::<Vec<_>>().await?;
-            for parsed in parsed_keys {
-                if parsed.name() != name {
-                    continue;
-                }
-                work.push((layer_idx, layer.clone(), parsed));
-            }
-        }
-
-        let store = self.clone();
-        let results: Vec<Result<(SystemMetadata, usize), LiminalDsError>> = stream::iter(work)
-            .map(|(layer_idx, layer, parsed)| {
-                let store = store.clone();
-                async move {
-                    let metadata = store.fetch_metadata_for_key(&layer, &parsed).await?;
-                    Ok((metadata, layer_idx))
-                }
-            })
-            .buffer_unordered(Self::LIST_METADATA_CONCURRENCY)
-            .collect()
-            .await;
-
-        let mut results = dedup_by_layer(results)?;
-        results.sort_by_key(|(m, _)| m.version);
+        let results: Vec<(SystemMetadata, usize)> = self
+            .list_versions_with_metadata_stream(name)?
+            .try_collect()
+            .await?;
         info!(%name, result_count = results.len(), total_ms = t.elapsed().as_millis() as u64, "list_versions_with_metadata succeeded");
         Ok(results)
     }
@@ -1764,68 +1763,6 @@ fn adjacency_dedup<'a>(
     })
 }
 
-/// Trait for types that carry a (name, version) dedup key.
-trait HasNameVersion {
-    fn dedup_key(&self) -> (&str, LdsTimestamp);
-    /// Returns `true` if this entry represents a deletion marker.
-    fn is_deletion(&self) -> bool;
-}
-
-impl HasNameVersion for SystemMetadata {
-    fn dedup_key(&self) -> (&str, LdsTimestamp) {
-        (&self.name, self.version)
-    }
-    fn is_deletion(&self) -> bool {
-        self.content_type == ContentType::Deleted
-    }
-}
-
-impl HasNameVersion for ListEntry {
-    fn dedup_key(&self) -> (&str, LdsTimestamp) {
-        (&self.name, self.version)
-    }
-    fn is_deletion(&self) -> bool {
-        self.is_deleted
-    }
-}
-
-/// Deduplicate results by (name, version), keeping the entry from
-/// the highest-precedence layer (highest `layer_idx` wins).
-///
-/// Within the same layer, deletion markers win over live versions.
-/// Across layers, higher `layer_idx` wins. This ensures that a deletion
-/// marker sharing the same `(name, version)` as a live version
-/// deterministically replaces it, regardless of iteration order (which
-/// can be nondeterministic when results come from `buffer_unordered`).
-fn dedup_by_layer<T: HasNameVersion>(
-    results: Vec<Result<(T, usize), LiminalDsError>>,
-) -> Result<Vec<(T, usize)>, LiminalDsError> {
-    let mut map: HashMap<(String, LdsTimestamp), (T, usize)> = HashMap::new();
-    for result in results {
-        let (item, layer_idx) = result?;
-        let (name, version) = item.dedup_key();
-        let key = (name.to_string(), version);
-        match map.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((item, layer_idx));
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let dominated = if layer_idx != entry.get().1 {
-                    // Different layers: higher layer_idx wins.
-                    layer_idx > entry.get().1
-                } else {
-                    // Same layer: deletion markers win over live versions.
-                    item.is_deletion() && !entry.get().0.is_deletion()
-                };
-                if dominated {
-                    entry.insert((item, layer_idx));
-                }
-            }
-        }
-    }
-    Ok(map.into_values().collect())
-}
-
 /// Validate that `user_metadata["parents"]`, if present, is an array of
 /// absolute versioned `lds://` URIs.
 fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), LiminalDsError> {
@@ -2378,136 +2315,6 @@ mod tests {
     fn layer_roots_empty() {
         let store = LiminalDS::with_client(dummy_client(), vec![]);
         assert!(store.layer_roots().is_empty());
-    }
-
-    /// Helper to build a minimal SystemMetadata for dedup tests.
-    fn dummy_metadata(name: &str, version: &str, id_byte: u8) -> SystemMetadata {
-        SystemMetadata {
-            metadata_version: 1,
-            id: Uuid::from_bytes([id_byte; 16]),
-            name: name.to_string(),
-            version: version.parse().unwrap(),
-            size: 100,
-            content_type: ContentType::Json {
-                compression: JsonCompression::None,
-            },
-            written_at: chrono::Utc::now(),
-            user_metadata: serde_json::Value::Null,
-        }
-    }
-
-    #[test]
-    fn dedup_by_layer_keeps_highest_layer_idx() {
-        // Simulate buffer_unordered returning results in arbitrary order:
-        // layer 0 arrives after layer 1 — layer 1 must still win.
-        let ts = "LDS20260307.191028.123456Z";
-        let from_layer_1 = dummy_metadata("item", ts, 0xBB);
-        let from_layer_0 = dummy_metadata("item", ts, 0xAA);
-
-        // Arrival order: layer 1 first, then layer 0
-        let results = vec![
-            Ok((from_layer_1.clone(), 1)),
-            Ok((from_layer_0.clone(), 0)),
-        ];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].1, 1, "layer 1 should win");
-        assert_eq!(deduped[0].0.id, from_layer_1.id);
-
-        // Reversed arrival order: layer 0 first, then layer 1
-        let results = vec![
-            Ok((from_layer_0.clone(), 0)),
-            Ok((from_layer_1.clone(), 1)),
-        ];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].1, 1, "layer 1 should win regardless of order");
-        assert_eq!(deduped[0].0.id, from_layer_1.id);
-    }
-
-    #[test]
-    fn dedup_by_layer_distinct_items_kept() {
-        let meta_a = dummy_metadata("a", "LDS20260307.000000.000000Z", 0xAA);
-        let meta_b = dummy_metadata("b", "LDS20260307.000000.000001Z", 0xBB);
-
-        let results = vec![Ok((meta_a, 0)), Ok((meta_b, 0))];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 2);
-    }
-
-    #[test]
-    fn dedup_by_layer_propagates_error() {
-        let meta = dummy_metadata("item", "LDS20260307.000000.000000Z", 0xAA);
-        let results = vec![
-            Ok((meta, 0)),
-            Err(LiminalDsError::S3("boom".to_string())),
-        ];
-        assert!(dedup_by_layer(results).is_err());
-    }
-
-    // --- ListEntry dedup tests ---
-
-    fn dummy_list_entry(name: &str, version: &str, is_deleted: bool) -> ListEntry {
-        ListEntry {
-            name: name.to_string(),
-            version: version.parse().unwrap(),
-            is_deleted,
-            id: Uuid::nil(),
-        }
-    }
-
-    #[test]
-    fn dedup_by_layer_list_entry_keeps_highest_layer_idx() {
-        let ts = "LDS20260307.191028.123456Z";
-        let from_layer_1 = dummy_list_entry("item", ts, false);
-        let from_layer_0 = dummy_list_entry("item", ts, false);
-
-        let results = vec![
-            Ok((from_layer_1.clone(), 1)),
-            Ok((from_layer_0.clone(), 0)),
-        ];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].1, 1, "layer 1 should win");
-    }
-
-    #[test]
-    fn dedup_by_layer_list_entry_distinct_items_kept() {
-        let entry_a = dummy_list_entry("a", "LDS20260307.000000.000000Z", false);
-        let entry_b = dummy_list_entry("b", "LDS20260307.000000.000001Z", false);
-
-        let results = vec![Ok((entry_a, 0)), Ok((entry_b, 0))];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 2);
-    }
-
-    #[test]
-    fn dedup_by_layer_same_layer_deletion_wins() {
-        let ts = "LDS20260307.191028.123456Z";
-        let live = dummy_list_entry("item", ts, false);
-        let deleted = dummy_list_entry("item", ts, true);
-
-        // Deletion marker encountered after live version (same layer).
-        let results = vec![Ok((live.clone(), 0)), Ok((deleted.clone(), 0))];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 1);
-        assert!(deduped[0].0.is_deleted, "deletion marker should win over live version");
-
-        // Reversed order: deletion marker encountered first.
-        let results = vec![Ok((deleted.clone(), 0)), Ok((live.clone(), 0))];
-        let deduped = dedup_by_layer(results).unwrap();
-        assert_eq!(deduped.len(), 1);
-        assert!(deduped[0].0.is_deleted, "deletion marker should win regardless of order");
-    }
-
-    #[test]
-    fn dedup_by_layer_list_entry_propagates_error() {
-        let entry = dummy_list_entry("item", "LDS20260307.000000.000000Z", false);
-        let results: Vec<Result<(ListEntry, usize), LiminalDsError>> = vec![
-            Ok((entry, 0)),
-            Err(LiminalDsError::S3("boom".to_string())),
-        ];
-        assert!(dedup_by_layer(results).is_err());
     }
 
     /// Verify the S3 prefix construction used by `list()` and
