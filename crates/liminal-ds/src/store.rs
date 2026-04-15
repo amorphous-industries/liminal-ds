@@ -1988,9 +1988,9 @@ pub async fn get_lineage(
     let t = Instant::now();
     if let Some(c) = concurrency {
         if c == 0 {
-            return Err(LiminalDsError::InvalidLdsUri {
-                value: "concurrency".to_string(),
-                reason: "concurrency must be >= 1, got 0".to_string(),
+            return Err(LiminalDsError::InvalidParameter {
+                name: "concurrency".to_string(),
+                reason: "must be >= 1, got 0".to_string(),
             });
         }
     }
