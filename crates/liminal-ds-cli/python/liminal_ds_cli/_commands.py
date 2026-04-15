@@ -318,41 +318,42 @@ def put(
 
 @click.command()
 @click.argument("name", required=False, default=None)
-@click.option("--batch", is_flag=True, help="Batch delete mode.")
-@click.option("--hard", "hard_target", default=None, help="Hard delete TARGET.")
+@click.option("-R", "--recursive", is_flag=True, help="Delete all items under NAME as a prefix.")
+@click.option("--hard", is_flag=True, help="Hard delete (physical S3 removal).")
 @click.option("--dry-run", is_flag=True, help="Preview hard deletion without mutating.")
-@click.option("--name", "batch_names", multiple=True, help="Names for batch delete.")
-@click.option("--prefix", "batch_prefixes", multiple=True, help="Prefixes for batch delete.")
-@click.option("--concurrency", type=int, default=None, help="Concurrency for batch delete.")
+@click.option("--concurrency", type=int, default=None, help="Concurrency for recursive delete.")
 @click.pass_context
 def rm(
     ctx: click.Context,
     name: str | None,
-    batch: bool,
-    hard_target: str | None,
+    recursive: bool,
+    hard: bool,
     dry_run: bool,
-    batch_names: tuple[str, ...],
-    batch_prefixes: tuple[str, ...],
     concurrency: int | None,
 ) -> None:
-    """Delete items from the store."""
+    """Delete items from the store.
+
+    \b
+    lds rm NAME              Soft-delete a single item.
+    lds rm -R PREFIX         Soft-delete all items under PREFIX.
+    lds rm --hard NAME       Hard-delete a single item (physical S3 removal).
+    lds rm --hard -R PREFIX  Hard-delete all items under PREFIX.
+    """
     json_output = ctx.obj["json_output"]
 
-    if dry_run and hard_target is None:
-        raise click.UsageError("--dry-run can only be used with --hard TARGET.")
+    if name is None:
+        raise click.UsageError("NAME is required.")
 
-    selected_modes = sum((name is not None, batch, hard_target is not None))
-    if selected_modes != 1:
-        raise click.UsageError("Provide exactly one of NAME, --batch, or --hard TARGET.")
+    if dry_run and not hard:
+        raise click.UsageError("--dry-run can only be used with --hard.")
 
-    if hard_target is not None:
-        store = _store_for(ctx, hard_target)
-        _rm_hard(store, hard_target, dry_run, json_output)
-    elif batch:
-        store = _default_store(ctx)
-        _rm_batch(store, batch_names, batch_prefixes, concurrency, json_output)
+    store = _store_for(ctx, name)
+
+    if hard:
+        _rm_hard(store, name, dry_run, json_output)
+    elif recursive:
+        _rm_recursive(store, name, concurrency, json_output)
     else:
-        store = _store_for(ctx, name)
         _run(store.delete(name))
         if json_output:
             emit_json({"deleted": name})
@@ -360,19 +361,16 @@ def rm(
             click.echo(f"deleted: {name}")
 
 
-def _rm_batch(
+def _rm_recursive(
     store: Any,
-    names: tuple[str, ...],
-    prefixes: tuple[str, ...],
+    prefix: str,
     concurrency: int | None,
     json_output: bool,
 ) -> None:
-    if not names and not prefixes:
-        raise click.UsageError("--batch requires at least one --name or --prefix.")
     kwargs: dict[str, Any] = {}
     if concurrency is not None:
         kwargs["concurrency"] = concurrency
-    result = _run(store.batch_delete(names=list(names), prefixes=list(prefixes), **kwargs))
+    result = _run(store.batch_delete(prefixes=[prefix], **kwargs))
     if json_output:
         emit_json(result)
     else:
