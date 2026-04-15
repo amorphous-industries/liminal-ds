@@ -470,3 +470,145 @@ async fn test_put_accepts_null_user_metadata() {
 
     assert!(result.is_ok(), "null user_metadata should be accepted: {result:?}");
 }
+
+// ---------------------------------------------------------------------------
+// batch_get_metadata_by_id tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_by_id_empty() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let results = store.batch_get_metadata_by_id(&[], None).await;
+    assert!(results.is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_get_metadata_by_id_valid_and_invalid() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    // Put an item and grab its id.
+    let meta = store
+        .put(
+            "items/a",
+            Bytes::from_static(b"data"),
+            ContentType::Json { compression: JsonCompression::None },
+            serde_json::json!({}),
+        )
+        .await
+        .expect("put");
+
+    let valid_id = meta.id;
+    let bogus_id = Uuid::new_v4();
+
+    let results = store
+        .batch_get_metadata_by_id(&[valid_id, bogus_id], None)
+        .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok(), "valid id should succeed");
+    let (fetched_meta, _) = results[0].as_ref().unwrap();
+    assert_eq!(fetched_meta.id, valid_id);
+    assert_eq!(fetched_meta.name, "items/a");
+
+    assert!(results[1].is_err(), "bogus id should fail");
+    assert!(
+        matches!(results[1], Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound for bogus id"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lineage fast-path tests (id-based resolution)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_fast_path_with_ids() {
+    // Standard lineage traversal where parent URIs carry `&id=...`.
+    // Since put_with_parents builds URIs with ids, this exercises the fast-path.
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let uri_c = put_with_parents(&store, "items/c", &[&uri_b]).await;
+
+    // Verify all URIs carry the id parameter.
+    assert!(LdsUri::parse(&uri_a).unwrap().id.is_some(), "uri_a should have id");
+    assert!(LdsUri::parse(&uri_b).unwrap().id.is_some(), "uri_b should have id");
+    assert!(LdsUri::parse(&uri_c).unwrap().id.is_some(), "uri_c should have id");
+
+    let graph = liminal_ds::get_lineage(&[&store], &uri_c, None, None, false, None)
+        .await
+        .expect("fast-path lineage should succeed");
+
+    assert_eq!(graph.len(), 3);
+    assert!(graph.contains_key(&uri_a));
+    assert!(graph.contains_key(&uri_b));
+    assert!(graph.contains_key(&uri_c));
+
+    assert_eq!(graph[&uri_c].parents, vec![uri_b.clone()]);
+    assert_eq!(graph[&uri_b].parents, vec![uri_a.clone()]);
+    assert!(graph[&uri_a].parents.is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_lineage_mixed_id_and_name_path() {
+    // Some parent URIs have `id` (fast-path) and some don't (name-path).
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let uri_a = put_with_parents(&store, "items/a", &[]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    // Strip the `id` from uri_a to force name-path resolution.
+    // Use LdsUri::parse + rebuild so we don't depend on query parameter ordering.
+    let mut parsed_a = LdsUri::parse(&uri_a).unwrap();
+    parsed_a.id = None;
+    let uri_a_no_id = parsed_a.to_string();
+    assert!(LdsUri::parse(&uri_a_no_id).unwrap().id.is_none(), "uri_a_no_id should have no id");
+
+    // B's parent is uri_a with id (fast-path).
+    let uri_b = put_with_parents(&store, "items/b", &[&uri_a]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    // C has two parents: B (with id) and A without id (name-path).
+    let meta_c = store
+        .put(
+            "items/c",
+            Bytes::from_static(b"data"),
+            ContentType::Json { compression: JsonCompression::None },
+            serde_json::json!({ "parents": [&uri_b, &uri_a_no_id] }),
+        )
+        .await
+        .expect("put c");
+    let layer = store.write_layer().unwrap();
+    let uri_c =
+        LdsUri::absolute(layer, &meta_c.name, &meta_c.version, Some(meta_c.id)).to_string();
+
+    let graph = liminal_ds::get_lineage(&[&store], &uri_c, None, None, false, None)
+        .await
+        .expect("mixed-path lineage should succeed");
+
+    assert_eq!(graph.len(), 3, "should have 3 nodes in graph");
+
+    // C should have 2 parents (one resolved via id-path, one via name-path).
+    assert_eq!(graph[&uri_c].parents.len(), 2);
+
+    // Both A and B should be in the graph (A might have a different canonical URI
+    // since it was resolved via name-path, but it should still be present).
+    let has_a = graph.values().any(|n| n.metadata.name == "items/a");
+    let has_b = graph.values().any(|n| n.metadata.name == "items/b");
+    assert!(has_a, "graph should contain items/a");
+    assert!(has_b, "graph should contain items/b");
+}

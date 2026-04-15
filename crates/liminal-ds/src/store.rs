@@ -1284,6 +1284,58 @@ impl LiminalDS {
         out
     }
 
+    /// Fetch metadata for multiple items by UUID concurrently.
+    ///
+    /// Analogous to [`batch_get_metadata`] but uses direct `metadata/{id}`
+    /// lookups instead of name+version listing. Results are returned in the
+    /// same order as the input slice.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// 64 — `get_metadata_by_id` is I/O-bound (S3 GET), so a value far above
+    /// the CPU core count is appropriate. Must be >= 1.
+    #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
+    pub async fn batch_get_metadata_by_id(
+        &self,
+        ids: &[Uuid],
+        concurrency: Option<usize>,
+    ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
+        let t = Instant::now();
+        let concurrency = concurrency.unwrap_or(64);
+        assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
+
+        if ids.is_empty() {
+            return vec![];
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let store = Arc::new(self.clone());
+
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids.iter() {
+            let sem = semaphore.clone();
+            let store = store.clone();
+            let id = *id;
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("batch_get_metadata_by_id semaphore closed unexpectedly");
+                store.get_metadata_by_id(&id).await
+            }));
+        }
+
+        let mut out = Vec::with_capacity(ids.len());
+        for handle in handles {
+            out.push(match handle.await {
+                Ok(result) => result,
+                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+            });
+        }
+        info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata_by_id succeeded");
+        out
+    }
+
     /// Fetch Feather RecordBatches for multiple items concurrently.
     ///
     /// Each element of `items` is `(name, version)`. Results are returned in
@@ -1650,12 +1702,13 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
 /// Resolve a URI against multiple stores via [`LdsUri::resolve_best`],
 /// returning the best match (longest prefix).
 ///
-/// Returns `(store_idx, name, version)` on success, or `Err` if the URI
-/// cannot be parsed, is not absolute, or no store matches.
+/// Returns `(store_idx, name, version, id)` on success, or `Err` if the URI
+/// cannot be parsed, is not absolute, or no store matches. The `id` is
+/// extracted from the URI's `id` query parameter when present.
 fn resolve_uri_multi_store(
     uri: &str,
     stores: &[&LiminalDS],
-) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<(usize, String, Option<LdsTimestamp>, Option<Uuid>), LiminalDsError> {
     let parsed = LdsUri::parse(uri)?;
     if !parsed.is_absolute() {
         return Err(LiminalDsError::ReadLayerMismatch {
@@ -1663,6 +1716,7 @@ fn resolve_uri_multi_store(
         });
     }
 
+    let id = parsed.id;
     let mut best: Option<(usize, usize, String, Option<LdsTimestamp>)> = None; // (prefix_len, store_idx, name, version)
 
     for (store_idx, store) in stores.iter().enumerate() {
@@ -1674,7 +1728,7 @@ fn resolve_uri_multi_store(
         }
     }
 
-    best.map(|(_, store_idx, name, version)| (store_idx, name, version))
+    best.map(|(_, store_idx, name, version)| (store_idx, name, version, id))
         .ok_or_else(|| LiminalDsError::ReadLayerMismatch {
             uri: uri.to_string(),
         })
@@ -1719,7 +1773,7 @@ async fn resolve_seed(
 
     if parsed.is_absolute() {
         // Absolute URI path — use existing longest-prefix resolution.
-        let (store_idx, name, uri_version) = resolve_uri_multi_store(input, stores)?;
+        let (store_idx, name, uri_version, _id) = resolve_uri_multi_store(input, stores)?;
         // Check for conflicting versions.
         if uri_version.is_some() && version.is_some() {
             return Err(LiminalDsError::ConflictingVersion {
@@ -1854,6 +1908,12 @@ pub async fn get_lineage(
     // 4. BFS level loop.
     // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
     // so cycles in metadata (A→B→A) terminate without infinite loops.
+    //
+    // Alias map: parent URIs from metadata may lack `id`, but graph nodes are
+    // keyed by canonical URIs (which always include `id`). The alias map
+    // tracks original_uri → canonical_uri so we can correctly detect visited
+    // nodes and back-fill children edges.
+    let mut aliases: HashMap<String, String> = HashMap::new();
     let mut frontier: Vec<String> = parents;
     let mut current_depth: usize = 0;
 
@@ -1864,43 +1924,72 @@ pub async fn get_lineage(
             }
         }
 
-        // Resolve all unvisited parent URIs and group by store_idx.
-        let mut by_store: HashMap<usize, Vec<(String, String, Option<LdsTimestamp>)>> =
-            HashMap::new(); // store_idx -> Vec<(uri_string, name, version)>
+        // Resolve all unvisited parent URIs and partition into two groups:
+        //   - id_by_store: URIs with an `id` query param → fast-path via batch_get_metadata_by_id
+        //   - name_by_store: URIs without `id` → existing listing path via batch_get_metadata
+        let mut id_by_store: HashMap<usize, Vec<(String, Uuid)>> = HashMap::new();
+        let mut name_by_store: HashMap<usize, Vec<(String, String, Option<LdsTimestamp>)>> =
+            HashMap::new();
 
         for parent_uri in &frontier {
-            if graph.contains_key(parent_uri) {
+            if graph.contains_key(parent_uri) || aliases.contains_key(parent_uri) {
                 continue;
             }
-            let (si, name, version) = resolve_uri_multi_store(parent_uri, stores)?;
-            by_store
-                .entry(si)
-                .or_default()
-                .push((parent_uri.clone(), name, version));
+            let (si, name, version, id) = resolve_uri_multi_store(parent_uri, stores)?;
+            if let Some(uuid) = id {
+                id_by_store
+                    .entry(si)
+                    .or_default()
+                    .push((parent_uri.clone(), uuid));
+            } else {
+                name_by_store
+                    .entry(si)
+                    .or_default()
+                    .push((parent_uri.clone(), name, version));
+            }
         }
 
-        // Fetch metadata from all stores concurrently.
-        let store_indices: Vec<usize> = by_store.keys().copied().collect();
-        let mut fetch_futures = Vec::with_capacity(store_indices.len());
+        // Build futures for both paths and run them all concurrently.
+        // Each future returns Vec<(uri_string, store_idx, Result<(SystemMetadata, usize)>)>.
+        type FetchResult = Vec<(String, usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
+        let mut fetch_futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = FetchResult> + Send + '_>>> =
+            Vec::new();
 
-        for &si in &store_indices {
-            let items_for_store = &by_store[&si];
-            let batch_items: Vec<(&str, Option<LdsTimestamp>)> = items_for_store
-                .iter()
-                .map(|(_, name, version)| (name.as_str(), *version))
-                .collect();
+        // Fast-path: batch_get_metadata_by_id per store.
+        for (&si, items) in &id_by_store {
+            let uuids: Vec<Uuid> = items.iter().map(|(_, uuid)| *uuid).collect();
+            let uri_strings: Vec<String> = items.iter().map(|(uri, _)| uri.clone()).collect();
             let store = stores[si];
-            let batch_items_owned: Vec<(String, Option<LdsTimestamp>)> = batch_items
+            fetch_futures.push(Box::pin(async move {
+                let results = store.batch_get_metadata_by_id(&uuids, concurrency).await;
+                uri_strings
+                    .into_iter()
+                    .zip(results)
+                    .map(|(uri, r)| (uri, si, r))
+                    .collect()
+            }));
+        }
+
+        // Name-path: batch_get_metadata per store.
+        for (&si, items) in &name_by_store {
+            let batch_items_owned: Vec<(String, Option<LdsTimestamp>)> = items
                 .iter()
-                .map(|(n, v)| (n.to_string(), *v))
+                .map(|(_, name, version)| (name.clone(), *version))
                 .collect();
-            fetch_futures.push(async move {
+            let uri_strings: Vec<String> = items.iter().map(|(uri, _, _)| uri.clone()).collect();
+            let store = stores[si];
+            fetch_futures.push(Box::pin(async move {
                 let refs: Vec<(&str, Option<LdsTimestamp>)> = batch_items_owned
                     .iter()
                     .map(|(n, v)| (n.as_str(), *v))
                     .collect();
-                store.batch_get_metadata(&refs, concurrency).await
-            });
+                let results = store.batch_get_metadata(&refs, concurrency).await;
+                uri_strings
+                    .into_iter()
+                    .zip(results)
+                    .map(|(uri, r)| (uri, si, r))
+                    .collect()
+            }));
         }
 
         let all_results = futures_util::future::join_all(fetch_futures).await;
@@ -1908,14 +1997,9 @@ pub async fn get_lineage(
         // Process results and build next frontier.
         let mut next_frontier: Vec<String> = Vec::new();
 
-        for (result_idx, results) in all_results.into_iter().enumerate() {
-            let si = store_indices[result_idx];
-            let items_for_store = &by_store[&si];
-
-            for (item_idx, result) in results.into_iter().enumerate() {
-                let (parent_uri, _, _) = &items_for_store[item_idx];
-
-                if graph.contains_key(parent_uri) {
+        for batch in all_results {
+            for (parent_uri, si, result) in batch {
+                if graph.contains_key(&parent_uri) || aliases.contains_key(&parent_uri) {
                     continue;
                 }
 
@@ -1932,13 +2016,25 @@ pub async fn get_lineage(
                 let canonical_uri =
                     LdsUri::absolute(layer, &meta.name, &meta.version, Some(meta.id)).to_string();
 
-                let parents = extract_parents(&meta);
+                // Record alias if the original URI differs from canonical.
+                if parent_uri != canonical_uri {
+                    aliases.insert(parent_uri, canonical_uri.clone());
+                }
+
+                let raw_parents = extract_parents(&meta);
                 next_frontier.extend(
-                    parents
+                    raw_parents
                         .iter()
-                        .filter(|p| !graph.contains_key(*p))
+                        .filter(|p| !graph.contains_key(*p) && !aliases.contains_key(*p))
                         .cloned(),
                 );
+
+                // Store canonical parent URIs so that node.parents keys
+                // match graph keys directly (resolve through alias map).
+                let parents = raw_parents
+                    .into_iter()
+                    .map(|p| aliases.get(&p).cloned().unwrap_or(p))
+                    .collect();
 
                 graph.insert(
                     canonical_uri,
@@ -1959,7 +2055,22 @@ pub async fn get_lineage(
         current_depth += 1;
     }
 
-    // 7. Back-fill children.
+    // 7. Post-process: resolve any remaining non-canonical parent URIs.
+    // Parents are canonicalized at insertion time using aliases known at that
+    // BFS level, but earlier nodes (e.g. the seed) may reference parents
+    // whose aliases were discovered in later levels.
+    if !aliases.is_empty() {
+        for node in graph.values_mut() {
+            for parent in &mut node.parents {
+                if let Some(canonical) = aliases.get(parent.as_str()) {
+                    *parent = canonical.clone();
+                }
+            }
+        }
+    }
+
+    // 8. Back-fill children.
+    // Parents are now canonical, so we can look up graph nodes directly.
     let uris: Vec<String> = graph.keys().cloned().collect();
     for uri in &uris {
         let parents = graph[uri].parents.clone();
@@ -1970,7 +2081,7 @@ pub async fn get_lineage(
         }
     }
 
-    // 8. Freshness check.
+    // 9. Freshness check.
     if check_fresh {
         // Collect unique (store_idx, item_name) → [node_uris].
         let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
