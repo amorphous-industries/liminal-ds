@@ -368,7 +368,7 @@ impl LiminalDS {
                         let parsed_keys = self.list_objects_prefix(layer, prefix).try_collect::<Vec<_>>().await?;
                         let entries: Vec<_> = parsed_keys
                             .into_iter()
-                            .filter(|parsed| parsed.name() == *name)
+                            .filter(|parsed| parsed.name() == name.as_str())
                             .map(|parsed| {
                                 let ts = match &parsed {
                                     ParsedObjectKey::Version { version, .. } => *version,
