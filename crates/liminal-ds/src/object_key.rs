@@ -152,6 +152,20 @@ pub struct ListEntry {
     pub id: Uuid,
 }
 
+impl PartialOrd for ListEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ListEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.name
+            .cmp(&other.name)
+            .then(self.version.cmp(&other.version))
+    }
+}
+
 impl From<ParsedObjectKey> for ListEntry {
     fn from(key: ParsedObjectKey) -> Self {
         ListEntry {
