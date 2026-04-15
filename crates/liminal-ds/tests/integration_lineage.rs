@@ -571,9 +571,11 @@ async fn test_lineage_mixed_id_and_name_path() {
     let uri_a = put_with_parents(&store, "items/a", &[]).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
 
-    // Strip the `&id=...` query param from uri_a to force name-path resolution.
-    // The id param is always the last query parameter, so we can just truncate at `&id=`.
-    let uri_a_no_id = uri_a.split("&id=").next().unwrap().to_string();
+    // Strip the `id` from uri_a to force name-path resolution.
+    // Use LdsUri::parse + rebuild so we don't depend on query parameter ordering.
+    let mut parsed_a = LdsUri::parse(&uri_a).unwrap();
+    parsed_a.id = None;
+    let uri_a_no_id = parsed_a.to_string();
     assert!(LdsUri::parse(&uri_a_no_id).unwrap().id.is_none(), "uri_a_no_id should have no id");
 
     // B's parent is uri_a with id (fast-path).

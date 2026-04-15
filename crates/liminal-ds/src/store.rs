@@ -1289,6 +1289,10 @@ impl LiminalDS {
     /// Analogous to [`batch_get_metadata`] but uses direct `metadata/{id}`
     /// lookups instead of name+version listing. Results are returned in the
     /// same order as the input slice.
+    ///
+    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
+    /// 64 — `get_metadata_by_id` is I/O-bound (S3 GET), so a value far above
+    /// the CPU core count is appropriate. Must be >= 1.
     #[instrument(level = "debug", skip(self, ids), fields(batch_size = ids.len(), concurrency))]
     pub async fn batch_get_metadata_by_id(
         &self,
@@ -2017,13 +2021,20 @@ pub async fn get_lineage(
                     aliases.insert(parent_uri, canonical_uri.clone());
                 }
 
-                let parents = extract_parents(&meta);
+                let raw_parents = extract_parents(&meta);
                 next_frontier.extend(
-                    parents
+                    raw_parents
                         .iter()
                         .filter(|p| !graph.contains_key(*p) && !aliases.contains_key(*p))
                         .cloned(),
                 );
+
+                // Store canonical parent URIs so that node.parents keys
+                // match graph keys directly (resolve through alias map).
+                let parents = raw_parents
+                    .into_iter()
+                    .map(|p| aliases.get(&p).cloned().unwrap_or(p))
+                    .collect();
 
                 graph.insert(
                     canonical_uri,
@@ -2044,21 +2055,33 @@ pub async fn get_lineage(
         current_depth += 1;
     }
 
-    // 7. Back-fill children.
-    // Parent URIs in metadata may be non-canonical (missing `id`), so we
-    // resolve through the alias map before looking up the graph node.
+    // 7. Post-process: resolve any remaining non-canonical parent URIs.
+    // Parents are canonicalized at insertion time using aliases known at that
+    // BFS level, but earlier nodes (e.g. the seed) may reference parents
+    // whose aliases were discovered in later levels.
+    if !aliases.is_empty() {
+        for node in graph.values_mut() {
+            for parent in &mut node.parents {
+                if let Some(canonical) = aliases.get(parent.as_str()) {
+                    *parent = canonical.clone();
+                }
+            }
+        }
+    }
+
+    // 8. Back-fill children.
+    // Parents are now canonical, so we can look up graph nodes directly.
     let uris: Vec<String> = graph.keys().cloned().collect();
     for uri in &uris {
         let parents = graph[uri].parents.clone();
         for parent_uri in &parents {
-            let canonical = aliases.get(parent_uri).unwrap_or(parent_uri);
-            if let Some(parent_node) = graph.get_mut(canonical) {
+            if let Some(parent_node) = graph.get_mut(parent_uri) {
                 parent_node.children.push(uri.clone());
             }
         }
     }
 
-    // 8. Freshness check.
+    // 9. Freshness check.
     if check_fresh {
         // Collect unique (store_idx, item_name) → [node_uris].
         let mut unique_items: HashMap<(usize, String), Vec<String>> = HashMap::new();
