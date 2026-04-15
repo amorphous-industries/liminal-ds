@@ -223,9 +223,9 @@ class TestDelete:
         # PyO3 maps Rust () -> Python empty tuple
         assert result == () or result is None
 
-    async def test_delete_nonexistent_is_ok(self, store):
-        # Unconditional delete — no error even if item never existed
-        await store.delete("ghost/item")
+    async def test_delete_nonexistent_raises_key_error(self, store):
+        with pytest.raises(KeyError):
+            await store.delete("ghost/item")
 
 
 # ---------------------------------------------------------------------------
