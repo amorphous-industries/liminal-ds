@@ -353,7 +353,11 @@ class LiminalDS:
         include_deleted: bool = False,
         fetch_metadata: bool = False,
         hierarchical: bool = False,
-    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict] | AsyncIterator[PrefixEntryDict]:
+    ) -> (
+        AsyncIterator[ListEntryDict]
+        | AsyncIterator[MetadataDict]
+        | AsyncIterator[PrefixEntryDict]
+    ):
         """List all versions of all items matching *prefix*.
 
         Every ``(name, version)`` pair is yielded — callers that want only the
