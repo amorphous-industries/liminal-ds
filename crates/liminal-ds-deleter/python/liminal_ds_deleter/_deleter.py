@@ -50,6 +50,9 @@ async def hard_delete(
         result,
     )
 
+    # Snapshot counts before _physical_delete mutates versions_by_name.
+    original_version_counts = {name: len(vs) for name, vs in versions_by_name.items()}
+
     # --- Phase 3: Physical delete (skipped for dry runs) ---
     if not dry_run:
         await _physical_delete(
@@ -86,7 +89,7 @@ async def hard_delete(
         result.items.append(
             ItemDeleteDetail(
                 name=name,
-                versions_found=len(versions),
+                versions_found=original_version_counts[name],
                 s3_keys_targeted=s3_keys_targeted,
                 logical_delete_performed=(
                     name in logically_deleted or (not already_deleted and dry_run)
