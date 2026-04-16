@@ -114,12 +114,15 @@ def _emit_hierarchy(
 
     for item in items:
         name = item.get("name", "")
-        if strip and name.startswith(strip):
-            relative = name[len(strip) :]
+        if strip:
+            if name.startswith(strip):
+                relative = name[len(strip) :]
+            else:
+                # Exact match or doesn't fall under the prefix — treat as leaf.
+                leaves.append(item)
+                continue
         else:
-            # Exact match or doesn't fall under the prefix — treat as leaf.
-            leaves.append(item)
-            continue
+            relative = name
         slash = relative.find("/")
         if slash == -1:
             # Leaf item at this level.
