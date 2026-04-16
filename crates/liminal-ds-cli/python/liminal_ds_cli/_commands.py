@@ -140,6 +140,7 @@ def ls(
 
         _run(_ls_stream())
     else:
+
         async def _ls_buffered() -> list[dict[str, Any]]:
             items: list[dict[str, Any]] = []
             async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):

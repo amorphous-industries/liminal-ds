@@ -69,9 +69,7 @@ class StreamingTable:
         return "  ".join(str_row[col].ljust(self._widths[col]) for col in self._columns)
 
     def _flush_buffer(self) -> None:
-        header = "  ".join(
-            col.upper().ljust(self._widths[col]) for col in self._columns
-        )
+        header = "  ".join(col.upper().ljust(self._widths[col]) for col in self._columns)
         click.echo(header)
         self._header_printed = True
         for str_row in self._buffer:
