@@ -197,49 +197,12 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
     Ok(dict.into_any().unbind())
 }
 
-/// Convert a `PrefixEntry` to a Python dict.
-///
-/// Directories yield `{"type": "directory", "name": "foo/"}`.
-/// Leaves yield a full metadata dict with `"type": "leaf"`.
-fn prefix_entry_to_dict(py: Python<'_>, entry: PrefixEntry) -> PyResult<Py<PyAny>> {
-    match entry {
-        PrefixEntry::Directory(name) => {
-            let dict = PyDict::new(py);
-            dict.set_item("type", "directory")?;
-            dict.set_item("name", &name)?;
-            Ok(dict.into_any().unbind())
-        }
-        PrefixEntry::Leaf(meta) => {
-            let dict = PyDict::new(py);
-            dict.set_item("type", "leaf")?;
-            dict.set_item("metadata_version", meta.metadata_version)?;
-            dict.set_item("id", meta.id.to_string())?;
-            dict.set_item("name", &meta.name)?;
-            dict.set_item("version", meta.version.to_string())?;
-            dict.set_item("size", meta.size)?;
-            let ct_dict = content_type_to_py(py, &meta.content_type)?;
-            dict.set_item("content_type", ct_dict)?;
-            let utc = get_utc_tzinfo(py)?;
-            let dt = meta.written_at;
-            let py_dt = PyDateTime::new(
-                py,
-                dt.year(),
-                dt.month() as u8,
-                dt.day() as u8,
-                dt.hour() as u8,
-                dt.minute() as u8,
-                dt.second() as u8,
-                dt.timestamp_subsec_micros(),
-                Some(&utc),
-            )?;
-            dict.set_item("written_at", py_dt)?;
-            let user_meta = json_to_py(py, &meta.user_metadata)?;
-            dict.set_item("user_metadata", user_meta)?;
-            let is_deleted = matches!(meta.content_type, ContentType::Deleted);
-            dict.set_item("is_deleted", is_deleted)?;
-            Ok(dict.into_any().unbind())
-        }
-    }
+/// Convert a directory name to a `{"type": "directory", "name": ...}` dict.
+fn dir_to_dict(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("type", "directory")?;
+    dict.set_item("name", name)?;
+    Ok(dict.into_any().unbind())
 }
 
 /// Return the write layer (last layer), or error if no layers configured.
@@ -1571,27 +1534,27 @@ impl PyLiminalDS {
     /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
     /// metadata dicts.
     ///
-    /// When ``delimiter`` is ``True``, uses S3's ``Delimiter`` parameter
+    /// When ``hierarchical`` is ``True``, uses S3's delimiter parameter
     /// for server-side grouping.  Directory prefixes are yielded as
     /// ``{"type": "directory", "name": "..."}`` dicts after all leaf
     /// entries.  Leaf entries are yielded in the same format as without
-    /// ``delimiter``.
+    /// ``hierarchical``.
     ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
-    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false, delimiter=false))]
+    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false, hierarchical=false))]
     fn list(
         &self,
         prefix: Option<String>,
         include_deleted: bool,
         fetch_metadata: bool,
-        delimiter: bool,
+        hierarchical: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            if delimiter {
+            if hierarchical {
                 if fetch_metadata {
                     let stream =
                         inner.list_prefixes_with_metadata(prefix.as_deref(), include_deleted);
@@ -1605,7 +1568,33 @@ impl PyLiminalDS {
                                         let py_result = match result {
                                             Err(e) => Err(map_err(e)),
                                             Ok(entry) => Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                                prefix_entry_to_dict(py, entry)
+                                                match entry {
+                                                    PrefixEntry::Directory(name) => dir_to_dict(py, &name),
+                                                    PrefixEntry::Leaf(meta) => {
+                                                        let dict = PyDict::new(py);
+                                                        dict.set_item("type", "leaf")?;
+                                                        dict.set_item("metadata_version", meta.metadata_version)?;
+                                                        dict.set_item("id", meta.id.to_string())?;
+                                                        dict.set_item("name", &meta.name)?;
+                                                        dict.set_item("version", meta.version.to_string())?;
+                                                        dict.set_item("size", meta.size)?;
+                                                        let ct_dict = content_type_to_py(py, &meta.content_type)?;
+                                                        dict.set_item("content_type", ct_dict)?;
+                                                        let utc = get_utc_tzinfo(py)?;
+                                                        let dt = meta.written_at;
+                                                        let py_dt = PyDateTime::new(
+                                                            py, dt.year(), dt.month() as u8, dt.day() as u8,
+                                                            dt.hour() as u8, dt.minute() as u8, dt.second() as u8,
+                                                            dt.timestamp_subsec_micros(), Some(&utc),
+                                                        )?;
+                                                        dict.set_item("written_at", py_dt)?;
+                                                        let user_meta = json_to_py(py, &meta.user_metadata)?;
+                                                        dict.set_item("user_metadata", user_meta)?;
+                                                        let is_deleted = matches!(meta.content_type, ContentType::Deleted);
+                                                        dict.set_item("is_deleted", is_deleted)?;
+                                                        Ok(dict.into_any().unbind())
+                                                    }
+                                                }
                                             }),
                                         };
                                         if tx.send(py_result).await.is_err() {
@@ -1618,20 +1607,34 @@ impl PyLiminalDS {
                         }
                     }
                 } else {
-                    let (dir_set, stream) =
+                    let stream =
                         inner.list_prefixes(prefix.as_deref(), include_deleted);
-                    drain_stream!(stream, tx, inner, list_entry_to_dict);
-                    // Yield collected directory prefixes after leaves.
-                    let dirs: Vec<String> = dir_set.lock().unwrap().drain().collect();
-                    for dir in dirs {
-                        let py_result = Python::attach(|py| -> PyResult<Py<PyAny>> {
-                            let dict = PyDict::new(py);
-                            dict.set_item("type", "directory")?;
-                            dict.set_item("name", &dir)?;
-                            Ok(dict.into_any().unbind())
-                        });
-                        if tx.send(py_result).await.is_err() {
-                            break;
+                    futures_util::pin_mut!(stream);
+                    loop {
+                        tokio::select! {
+                            item = stream.next() => {
+                                match item {
+                                    None => break,
+                                    Some(result) => {
+                                        let py_result = match result {
+                                            Err(e) => Err(map_err(e)),
+                                            Ok(entry) => Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                match entry {
+                                                    PrefixEntry::Directory(name) => dir_to_dict(py, &name),
+                                                    PrefixEntry::Leaf((le, layer_idx)) => {
+                                                        let layer = get_layer(&inner, layer_idx)?;
+                                                        list_entry_to_dict(py, le, layer)
+                                                    }
+                                                }
+                                            }),
+                                        };
+                                        if tx.send(py_result).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ = tx.closed() => break,
                         }
                     }
                 }

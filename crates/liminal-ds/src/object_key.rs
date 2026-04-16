@@ -1,7 +1,6 @@
 use uuid::Uuid;
 
 use crate::error::LiminalDsError;
-use crate::metadata::SystemMetadata;
 use crate::timestamp::LdsTimestamp;
 
 /// Validates that an item name does not contain `.LDS` (the separator between
@@ -182,13 +181,17 @@ impl From<ParsedObjectKey> for ListEntry {
 }
 
 /// An entry from a delimiter-based prefix listing that distinguishes
-/// directory prefixes from leaf items with full metadata.
+/// directory prefixes from leaf items.
+///
+/// Generic over the leaf payload: `PrefixEntry<(ListEntry, usize)>` for
+/// lightweight listings, `PrefixEntry<SystemMetadata>` when full metadata
+/// is fetched.
 #[derive(Debug, Clone)]
-pub enum PrefixEntry {
+pub enum PrefixEntry<T> {
     /// A directory prefix (trailing `/`). No metadata — synthetic grouping.
     Directory(String),
-    /// A leaf item with its full system metadata.
-    Leaf(SystemMetadata),
+    /// A leaf item.
+    Leaf(T),
 }
 
 #[cfg(test)]

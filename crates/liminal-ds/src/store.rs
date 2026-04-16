@@ -515,7 +515,7 @@ impl LiminalDS {
                         };
                         if let Some(item_prefix) = rel.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
-                                dir_sink.lock().unwrap().insert(item_prefix.to_string());
+                                dir_sink.lock().expect("dir_sink lock poisoned").insert(item_prefix.to_string());
                             }
                         }
                     }
@@ -587,21 +587,42 @@ impl LiminalDS {
     /// `list_with_metadata` / `get_history_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
-    /// Unified listing core. When `delimiter` is false, behaves like the
-    /// old `list_raw` — flat enumeration of all `(name, version)` pairs.
-    /// When `delimiter` is true, uses S3's `Delimiter="/"` for
-    /// hierarchical listing and collects directory prefixes into a
-    /// shared set.
-    ///
-    /// Pipeline is identical for both modes:
-    /// `per-layer streams → kway_merge → adjacency_dedup`
-    fn list_core(
+    /// Flat listing core — no delimiter. Returns a merged, deduped stream
+    /// of all `(name, version)` pairs across layers.
+    fn list_flat(
         &self,
         prefix: Option<&str>,
-        delimiter: bool,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+
+        let layer_streams: Vec<_> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                let s = self.list_objects_prefix(layer, &s3_prefix);
+                Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
+                    as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+            })
+            .collect();
+
+        let merged = kway_merge(layer_streams);
+        Box::pin(adjacency_dedup(merged, include_deleted))
+    }
+
+    /// Delimiter listing core — uses `Delimiter="/"` for hierarchical
+    /// listing. Returns a merged, deduped leaf stream plus a directory
+    /// set that is populated as the stream is consumed.
+    fn list_delimiter(
+        &self,
+        prefix: Option<&str>,
         include_deleted: bool,
     ) -> (
-        Option<Arc<Mutex<HashSet<String>>>>,
+        Arc<Mutex<HashSet<String>>>,
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
     ) {
         let s3_prefix = match prefix {
@@ -609,39 +630,23 @@ impl LiminalDS {
             _ => "objects/".to_string(),
         };
 
-        if delimiter {
-            let dir_set = Arc::new(Mutex::new(HashSet::new()));
-            let layer_streams: Vec<_> = self
-                .layers
-                .iter()
-                .enumerate()
-                .map(|(layer_idx, layer)| {
-                    self.list_objects_delimiter(
-                        layer,
-                        &s3_prefix,
-                        layer_idx,
-                        Arc::clone(&dir_set),
-                    ) as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
-                })
-                .collect();
-            let merged = kway_merge(layer_streams);
-            let deduped = Box::pin(adjacency_dedup(merged, include_deleted));
-            (Some(dir_set), deduped)
-        } else {
-            let layer_streams: Vec<_> = self
-                .layers
-                .iter()
-                .enumerate()
-                .map(|(layer_idx, layer)| {
-                    let s = self.list_objects_prefix(layer, &s3_prefix);
-                    Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
-                        as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
-                })
-                .collect();
-            let merged = kway_merge(layer_streams);
-            let deduped = Box::pin(adjacency_dedup(merged, include_deleted));
-            (None, deduped)
-        }
+        let dir_set = Arc::new(Mutex::new(HashSet::new()));
+        let layer_streams: Vec<_> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                self.list_objects_delimiter(
+                    layer,
+                    &s3_prefix,
+                    layer_idx,
+                    Arc::clone(&dir_set),
+                ) as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+            })
+            .collect();
+
+        let merged = kway_merge(layer_streams);
+        (dir_set, Box::pin(adjacency_dedup(merged, include_deleted)))
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
@@ -663,33 +668,40 @@ impl LiminalDS {
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
         let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list stream created");
-        let (_, stream) = self.list_core(prefix, false, include_deleted);
-        instrumented_list_stream(stream, span, "list")
+        instrumented_list_stream(self.list_flat(prefix, include_deleted), span, "list")
     }
 
-    /// Returns the first level of hierarchy under `prefix`, using S3's
-    /// `Delimiter` parameter for server-side grouping.
+    /// Returns a stream of [`PrefixEntry`] items — directory prefixes and
+    /// leaf `(ListEntry, layer_idx)` pairs — for the first level of
+    /// hierarchy under `prefix`.
     ///
-    /// Returns a tuple of `(dir_set, entry_stream)`:
-    /// - `dir_set`: directory prefixes (ending with `/`) collected from
-    ///   all layers, deduplicated. Populated as the stream is consumed.
-    /// - `entry_stream`: leaf `(ListEntry, layer_idx)` pairs, globally
-    ///   sorted by `(name, version)`, with cross-layer dedup applied.
-    ///   All versions are included — callers that want only the latest
-    ///   version per item must reduce client-side.
+    /// Uses S3's `Delimiter` parameter for server-side grouping.
+    /// Leaf entries are yielded first (globally sorted), followed by
+    /// directory prefixes.
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
-    ) -> (
-        Arc<Mutex<HashSet<String>>>,
-        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
-    ) {
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(ListEntry, usize)>, LiminalDsError>> + Send + '_>> {
         let span = tracing::debug_span!("list_prefixes", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_prefixes stream created");
-        let (dir_set, stream) = self.list_core(prefix, true, include_deleted);
-        let dir_set = dir_set.expect("list_core with delimiter=true always returns Some");
-        (dir_set, instrumented_list_stream(stream, span, "list_prefixes"))
+
+        let (dir_set, entry_stream) = self.list_delimiter(prefix, include_deleted);
+        let inner = Box::pin(try_stream! {
+            let mut entry_stream = std::pin::pin!(entry_stream);
+            while let Some(item) = entry_stream.next().await {
+                let (entry, layer_idx) = item?;
+                yield PrefixEntry::Leaf((entry, layer_idx));
+            }
+            let dirs: Vec<String> = dir_set.lock()
+                .expect("dir_set lock poisoned")
+                .drain()
+                .collect();
+            for dir in dirs {
+                yield PrefixEntry::Directory(dir);
+            }
+        });
+        instrumented_list_stream(inner, span, "list_prefixes")
     }
 
     /// Returns a stream of [`PrefixEntry`] items — directory prefixes and
@@ -697,21 +709,19 @@ impl LiminalDS {
     ///
     /// Leaf metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight. Directory prefixes are
-    /// yielded after all leaf entries have been streamed (since directories
-    /// are collected from S3 responses as a side-effect of pagination).
+    /// yielded after all leaf entries (since directories are collected
+    /// from S3 responses as a side-effect of pagination).
     pub fn list_prefixes_with_metadata(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
-    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry, LiminalDsError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<SystemMetadata>, LiminalDsError>> + Send + '_>> {
         let span = tracing::debug_span!("list_prefixes_with_metadata", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_prefixes_with_metadata stream created");
 
-        let (dir_set, entry_stream) = self.list_core(prefix, true, include_deleted);
-        let dir_set = dir_set.expect("list_core with delimiter=true always returns Some");
+        let (dir_set, entry_stream) = self.list_delimiter(prefix, include_deleted);
         let store = self.clone();
         let inner = Box::pin(try_stream! {
-            // Phase 1: stream leaf entries with pipelined metadata fetches.
             let mut leaf_stream = std::pin::pin!(
                 entry_stream
                     .map(move |result| {
@@ -720,7 +730,7 @@ impl LiminalDS {
                             let (entry, layer_idx) = result?;
                             let metadata =
                                 store.fetch_metadata_for_entry(&entry, layer_idx).await?;
-                            Ok::<PrefixEntry, LiminalDsError>(PrefixEntry::Leaf(metadata))
+                            Ok::<PrefixEntry<SystemMetadata>, LiminalDsError>(PrefixEntry::Leaf(metadata))
                         }
                     })
                     .buffered(Self::LIST_METADATA_CONCURRENCY)
@@ -728,9 +738,10 @@ impl LiminalDS {
             while let Some(item) = leaf_stream.next().await {
                 yield item?;
             }
-
-            // Phase 2: yield collected directory prefixes.
-            let dirs: Vec<String> = dir_set.lock().unwrap().drain().collect();
+            let dirs: Vec<String> = dir_set.lock()
+                .expect("dir_set lock poisoned")
+                .drain()
+                .collect();
             for dir in dirs {
                 yield PrefixEntry::Directory(dir);
             }
@@ -752,7 +763,7 @@ impl LiminalDS {
         let span = tracing::debug_span!("list_with_metadata", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_with_metadata stream created");
 
-        let (_, entry_stream) = self.list_core(prefix, false, include_deleted);
+        let entry_stream = self.list_flat(prefix, include_deleted);
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
