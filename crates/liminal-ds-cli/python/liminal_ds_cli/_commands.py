@@ -84,58 +84,33 @@ def ls(
 
         async def _hierarchy_prefixes() -> None:
             if json_output:
-                # JSON needs the full structure before emitting.
-                dirs: list[str] = []
-                leaves: list[str] = []
+                # JSON needs the full array before emitting.
+                entries: list[dict] = []
                 async for entry in store.list_prefixes(prefix=prefix):
+                    if limit is not None and len(entries) >= limit:
+                        break
                     if entry.endswith("/"):
-                        dirs.append(entry)
+                        entries.append({"name": entry, "type": "prefix"})
+                    elif long:
+                        meta = await store.get_metadata(entry)
+                        entries.append(meta)
                     else:
-                        leaves.append(entry)
-                if limit is not None:
-                    if len(dirs) >= limit:
-                        dirs = dirs[:limit]
-                        leaves = []
-                    else:
-                        leaves = leaves[: limit - len(dirs)]
-                json_entries: list[dict] = [
-                    {"name": d, "type": "prefix"} for d in dirs
-                ]
-                if long and leaves:
-                    results = await store.batch_get_metadata(leaves)
-                    json_entries.extend(
-                        r for r in results if not isinstance(r, Exception)
-                    )
-                else:
-                    json_entries.extend({"name": leaf} for leaf in leaves)
-                emit_json(json_entries)
+                        entries.append({"name": entry})
+                emit_json(entries)
                 return
 
-            # Streaming text output: print dirs immediately, collect
-            # leaves for a batch metadata fetch when -l is set.
             count = 0
-            leaves: list[str] = []
             async for entry in store.list_prefixes(prefix=prefix):
                 if limit is not None and count >= limit:
                     break
                 if entry.endswith("/"):
                     click.echo(entry)
-                    count += 1
+                elif long:
+                    meta = await store.get_metadata(entry)
+                    emit_item_line(meta, long=True)
                 else:
-                    leaves.append(entry)
-
-            if limit is not None:
-                leaves = leaves[: limit - count]
-
-            if long and leaves:
-                results = await store.batch_get_metadata(leaves)
-                leaf_metadata = [
-                    r for r in results if not isinstance(r, Exception)
-                ]
-                emit_items(leaf_metadata, long=True, json_output=False)
-            else:
-                for leaf in leaves:
-                    click.echo(leaf)
+                    click.echo(entry)
+                count += 1
 
         _run(_hierarchy_prefixes())
         return
