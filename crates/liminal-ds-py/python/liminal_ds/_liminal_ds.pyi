@@ -371,7 +371,7 @@ class LiminalDS:
         """
         ...
 
-    async def delete(self, name: str, version: str | None = None) -> None:
+    async def delete(self, name: str, version: VersionArg | None = None) -> None:
         """Write a deletion marker for *name*.
 
         *name* may be a bare item name or an unversioned ``lds://`` URI

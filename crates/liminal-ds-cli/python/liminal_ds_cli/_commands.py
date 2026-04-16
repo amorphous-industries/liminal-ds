@@ -385,7 +385,10 @@ def rm(
     else:
         _run(lambda: store.delete(name, version=version_))
         if json_output:
-            emit_json({"deleted": name, "version": version_})
+            result = {"deleted": name}
+            if version_ is not None:
+                result["version"] = version_
+            emit_json(result)
         else:
             click.echo(f"deleted: {name}")
 

@@ -819,8 +819,7 @@ impl LiminalDS {
             let stream = self.version_entry_stream(&name, &s3_prefix);
             futures_util::pin_mut!(stream);
             match stream.next().await {
-                Some(Ok((entry, _))) if !entry.is_deleted => (entry.version, entry.id),
-                Some(Ok(_)) => return Err(LiminalDsError::ItemNotFound { name }),
+                Some(Ok((entry, _))) => (entry.version, entry.id),
                 Some(Err(e)) => return Err(e),
                 None => return Err(LiminalDsError::ItemNotFound { name }),
             }

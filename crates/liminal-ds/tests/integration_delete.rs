@@ -6,7 +6,7 @@ use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use liminal_ds::{ContentType, FeatherCompression, LiminalDsError, LiminalDS};
+use liminal_ds::{ContentType, FeatherCompression, LdsTimestamp, LiminalDsError, LiminalDS};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -348,4 +348,87 @@ async fn test_batch_delete_with_absolute_uri() {
         !results.iter().any(|(e, _)| e.name == "uri/item"),
         "item deleted via lds:// URI should not appear in list"
     );
+}
+
+// -- version-targeted delete tests -------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_specific_version() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let meta = store
+        .put(
+            "ver/item",
+            Bytes::from_static(b"v1"),
+            binary_ct(),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store
+        .delete("ver/item", Some(&meta.version))
+        .await
+        .expect("version-targeted delete should succeed");
+
+    let result = store.get("ver/item", None).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound after version-targeted delete, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_nonexistent_version_returns_item_not_found() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "ver/missing",
+            Bytes::from_static(b"data"),
+            binary_ct(),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    let fake_version: LdsTimestamp = "20000101T000000.000000Z".parse().expect("parse timestamp");
+    let result = store.delete("ver/missing", Some(&fake_version)).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound for nonexistent version, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_already_deleted_version_is_idempotent() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    let meta = store
+        .put(
+            "ver/idem",
+            Bytes::from_static(b"data"),
+            binary_ct(),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    store
+        .delete("ver/idem", Some(&meta.version))
+        .await
+        .expect("first version-targeted delete should succeed");
+
+    store
+        .delete("ver/idem", Some(&meta.version))
+        .await
+        .expect("second version-targeted delete should succeed (idempotent)");
 }
