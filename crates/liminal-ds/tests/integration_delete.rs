@@ -33,7 +33,7 @@ async fn test_delete_makes_item_not_found() {
         .expect("put should succeed");
 
     store
-        .delete("item/to/delete")
+        .delete("item/to/delete", None)
         .await
         .expect("delete should succeed");
 
@@ -61,7 +61,7 @@ async fn test_delete_appears_in_list_versions() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor").await.expect("delete should succeed");
+    store.delete("sensor", None).await.expect("delete should succeed");
 
     let versions: Vec<_> = store
         .list_versions("sensor")
@@ -85,7 +85,7 @@ async fn test_delete_nonexistent_returns_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("ghost/item").await;
+    let result = store.delete("ghost/item", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound for nonexistent item, got: {:?}",
@@ -99,7 +99,7 @@ async fn test_delete_invalid_name_rejected() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("bad.LDS.name").await;
+    let result = store.delete("bad.LDS.name", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
@@ -126,7 +126,7 @@ async fn test_delete_feather_item() {
         .expect("put_feather should succeed");
 
     store
-        .delete("feather/to/delete")
+        .delete("feather/to/delete", None)
         .await
         .expect("delete should succeed");
 
@@ -258,7 +258,7 @@ async fn test_delete_removes_from_list() {
         .await
         .expect("put should succeed");
 
-    store.delete("vanish").await.expect("delete should succeed");
+    store.delete("vanish", None).await.expect("delete should succeed");
 
     // Default list should NOT show the deleted item.
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
@@ -290,8 +290,8 @@ async fn test_delete_already_deleted_is_idempotent() {
         .await
         .expect("put should succeed");
 
-    store.delete("idem").await.expect("first delete should succeed");
-    store.delete("idem").await.expect("second delete should succeed");
+    store.delete("idem", None).await.expect("first delete should succeed");
+    store.delete("idem", None).await.expect("second delete should succeed");
 
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
     assert!(

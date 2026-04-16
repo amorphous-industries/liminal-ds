@@ -150,7 +150,7 @@ async fn test_get_respects_deletion() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor").await.expect("delete should succeed");
+    store.delete("sensor", None).await.expect("delete should succeed");
 
     let result = store.get("sensor", None).await;
     assert!(
@@ -302,7 +302,7 @@ async fn test_get_metadata_respects_deletion() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor").await.expect("delete should succeed");
+    store.delete("sensor", None).await.expect("delete should succeed");
 
     let result = store.get_metadata("sensor", None).await;
     assert!(

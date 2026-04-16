@@ -80,7 +80,7 @@ All methods live directly on `LiminalDS`. All accept bare item names or `lds://`
 - `batch_get(uris, concurrency?)` → list of (data, metadata) or Exception — batch auto-deserialize
 - `list(prefix?, include_deleted?, fetch_metadata?)` → lightweight entries by default (name, version, is_deleted); pass `fetch_metadata=True` (Python) or use `list_with_metadata` (Rust) for full SystemMetadata
 - `list_versions(name, fetch_metadata?)` → all versions of a single item; same lightweight/full-metadata split as `list`
-- `delete(name)` → writes a deletion marker
+- `delete(name, version?)` → writes a deletion marker for the specified version (or latest if omitted)
 
 ## Versioning
 

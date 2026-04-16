@@ -253,7 +253,7 @@ async fn test_list_excludes_deleted_by_default() {
         .await
         .expect("put delete/this");
 
-    store.delete("delete/this").await.expect("delete should succeed");
+    store.delete("delete/this", None).await.expect("delete should succeed");
 
     // Default: deletion markers excluded
     let results = store.list(None, false).try_collect::<Vec<_>>().await.expect("list should succeed");

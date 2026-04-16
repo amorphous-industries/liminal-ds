@@ -111,7 +111,7 @@ async fn test_delete_on_write_layer_hides_lower_layer_item() {
     assert_eq!(data.as_ref(), b"from-layer0");
 
     // Delete writes a marker to the write layer (layer 1).
-    store.delete("sensor").await.unwrap();
+    store.delete("sensor", None).await.unwrap();
 
     // get() should return ItemNotFound.
     let result = store.get("sensor", None).await;
@@ -141,7 +141,7 @@ async fn test_delete_marker_hides_item_from_list() {
 
     // Open two-layer store, delete only item/a.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("item/a").await.unwrap();
+    store.delete("item/a", None).await.unwrap();
 
     // Default list (include_deleted=false) should only show item/b.
     let results: Vec<_> = store.list(Some("item/"), false).try_collect().await.unwrap();
@@ -239,7 +239,7 @@ async fn test_get_metadata_multi_layer_respects_deletion() {
 
     // Delete via two-layer store.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("sensor").await.unwrap();
+    store.delete("sensor", None).await.unwrap();
 
     let result = store.get_metadata("sensor", None).await;
     assert!(
@@ -268,7 +268,7 @@ async fn test_delete_multi_layer_item_not_found_after_delete() {
 
     // Two-layer store: delete, then get.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("item/deep").await.unwrap();
+    store.delete("item/deep", None).await.unwrap();
 
     let result = store.get("item/deep", None).await;
     assert!(
@@ -297,7 +297,7 @@ async fn test_delete_multi_layer_only_affects_targeted_item() {
 
     // Two-layer store: delete one, verify the other is untouched.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("delete/this").await.unwrap();
+    store.delete("delete/this", None).await.unwrap();
 
     let result = store.get("delete/this", None).await;
     assert!(matches!(result, Err(LiminalDsError::ItemNotFound { .. })));
@@ -321,7 +321,7 @@ async fn test_write_after_delete_multi_layer() {
 
     // Two-layer store: delete, then re-write.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("sensor").await.unwrap();
+    store.delete("sensor", None).await.unwrap();
 
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 

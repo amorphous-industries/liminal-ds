@@ -371,11 +371,14 @@ class LiminalDS:
         """
         ...
 
-    async def delete(self, name: str) -> None:
+    async def delete(self, name: str, version: str | None = None) -> None:
         """Write a deletion marker for *name*.
 
         *name* may be a bare item name or an unversioned ``lds://`` URI
         matching the store's write layer.
+
+        When *version* is provided, deletes that specific version instead
+        of the latest.
         """
         ...
 

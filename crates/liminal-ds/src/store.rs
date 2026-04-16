@@ -795,11 +795,16 @@ impl LiminalDS {
 
     /// Writes a deletion marker for `name` to the last layer.
     ///
-    /// The marker reuses the `(version, uuid)` of the latest version so that
-    /// it shares the same dedup key in listings. Returns
-    /// [`LiminalDsError::ItemNotFound`] if the item does not exist.
-    #[instrument(level = "debug", skip(self), fields(name))]
-    pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
+    /// When `version` is `None`, the marker targets the latest version.
+    /// When `version` is `Some`, the marker targets that specific version.
+    /// Returns [`LiminalDsError::ItemNotFound`] if the item (or version)
+    /// does not exist.
+    #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
+    pub async fn delete(
+        &self,
+        name: &str,
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
         let layer = self
             .layers
@@ -808,14 +813,27 @@ impl LiminalDS {
 
         let name = validate_write_target(name, layer)?;
 
-        let (version, id) = match self.resolve_latest_version_key(&name).await? {
-            Some(vk) => vk,
-            None => return Err(LiminalDsError::ItemNotFound { name }),
+        let (resolved_version, id) = if let Some(v) = version {
+            // Specific version: narrow the S3 prefix to that version.
+            let s3_prefix = format!("objects/{name}.{v}.");
+            let stream = self.version_entry_stream(&name, &s3_prefix);
+            futures_util::pin_mut!(stream);
+            match stream.next().await {
+                Some(Ok((entry, _))) if !entry.is_deleted => (entry.version, entry.id),
+                Some(Ok(_)) => return Err(LiminalDsError::ItemNotFound { name }),
+                Some(Err(e)) => return Err(e),
+                None => return Err(LiminalDsError::ItemNotFound { name }),
+            }
+        } else {
+            match self.resolve_latest_version_key(&name).await? {
+                Some(vk) => vk,
+                None => return Err(LiminalDsError::ItemNotFound { name }),
+            }
         };
 
-        self.write_deletion_marker(&name, &version, &id).await?;
+        self.write_deletion_marker(&name, &resolved_version, &id).await?;
 
-        info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
+        info!(%name, %resolved_version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
     }
 
