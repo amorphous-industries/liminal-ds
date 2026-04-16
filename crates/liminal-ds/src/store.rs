@@ -422,7 +422,8 @@ impl LiminalDS {
                     .client
                     .list_objects_v2()
                     .bucket(&bucket)
-                    .prefix(&full_prefix);
+                    .prefix(&full_prefix)
+                    .max_keys(10_000);
                 if let Some(ref token) = continuation_token {
                     req = req.continuation_token(token);
                 }
@@ -601,7 +602,8 @@ impl LiminalDS {
                     .list_objects_v2()
                     .bucket(&bucket)
                     .prefix(&full_prefix)
-                    .delimiter("/");
+                    .delimiter("/")
+                    .max_keys(10_000);
                 if let Some(ref token) = continuation_token {
                     req = req.continuation_token(token);
                 }
