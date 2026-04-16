@@ -410,7 +410,9 @@ async fn test_list_prefixes_multi_layer_merge() {
     );
 }
 
-/// Cross-layer deletion: higher layer deletes an item that exists in a lower layer.
+/// Cross-layer deletion: higher layer deletes an item, but an older alive
+/// version on a lower layer still appears (with include_deleted=false, only
+/// deletion markers are filtered — alive versions are retained).
 #[tokio::test]
 #[ignore]
 async fn test_list_prefixes_cross_layer_deletion() {
@@ -424,12 +426,14 @@ async fn test_list_prefixes_cross_layer_deletion() {
 
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    // Layer 1 (higher): delete "doomed".
+    // Layer 1 (higher): write + delete "doomed". The deletion marker
+    // suppresses layer 1's version, but layer 0's older alive version
+    // is a different (name, version) and still passes through.
     let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
     store1.put("doomed", Bytes::from_static(b"temp"), json_ct(), serde_json::Value::Null).await.expect("put doomed l1");
     store1.delete("doomed", None).await.expect("delete doomed l1");
 
-    // Open combined store — higher layer's deletion should win.
+    // Open combined store.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
     let (leaf_names, _dirs) = collect_prefix_entries(store.list_prefixes(None, false)).await;
 
@@ -437,9 +441,33 @@ async fn test_list_prefixes_cross_layer_deletion() {
         leaf_names.contains("survivor"),
         "survivor should still appear"
     );
+    // "doomed" still appears via its alive V0 from layer 0 — the deletion
+    // on layer 1 only suppressed layer 1's copy at V1.
     assert!(
-        !leaf_names.contains("doomed"),
-        "doomed should be excluded — deleted in higher layer"
+        leaf_names.contains("doomed"),
+        "doomed should appear — its older alive version from layer 0 is retained"
+    );
+
+    // With include_deleted=true, the deletion marker also appears.
+    let entries: Vec<PrefixEntry<(ListEntry, usize)>> = store
+        .list_prefixes(None, true)
+        .try_collect()
+        .await
+        .expect("list_prefixes include_deleted");
+    let doomed_entries: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match e {
+            PrefixEntry::Leaf((le, _)) if le.name == "doomed" => Some(le),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        doomed_entries.iter().any(|e| e.is_deleted),
+        "should see the deletion marker with include_deleted=true"
+    );
+    assert!(
+        doomed_entries.iter().any(|e| !e.is_deleted),
+        "should also see the alive version"
     );
 }
 
