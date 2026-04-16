@@ -577,8 +577,8 @@ impl LiminalDS {
         let mut dir_entries: BTreeSet<String> = BTreeSet::new();
 
         // For leaf items, track the highest layer index where each name
-        // appears, and whether the latest version in that layer is live.
-        // Key: item name, Value: (highest_layer_idx, latest_version, is_latest_live).
+        // appears, and whether the latest version in that layer is deleted.
+        // Key: item name, Value: (highest_layer_idx, latest_version, is_deleted).
         let mut leaf_state: std::collections::BTreeMap<
             String,
             (usize, crate::timestamp::LdsTimestamp, bool),

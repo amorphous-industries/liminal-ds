@@ -407,6 +407,7 @@ async fn test_list_prefixes_pagination() {
 
     let n = 1100usize;
     let payload = Bytes::from_static(b"x");
+    let ct = binary_ct();
 
     // Put items with bounded concurrency to avoid overwhelming S3.
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
@@ -414,10 +415,11 @@ async fn test_list_prefixes_pagination() {
     for i in 0..n {
         let s = store.clone();
         let p = payload.clone();
+        let c = ct.clone();
         let permit = sem.clone().acquire_owned().await.unwrap();
         let name = format!("item/{:04}", i);
         handles.push(tokio::spawn(async move {
-            s.put(&name, p, binary_ct(), serde_json::Value::Null)
+            s.put(&name, p, c, serde_json::Value::Null)
                 .await
                 .unwrap_or_else(|e| panic!("put {name} failed: {e}"));
             drop(permit);
