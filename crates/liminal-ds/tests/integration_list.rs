@@ -299,7 +299,8 @@ async fn test_list_prefixes_basic_hierarchy() {
     store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
     store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
 
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let mut prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
+    prefixes.sort();
     assert_eq!(prefixes, vec!["a", "foo/"]);
 }
 
@@ -314,7 +315,8 @@ async fn test_list_prefixes_with_prefix() {
     store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
     store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
 
-    let prefixes = store.list_prefixes(Some("foo/")).await.expect("list_prefixes with prefix");
+    let mut prefixes: Vec<String> = store.list_prefixes(Some("foo/")).try_collect().await.expect("list_prefixes with prefix");
+    prefixes.sort();
     assert_eq!(prefixes, vec!["foo/b", "foo/bar/"]);
 }
 
@@ -331,7 +333,7 @@ async fn test_list_prefixes_leaf_dedup() {
     tokio::time::sleep(Duration::from_millis(2)).await;
     store.put("item", Bytes::from_static(b"v3"), json_ct(), serde_json::Value::Null).await.expect("put v3");
 
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
     assert_eq!(prefixes, vec!["item"], "multiple versions should produce a single leaf entry");
 }
 
@@ -346,7 +348,7 @@ async fn test_list_prefixes_deletion_markers_excluded() {
     store.put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put dead");
     store.delete("dead", None).await.expect("delete dead");
 
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
     assert_eq!(prefixes, vec!["alive"], "deleted items should not appear");
 }
 
@@ -373,7 +375,7 @@ async fn test_list_prefixes_multi_layer_merge() {
 
     // Open combined store.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
 
     assert!(prefixes.contains(&"shared".to_string()), "shared leaf should appear once");
     assert!(prefixes.contains(&"only-l0".to_string()), "layer-0-only leaf should appear");
@@ -408,7 +410,7 @@ async fn test_list_prefixes_cross_layer_deletion() {
 
     // Open combined store — higher layer's deletion should win.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
 
     assert!(
         prefixes.contains(&"survivor".to_string()),
@@ -427,8 +429,8 @@ async fn test_list_prefixes_empty() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
-    assert!(prefixes.is_empty(), "empty store should return empty vec");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
+    assert!(prefixes.is_empty(), "empty store should yield no entries");
 }
 
 /// Enough items to trigger multi-page S3 responses (>1000 keys).
@@ -462,11 +464,11 @@ async fn test_list_prefixes_pagination() {
         h.await.expect("join");
     }
 
-    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
     // All items are under "item/", so we should see a single directory prefix.
     assert_eq!(prefixes, vec!["item/"], "all 1100 items are under item/");
 
     // Drill into the prefix — should see all 1100 unique leaf names.
-    let leaves = store.list_prefixes(Some("item/")).await.expect("list_prefixes item/");
+    let leaves: Vec<String> = store.list_prefixes(Some("item/")).try_collect().await.expect("list_prefixes item/");
     assert_eq!(leaves.len(), n, "expected {n} leaf entries under item/");
 }
