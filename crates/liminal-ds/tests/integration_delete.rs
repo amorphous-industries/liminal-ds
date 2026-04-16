@@ -241,7 +241,7 @@ async fn test_batch_delete_by_names() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&["bd/a", "bd/b"], &[], None).await;
+    let result = store.batch_delete(&["bd/a", "bd/b"], &[], &[], None).await;
     assert_eq!(result.deleted.len(), 2);
     assert!(result.errors.is_empty());
 
@@ -265,7 +265,7 @@ async fn test_batch_delete_by_prefix() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&[], &["pfx/"], None).await;
+    let result = store.batch_delete(&[], &[], &["pfx/"], None).await;
     assert_eq!(result.deleted.len(), 2);
     assert!(result.errors.is_empty());
 
@@ -282,7 +282,7 @@ async fn test_batch_delete_empty_is_noop() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    let result = store.batch_delete(&[], &[], None).await;
+    let result = store.batch_delete(&[], &[], &[], None).await;
     assert!(result.deleted.is_empty());
     assert!(result.errors.is_empty());
 }
@@ -293,7 +293,7 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    let mut result = store.batch_delete(&["good", "bad.LDS.name"], &[], None).await;
+    let mut result = store.batch_delete(&["good", "bad.LDS.name"], &[], &[], None).await;
     // Neither item exists — both are errors now.
     assert!(result.deleted.is_empty());
     assert_eq!(result.errors.len(), 2);
@@ -317,7 +317,7 @@ async fn test_batch_delete_deduplicates_names_and_prefixes() {
         .unwrap();
 
     // Pass the same item both as an explicit name and via prefix expansion.
-    let result = store.batch_delete(&["dup/item"], &["dup/"], None).await;
+    let result = store.batch_delete(&["dup/item"], &[], &["dup/"], None).await;
     // Should still only appear once in the deleted list.
     assert_eq!(result.deleted.len(), 1);
     assert_eq!(result.deleted[0], "dup/item");
@@ -395,7 +395,7 @@ async fn test_batch_delete_removes_from_list() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&["bl/a"], &["bl/b"], None).await;
+    let result = store.batch_delete(&["bl/a"], &[], &["bl/b"], None).await;
     assert!(result.errors.is_empty());
 
     let results: Vec<_> = store.list(Some("bl/"), false).try_collect().await.expect("list should succeed");
@@ -420,7 +420,7 @@ async fn test_batch_delete_with_absolute_uri() {
     let lds_root = root.replace("s3://", "lds://");
     let abs_uri = format!("{lds_root}/uri/item");
 
-    let result = store.batch_delete(&[abs_uri.as_str()], &[], None).await;
+    let result = store.batch_delete(&[abs_uri.as_str()], &[], &[], None).await;
     assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
     assert_eq!(result.deleted.len(), 1);
 

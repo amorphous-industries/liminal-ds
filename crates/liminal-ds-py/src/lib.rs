@@ -1635,18 +1635,21 @@ impl PyLiminalDS {
         })
     }
 
-    /// Logically delete multiple items by name and/or prefix.
+    /// Logically delete multiple items by name, versioned name, and/or prefix.
     ///
-    /// For each name, a deletion marker is written directly. For each prefix,
-    /// live items matching the prefix are discovered and then deleted.
+    /// For each name, the latest version is resolved and a deletion marker
+    /// is written. For each ``(name, version)`` pair in *versioned_names*,
+    /// the specified version is targeted directly. For each prefix, live
+    /// items matching the prefix are discovered and then deleted.
     ///
     /// Returns a dict with ``deleted`` (list of names) and ``errors``
     /// (list of ``(name, message)`` pairs).
-    #[pyo3(signature = (names=vec![], prefixes=vec![], concurrency=None))]
+    #[pyo3(signature = (names=vec![], versioned_names=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
         py: Python<'py>,
         names: Vec<String>,
+        versioned_names: Vec<(String, String)>,
         prefixes: Vec<String>,
         concurrency: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -1657,12 +1660,26 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
+        let versioned_ts: Vec<(String, LdsTimestamp)> = versioned_names
+            .into_iter()
+            .map(|(name, version_str)| {
+                let ts = version_str
+                    .parse::<LdsTimestamp>()
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                Ok((name, ts))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let versioned_refs: Vec<(&str, &LdsTimestamp)> = versioned_ts
+                .iter()
+                .map(|(n, ts)| (n.as_str(), ts))
+                .collect();
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
 
             let result = inner
-                .batch_delete(&name_refs, &prefix_refs, concurrency)
+                .batch_delete(&name_refs, &versioned_refs, &prefix_refs, concurrency)
                 .await;
 
             Python::attach(|py| {

@@ -99,9 +99,10 @@ def _make_store(
 
     store.list_versions = MagicMock(side_effect=_list_versions)
 
-    async def _batch_delete(names=None, prefixes=None, concurrency=None):
-        names = names or []
-        return {"deleted": list(names), "errors": []}
+    async def _batch_delete(names=None, versioned_names=None, prefixes=None, concurrency=None):
+        deleted = list(names or [])
+        deleted.extend(name for name, _version in (versioned_names or []))
+        return {"deleted": deleted, "errors": []}
 
     store.batch_delete = AsyncMock(side_effect=_batch_delete)
     return store
@@ -202,10 +203,14 @@ class TestHardDelete:
 
         assert len(result.items) == 2
         store.list.assert_called_once()
-        # Both items are live → batch_delete called with both names
+        # Both items are live → batch_delete called with versioned_names
         store.batch_delete.assert_called_once()
         call_kwargs = store.batch_delete.call_args
-        assert sorted(call_kwargs.kwargs["names"]) == ["sensors/humidity", "sensors/temp"]
+        versioned = sorted(call_kwargs.kwargs["versioned_names"])
+        assert [name for name, _ in versioned] == ["sensors/humidity", "sensors/temp"]
+        # Versions should be the ones from enumeration
+        assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z")
+        assert versioned[1] == ("sensors/temp", "LDS20260307.000000.000000Z")
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_exact_name_match(self):

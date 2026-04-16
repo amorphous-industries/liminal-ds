@@ -392,13 +392,17 @@ class LiminalDS:
     async def batch_delete(
         self,
         names: list[str] = ...,
+        versioned_names: list[tuple[str, str]] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
     ) -> dict[str, list]:
-        """Logically delete multiple items by name and/or prefix.
+        """Logically delete multiple items by name, versioned name, and/or prefix.
 
-        For each name, a deletion marker is written directly.  For each prefix,
-        live items matching the prefix are discovered and then deleted.
+        For each *name*, the latest version is resolved and a deletion marker
+        is written. For each ``(name, version)`` pair in *versioned_names*,
+        the specified version is targeted directly (no latest-version scan).
+        For each prefix, live items matching the prefix are discovered and
+        then deleted.
 
         Returns a dict with ``deleted`` (list of names) and ``errors``
         (list of ``(name, message)`` pairs).

@@ -846,11 +846,13 @@ impl LiminalDS {
         Ok(())
     }
 
-    /// Logically delete multiple items by name and/or prefix.
+    /// Logically delete multiple items by name, versioned name, and/or prefix.
     ///
     /// For each entry in `names`, the latest version is resolved and a deletion
-    /// marker is written. Names that do not exist are reported as
-    /// [`LiminalDsError::ItemNotFound`] in [`BatchDeleteResult::errors`].
+    /// marker is written. For each entry in `versioned_names`, the specified
+    /// version is resolved directly (no latest-version scan). Names that do not
+    /// exist are reported as [`LiminalDsError::ItemNotFound`] in
+    /// [`BatchDeleteResult::errors`].
     /// For each entry in `prefixes`, live items matching the prefix are
     /// discovered via [`list`] and then deletion markers are written for each.
     ///
@@ -859,14 +861,16 @@ impl LiminalDS {
     ///
     /// `concurrency` caps the number of in-flight S3 PutObject calls.
     /// Defaults to 16 — a conservative limit for write operations.
-    #[instrument(level = "debug", skip(self, names, prefixes), fields(
+    #[instrument(level = "debug", skip(self, names, versioned_names, prefixes), fields(
         name_count = names.len(),
+        versioned_name_count = versioned_names.len(),
         prefix_count = prefixes.len(),
         concurrency,
     ))]
     pub async fn batch_delete(
         &self,
         names: &[&str],
+        versioned_names: &[(&str, &LdsTimestamp)],
         prefixes: &[&str],
         concurrency: Option<usize>,
     ) -> BatchDeleteResult {
@@ -879,7 +883,7 @@ impl LiminalDS {
             errors: Vec::new(),
         };
 
-        if names.is_empty() && prefixes.is_empty() {
+        if names.is_empty() && versioned_names.is_empty() && prefixes.is_empty() {
             return result;
         }
 
@@ -928,7 +932,62 @@ impl LiminalDS {
             }
         }
 
-        // Validate/canonicalize explicit names, then resolve their latest
+        // Validate/canonicalize versioned names, then resolve their specific
+        // version keys concurrently (bounded by `concurrency`).
+        let mut versioned_lookups: Vec<(String, LdsTimestamp)> = Vec::new();
+        for (name_str, version) in versioned_names {
+            let raw = name_str.to_string();
+            match validate_write_target(&raw, layer) {
+                Ok(canonical) => {
+                    if !targets.contains_key(&canonical) {
+                        versioned_lookups.push((canonical, (*version).clone()));
+                    }
+                }
+                Err(e) => {
+                    result.errors.push((raw, e));
+                }
+            }
+        }
+
+        {
+            let store = self.clone();
+            let vlookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
+                stream::iter(versioned_lookups)
+                    .map(|(canonical, version)| {
+                        let store = store.clone();
+                        async move {
+                            let s3_prefix = format!("objects/{canonical}.{version}.");
+                            let stream = store.version_entry_stream(&canonical, &s3_prefix);
+                            futures_util::pin_mut!(stream);
+                            let res = match stream.next().await {
+                                Some(Ok((entry, _))) => Ok(Some((entry.version, entry.id))),
+                                Some(Err(e)) => Err(e),
+                                None => Ok(None),
+                            };
+                            (canonical, res)
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+
+            for (canonical, res) in vlookup_results {
+                match res {
+                    Ok(Some((version, id))) => {
+                        targets.insert(canonical, (version, id));
+                    }
+                    Ok(None) => {
+                        let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
+                        result.errors.push((canonical, err));
+                    }
+                    Err(e) => {
+                        result.errors.push((canonical, e));
+                    }
+                }
+            }
+        }
+
+        // Validate/canonicalize unversioned names, then resolve their latest
         // version keys concurrently (bounded by `concurrency`).
         let mut name_lookups: Vec<String> = Vec::new();
         for name_str in names {
