@@ -14,6 +14,30 @@ use std::pin::Pin;
 use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
+/// Wraps a [`tokio::task::JoinHandle`] and aborts the task when dropped,
+/// preventing detached S3 requests from completing uselessly when a
+/// listing stream is dropped early (e.g. `--limit`).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn await_result(mut self) -> Result<T, tokio::task::JoinError> {
+        // Take the handle out so Drop doesn't abort it after we've awaited.
+        self.0.take().expect("handle already consumed").await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
 use crate::json_codec;
@@ -437,14 +461,24 @@ impl LiminalDS {
                 // background task so the network round-trip overlaps with
                 // the consumer processing the current page.
                 let prefetch = if resp.is_truncated().unwrap_or(false) {
-                    let token = resp
-                        .next_continuation_token()
-                        .expect("truncated response must have continuation token")
-                        .to_string();
+                    let token = match resp.next_continuation_token() {
+                        Some(token) => token.to_string(),
+                        None => {
+                            warn!(
+                                %bucket,
+                                %full_prefix,
+                                "S3 ListObjectsV2 response was truncated but missing next continuation token"
+                            );
+                            yield Err(LiminalDsError::S3(
+                                "S3 ListObjectsV2 response was truncated but missing next continuation token".to_string()
+                            ));
+                            break;
+                        }
+                    };
                     let client = self.client.clone();
                     let b = bucket.clone();
                     let p = full_prefix.clone();
-                    Some(tokio::spawn(async move {
+                    Some(AbortOnDrop::new(tokio::spawn(async move {
                         client
                             .list_objects_v2()
                             .bucket(&b)
@@ -452,7 +486,7 @@ impl LiminalDS {
                             .continuation_token(&token)
                             .send()
                             .await
-                    }))
+                    })))
                 } else {
                     None
                 };
@@ -479,7 +513,10 @@ impl LiminalDS {
                 // are no more pages.
                 match prefetch {
                     Some(handle) => {
-                        resp = handle.await.expect("prefetch task panicked").map_err(|e| {
+                        resp = handle.await_result().await.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 prefetch task failed");
+                            LiminalDsError::S3(format!("S3 ListObjectsV2 prefetch task failed: {e}"))
+                        })?.map_err(|e| {
                             warn!(error = %e, "S3 ListObjectsV2 failed");
                             LiminalDsError::S3(e.to_string())
                         })?;
@@ -533,14 +570,24 @@ impl LiminalDS {
             loop {
                 // Pre-fetch the next page in the background.
                 let prefetch = if resp.is_truncated().unwrap_or(false) {
-                    let token = resp
-                        .next_continuation_token()
-                        .expect("truncated response must have continuation token")
-                        .to_string();
+                    let token = match resp.next_continuation_token() {
+                        Some(token) => token.to_string(),
+                        None => {
+                            warn!(
+                                %bucket,
+                                %full_prefix,
+                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token"
+                            );
+                            yield Err(LiminalDsError::S3(
+                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token".to_string()
+                            ));
+                            break;
+                        }
+                    };
                     let client = self.client.clone();
                     let b = bucket.clone();
                     let p = full_prefix.clone();
-                    Some(tokio::spawn(async move {
+                    Some(AbortOnDrop::new(tokio::spawn(async move {
                         client
                             .list_objects_v2()
                             .bucket(&b)
@@ -549,7 +596,7 @@ impl LiminalDS {
                             .continuation_token(&token)
                             .send()
                             .await
-                    }))
+                    })))
                 } else {
                     None
                 };
@@ -599,7 +646,10 @@ impl LiminalDS {
                 // Await the pre-fetched next page, or break.
                 match prefetch {
                     Some(handle) => {
-                        resp = handle.await.expect("prefetch task panicked").map_err(|e| {
+                        resp = handle.await_result().await.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 (delimiter) prefetch task failed");
+                            LiminalDsError::S3(format!("S3 ListObjectsV2 (delimiter) prefetch task failed: {e}"))
+                        })?.map_err(|e| {
                             warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
                             LiminalDsError::S3(e.to_string())
                         })?;
