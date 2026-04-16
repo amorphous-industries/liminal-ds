@@ -235,7 +235,10 @@ class TestHardDelete:
 
         v1 = _lightweight("item", "LDS20260307.000000.000000Z")
         v2 = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
-        store = _make_store(list_results=[v1, v2])
+        store = _make_store(
+            list_results=[v2],  # list() returns latest (deleted)
+            list_versions_results={"item": [v1, v2]},
+        )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -252,7 +255,10 @@ class TestHardDelete:
         from liminal_ds_deleter import hard_delete
 
         v1_lw = _lightweight("item", "LDS20260307.000000.000000Z")
-        store = _make_store(list_results=[v1_lw])
+        store = _make_store(
+            list_results=[v1_lw],
+            list_versions_results={"item": [v1_lw]},
+        )
 
         result = await hard_delete(store, "item", dry_run=True)
 
@@ -271,7 +277,10 @@ class TestHardDelete:
 
         v1 = _lightweight("item", "LDS20260307.000000.000000Z")
         v2 = _lightweight("item", "LDS20260308.000000.000000Z", deleted=True)
-        store = _make_store(list_results=[v1, v2])
+        store = _make_store(
+            list_results=[v2],  # list() returns latest (deleted)
+            list_versions_results={"item": [v1, v2]},
+        )
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -302,7 +311,10 @@ class TestHardDelete:
         from liminal_ds_deleter import hard_delete
 
         v1 = _lightweight("item", "LDS20260307.000000.000000Z")
-        store = _make_store(list_results=[v1])
+        store = _make_store(
+            list_results=[v1],
+            list_versions_results={"item": [v1]},
+        )
         store.batch_delete = AsyncMock(
             return_value={"deleted": [], "errors": [("item", "S3 timeout")]}
         )
@@ -343,6 +355,37 @@ class TestHardDelete:
         assert len(result.errors) >= 1
         # Physical delete still ran — the item's existing version keys were cleaned up
         assert result.total_s3_keys_deleted == 3  # objects + metadata + data
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_enumerates_all_versions_not_just_latest(self):
+        """_bulk_enumerate must discover all versions via list_versions(),
+        not just the latest returned by list(). Regression test for #213."""
+        from liminal_ds_deleter import hard_delete
+
+        # list() only returns the latest version (v2).
+        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z")
+
+        # list_versions() returns both v1 and v2.
+        v1 = _lightweight("item", "LDS20260307.000000.000000Z",
+                          item_id="11111111-2222-3333-4444-555555555555")
+        v2 = _lightweight("item", "LDS20260308.000000.000000Z")
+        store = _make_store(
+            list_results=[v2_lw],
+            list_versions_results={"item": [v1, v2]},
+        )
+
+        with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
+            mock_s3 = MagicMock()
+            mock_s3.delete_objects.return_value = {"Errors": []}
+            mock_boto3.client.return_value = mock_s3
+
+            result = await hard_delete(store, "item")
+
+        assert len(result.items) == 1
+        # Both versions must be found (not just the latest).
+        assert result.items[0].versions_found == 2
+        # 3 keys per live version (objects + metadata + data) = 6 total.
+        assert result.total_s3_keys_deleted == 6
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_s3_batch_delete_exception_does_not_crash(self):

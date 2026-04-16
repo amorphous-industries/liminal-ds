@@ -128,9 +128,11 @@ async def _bulk_enumerate(
 
     fetch_metadata = False
 
-    # list(prefix=...) returns both exact-name matches and children.
+    # list(prefix=...) returns only the latest version per item.  We use
+    # it to discover item *names*, then call list_versions() for each
+    # name to collect every version (including older ones).
     try:
-        all_versions = [
+        latest_entries = [
             v
             async for v in store.list(
                 prefix=resolved_target,
@@ -142,17 +144,33 @@ async def _bulk_enumerate(
         result.errors.append(f"list(prefix={resolved_target!r}) failed: {exc}")
         return {}
 
-    # Group by name.
-    versions_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for v in all_versions:
-        versions_by_name[v["name"]].append(v)
+    # Deduplicate names (list already deduplicates, but be safe).
+    unique_names = list(dict.fromkeys(v["name"] for v in latest_entries))
 
-    # Sort each item's versions ascending by version string (LDS timestamps
-    # are lexicographically sortable).
-    for versions in versions_by_name.values():
+    # Fetch all versions for each discovered name.
+    sem = asyncio.Semaphore(16)
+
+    async def _fetch_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
+        async with sem:
+            return name, [
+                v async for v in store.list_versions(name, fetch_metadata=fetch_metadata)
+            ]
+
+    tasks = [_fetch_versions(name) for name in unique_names]
+    task_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    versions_by_name: dict[str, list[dict[str, Any]]] = {}
+    for entry in task_results:
+        if isinstance(entry, Exception):
+            result.errors.append(f"list_versions failed: {entry}")
+            continue
+        name, versions = entry
+        # Sort ascending by version string (LDS timestamps are
+        # lexicographically sortable).
         versions.sort(key=lambda v: v["version"])
+        versions_by_name[name] = versions
 
-    return dict(versions_by_name)
+    return versions_by_name
 
 
 async def _logical_delete(
