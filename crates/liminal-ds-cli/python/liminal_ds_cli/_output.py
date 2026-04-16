@@ -69,10 +69,7 @@ def emit_table(
         str_rows.append(str_row)
 
     # Header.
-    labels = [
-        (col.upper() if uppercase_headers else col).ljust(widths[col])
-        for col in columns
-    ]
+    labels = [(col.upper() if uppercase_headers else col).ljust(widths[col]) for col in columns]
     click.echo(indent + "  ".join(labels))
 
     if separator:
