@@ -74,5 +74,5 @@ The store should support "layering":
 - `put` -> metadata
 - `get(version?: LDS timestamp)` -> data, metadata
 - `list(prefix?: string)` -> metadata — lists all versions of all items under an optional name prefix, sorted lexicographically by name then version. Deletion markers are included. Callers that want only the latest version per item must do the reduction client-side.
-- `list_versions(name: string)` -> [metadata] — returns all versions of a single named item in ascending version order, including deletion markers.
+- `get_history(name: string, include_deleted?: bool)` -> [metadata] — returns the full version history of a single named item in ascending version order. Deletion markers are excluded by default.
 - `delete` -> ()

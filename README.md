@@ -248,14 +248,14 @@ let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 use futures_util::TryStreamExt;
 let items: Vec<_> = store.list(Some("sensors"), false).try_collect().await?;
 // Or iterate lazily:
-let mut stream = store.list_versions("config/settings")?;
+let mut stream = store.get_history("config/settings", false)?;
 while let Some((entry, layer_idx)) = stream.try_next().await? {
     println!("{} v{}", entry.name, entry.version);
 }
 
 // Full metadata listing — fetches SystemMetadata per item (id, size, content_type, etc.)
 let items: Vec<_> = store.list_with_metadata(Some("sensors"), false).try_collect().await?;
-let versions: Vec<_> = store.list_versions_with_metadata("config/settings")?.try_collect().await?;
+let versions: Vec<_> = store.get_history_with_metadata("config/settings", false)?.try_collect().await?;
 
 let (meta, _) = store.get_metadata("config/settings", None).await?;
 
@@ -332,14 +332,14 @@ async def main():
     async for item in store.list(prefix="sensors"):
         print(item["name"], item["version"])
 
-    async for version in store.list_versions("config/settings"):
+    async for version in store.get_history("config/settings"):
         print(version["version"], version["is_deleted"])
 
     # Full metadata listing — adds id, size, content_type, written_at, user_metadata.
     async for item in store.list(prefix="sensors", fetch_metadata=True):
         print(item["name"], item["size"], item["content_type"])
 
-    async for version in store.list_versions("config/settings", fetch_metadata=True):
+    async for version in store.get_history("config/settings", fetch_metadata=True):
         print(version["version"], version["written_at"])
 
     meta = await store.get_metadata("lds://mybucket/myapp/store/config/settings")
@@ -391,10 +391,10 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `batch_get_json` | Batch read JSON (Python only) |
 | | `batch_get_feather` | Batch read Feather |
 | | `batch_get_metadata` | Batch read metadata |
-| **List** | `list` | List latest version of each item (Stream in Rust, AsyncIterator in Python) |
+| **List** | `list` | List all versions of items matching a prefix (Stream in Rust, AsyncIterator in Python) |
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
-| | `list_versions` | List all versions of a single item (Stream/AsyncIterator) |
-| | `list_versions_with_metadata` | List versions with full metadata (Rust only; use `fetch_metadata=True` in Python) |
+| | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
+| | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for latest or a specific version |
 | | `batch_delete` | Batch delete by names, specific versions, all versions, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |

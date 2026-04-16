@@ -84,7 +84,7 @@ pub enum ContentType {
         /// A MIME type string, e.g. `application/octet-stream`.
         mime_type: String,
     },
-    /// Sentinel variant used in `list` / `list_versions` results to represent
+    /// Sentinel variant used in `list` / `get_history` results to represent
     /// a deletion marker.  Never stored in real metadata blobs.
     Deleted,
 }

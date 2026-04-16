@@ -55,7 +55,7 @@ def _list_s3_keys(bucket: str, prefix: str) -> list[str]:
 
 async def test_orphaned_tombstones(store):
     """Create 5 orphaned tombstones in a row and verify:
-    1. liminal-ds list/list_versions work without error
+    1. liminal-ds list/get_history work without error
     2. The deleter can discover and clean them up
     """
     root = store.layers[0]
@@ -101,9 +101,9 @@ async def test_orphaned_tombstones(store):
     assert {m["name"] for m in all_items} == set(item_names)
     assert all(m["is_deleted"] for m in all_items)
 
-    # list_versions: each item shows only its tombstone
+    # get_history: each item shows only its tombstone
     for name in item_names:
-        versions = [v async for v in store.list_versions(name)]
+        versions = [v async for v in store.get_history(name, include_deleted=True)]
         assert len(versions) == 1
         assert versions[0]["is_deleted"]
 
@@ -119,4 +119,4 @@ async def test_orphaned_tombstones(store):
     assert _list_s3_keys(TEST_BUCKET, f"{prefix}/objects/orphan/") == []
     assert [item async for item in store.list(prefix="orphan", include_deleted=True)] == []
     for name in item_names:
-        assert [v async for v in store.list_versions(name)] == []
+        assert [v async for v in store.get_history(name, include_deleted=True)] == []

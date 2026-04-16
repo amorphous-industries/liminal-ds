@@ -197,11 +197,11 @@ print("✓ Last-writer-wins: overlay version returned")
 # %% [markdown]
 # ### Version history spans layers
 #
-# `list_versions` returns all versions of an item across all layers, sorted
+# `get_history` returns all versions of an item across all layers, sorted
 # by LDS timestamp.
 
 # %%
-config_versions = [v async for v in layered_store.list_versions("config")]
+config_versions = [v async for v in layered_store.get_history("config")]
 print(f"config versions: {len(config_versions)}")
 for v in config_versions:
     print(f"  version={v['version']}  is_deleted={v['is_deleted']}")
@@ -243,9 +243,9 @@ except KeyError:
     print("✓ get('dataset') raises KeyError — deletion marker wins")
 
 # %%
-# list_versions shows the deletion marker (it replaces the live version via dedup
+# get_history shows the deletion marker (it replaces the live version via dedup
 # because they share the same version timestamp and uuid)
-dataset_versions = [v async for v in layered_store.list_versions("dataset")]
+dataset_versions = [v async for v in layered_store.get_history("dataset", include_deleted=True)]
 print(f"\ndataset versions: {len(dataset_versions)}")
 for v in dataset_versions:
     print(f"  version={v['version']}  is_deleted={v['is_deleted']}")

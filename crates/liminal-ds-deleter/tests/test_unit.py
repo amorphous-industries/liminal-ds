@@ -49,7 +49,7 @@ def _lightweight(
     item_id: str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
     deleted: bool = False,
 ) -> dict:
-    """Lightweight dict (as returned by list/list_versions without fetch_metadata).
+    """Lightweight dict (as returned by list/get_history without fetch_metadata).
 
     The id is available from key parsing (objects/{name}.{version}.{id_hex}).
     """

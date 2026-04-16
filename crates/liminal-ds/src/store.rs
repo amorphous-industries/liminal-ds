@@ -60,7 +60,7 @@ pub struct BatchDeleteSpec<'a> {
     /// via a LIST on the `objects/` prefix for that version.
     pub versions: Vec<(&'a str, &'a LdsTimestamp, Option<Uuid>)>,
     /// Item names for which *every* live (non-deleted) version is deleted.
-    /// Internally enumerates versions via [`LiminalDS::list_versions`].
+    /// Internally enumerates versions via [`LiminalDS::get_history`].
     pub all_versions: Vec<&'a str>,
     /// Prefix strings — live items matching each prefix are discovered via
     /// [`LiminalDS::list`] and then deleted.
@@ -324,7 +324,7 @@ impl LiminalDS {
         };
 
         let t = Instant::now();
-        let stream = self.version_entry_stream(&name, &s3_prefix);
+        let stream = self.version_entry_stream(&name, &s3_prefix, true);
         futures_util::pin_mut!(stream);
 
         // For specific version: the stream should yield exactly one entry
@@ -496,7 +496,7 @@ impl LiminalDS {
     }
 
     /// Concurrency limit for metadata fetches in
-    /// `list_with_metadata` / `list_versions_with_metadata`.
+    /// `list_with_metadata` / `get_history_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
     /// Uninstrumented core of [`list`] — builds the merged, deduped stream
@@ -528,13 +528,16 @@ impl LiminalDS {
         Box::pin(adjacency_dedup(merged, include_deleted))
     }
 
-    /// Returns a stream of `(ListEntry, layer_idx)` pairs, globally sorted by
-    /// `(name, version)`, with cross-layer dedup (highest `layer_idx` wins)
-    /// and same-layer dedup (deletion markers win).
+    /// Returns a stream of every `(name, version)` pair matching the prefix,
+    /// globally sorted by `(name, version)`, with cross-layer dedup (highest
+    /// `layer_idx` wins) and same-layer dedup (deletion markers win).
+    ///
+    /// **All versions** of each item are included — callers that want only the
+    /// latest version per item must reduce client-side.
     ///
     /// Memory usage is O(k) where k is the number of layers.
     ///
-    /// Unlike [`list_versions`], this method returns the stream
+    /// Unlike [`get_history`], this method returns the stream
     /// directly (no `Result` wrapper) because construction cannot fail —
     /// there is no URI validation step.
     pub fn list(
@@ -578,11 +581,12 @@ impl LiminalDS {
         instrumented_list_stream(inner, span, "list_with_metadata")
     }
 
-    /// Uninstrumented core of [`list_versions`] — resolves the name, builds
+    /// Uninstrumented core of [`get_history`] — resolves the name, builds
     /// the merged/deduped stream, but does not wrap it in a tracing guard.
-    fn list_versions_raw(
+    fn get_history_raw(
         &self,
         name: &str,
+        include_deleted: bool,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
@@ -594,7 +598,7 @@ impl LiminalDS {
             });
         }
         let prefix = objects_prefix(&resolved_name);
-        Ok(self.version_entry_stream(&resolved_name, &prefix))
+        Ok(self.version_entry_stream(&resolved_name, &prefix, include_deleted))
     }
 
     /// Build a merged, deduped stream of `(ListEntry, layer_idx)` pairs from
@@ -607,11 +611,12 @@ impl LiminalDS {
     /// - `objects/{name}.{version}.` — a single version across layers
     ///
     /// The returned stream is sorted by version (oldest first) with cross-layer
-    /// LWW dedup applied.  Deletion markers are always included.
+    /// LWW dedup applied.
     fn version_entry_stream(
         &self,
         name: &str,
         s3_prefix: &str,
+        include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
         let name = name.to_string();
         let s3_prefix = s3_prefix.to_string();
@@ -642,44 +647,51 @@ impl LiminalDS {
             .collect();
 
         let merged = kway_merge(layer_streams);
-        // Always include deletions so callers can detect deleted items.
-        let deduped = adjacency_dedup(merged, true);
+        let deduped = adjacency_dedup(merged, include_deleted);
         Box::pin(deduped)
     }
 
     /// Returns a stream of `(ListEntry, layer_idx)` pairs for all versions
     /// of a single item, sorted by version (oldest first), with cross-layer
-    /// dedup applied. Deletion markers are always included.
-    pub fn list_versions(
+    /// dedup applied.
+    ///
+    /// By default, deletion markers are excluded. Pass `include_deleted = true`
+    /// to include them.
+    pub fn get_history(
         &self,
         name: &str,
+        include_deleted: bool,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let raw = self.list_versions_raw(name)?;
-        let span = tracing::debug_span!("list_versions", %name);
-        debug!(parent: &span, "list_versions stream created");
-        Ok(instrumented_list_stream(raw, span, "list_versions"))
+        let raw = self.get_history_raw(name, include_deleted)?;
+        let span = tracing::debug_span!("get_history", %name, include_deleted);
+        debug!(parent: &span, "get_history stream created");
+        Ok(instrumented_list_stream(raw, span, "get_history"))
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs for all
     /// versions of a single item, sorted by version (oldest first), with
     /// cross-layer dedup applied.
     ///
+    /// By default, deletion markers are excluded. Pass `include_deleted = true`
+    /// to include them.
+    ///
     /// Metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
     /// `buffer_unordered`) to preserve sort order.
-    pub fn list_versions_with_metadata(
+    pub fn get_history_with_metadata(
         &self,
         name: &str,
+        include_deleted: bool,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<(SystemMetadata, usize), LiminalDsError>> + Send + '_>>,
         LiminalDsError,
     > {
-        let entry_stream = self.list_versions_raw(name)?;
-        let span = tracing::debug_span!("list_versions_with_metadata", %name);
-        debug!(parent: &span, "list_versions_with_metadata stream created");
+        let entry_stream = self.get_history_raw(name, include_deleted)?;
+        let span = tracing::debug_span!("get_history_with_metadata", %name, include_deleted);
+        debug!(parent: &span, "get_history_with_metadata stream created");
         let store = self.clone();
         let inner = Box::pin(
             entry_stream
@@ -693,7 +705,7 @@ impl LiminalDS {
                 })
                 .buffered(Self::LIST_METADATA_CONCURRENCY),
         );
-        Ok(instrumented_list_stream(inner, span, "list_versions_with_metadata"))
+        Ok(instrumented_list_stream(inner, span, "get_history_with_metadata"))
     }
 
     /// Write an Arrow RecordBatch as a new version of `name`.
@@ -758,7 +770,7 @@ impl LiminalDS {
         name: &str,
     ) -> Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError> {
         let prefix = objects_prefix(name);
-        let stream = self.version_entry_stream(name, &prefix);
+        let stream = self.version_entry_stream(name, &prefix, true);
         futures_util::pin_mut!(stream);
         let mut last: Option<(ListEntry, usize)> = None;
         while let Some(result) = stream.next().await {
@@ -849,7 +861,7 @@ impl LiminalDS {
             Some(v) => {
                 // Specific version: narrow the S3 prefix and take the first entry.
                 let s3_prefix = format!("objects/{name}.{v}.");
-                let stream = self.version_entry_stream(&name, &s3_prefix);
+                let stream = self.version_entry_stream(&name, &s3_prefix, true);
                 futures_util::pin_mut!(stream);
                 match stream.next().await {
                     Some(result) => {
@@ -878,7 +890,7 @@ impl LiminalDS {
     ///   (no latest-version scan). Multiple versions of the same item are
     ///   supported.
     /// - **`all_versions`** — every live (non-deleted) version of each name
-    ///   is enumerated via [`list_versions`] and deleted.
+    ///   is enumerated via [`get_history`] and deleted.
     /// - **`prefixes`** — live items matching each prefix are discovered via
     ///   [`list`] and deleted.
     ///
@@ -964,7 +976,7 @@ impl LiminalDS {
                 Ok(c) => c,
                 Err(e) => { result.errors.push((raw, e)); continue; }
             };
-            let stream = match self.list_versions(&canonical) {
+            let stream = match self.get_history(&canonical, true) {
                 Ok(s) => s,
                 Err(e) => { result.errors.push((canonical, e)); continue; }
             };
@@ -1014,7 +1026,7 @@ impl LiminalDS {
                         let store = store.clone();
                         async move {
                             let s3_prefix = format!("objects/{canonical}.{version}.");
-                            let stream = store.version_entry_stream(&canonical, &s3_prefix);
+                            let stream = store.version_entry_stream(&canonical, &s3_prefix, true);
                             futures_util::pin_mut!(stream);
                             let res = match stream.next().await {
                                 Some(Ok((entry, _))) => Ok(Some(entry.id)),
@@ -1474,6 +1486,11 @@ fn kway_merge<'a>(
 
 /// Adjacency-based dedup over a globally sorted stream of `(ListEntry, layer_idx)`.
 ///
+/// This deduplicates cross-layer duplicates of the same `(name, version)` pair
+/// — it does **not** collapse multiple versions of the same item down to the
+/// latest.  Both `list` and `get_history` yield every `(name, version)` pair;
+/// this function only resolves which *layer's copy* of a given pair wins.
+///
 /// Since the input is sorted by `(name, version)`, entries sharing the same
 /// key are adjacent. For each group:
 /// - Highest `layer_idx` wins across layers.
@@ -1723,9 +1740,9 @@ async fn resolve_seed(
 ///   versioned URI and `version` is also provided, returns
 ///   `ConflictingVersion`.
 /// - `depth` — max hops to follow. `None` = full ancestry. `Some(0)` = seed only.
-/// - `check_fresh` — when `true`, calls `list_versions` per unique item to
+/// - `check_fresh` — when `true`, calls `get_history` per unique item to
 ///   populate `latest_version`. **Warning:** this incurs one extra S3
-///   `list_versions` call per unique item in the graph.
+///   `get_history` call per unique item in the graph.
 /// - `concurrency` — cap on in-flight S3 operations per store. Defaults to 64.
 ///   Must be >= 1.
 ///
@@ -1960,7 +1977,7 @@ pub async fn get_lineage(
             .map(|((si, name), node_uris)| {
                 let store = stores[si].clone();
                 async move {
-                    let versions: Result<Vec<_>, _> = match store.list_versions(&name) {
+                    let versions: Result<Vec<_>, _> = match store.get_history(&name, true) {
                         Ok(stream) => stream.try_collect().await,
                         Err(e) => Err(e),
                     };

@@ -48,7 +48,7 @@ async fn test_delete_makes_item_not_found() {
 
 #[tokio::test]
 #[ignore]
-async fn test_delete_appears_in_list_versions() {
+async fn test_delete_appears_in_get_history() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -65,11 +65,11 @@ async fn test_delete_appears_in_list_versions() {
     store.delete("sensor", None).await.expect("delete should succeed");
 
     let versions: Vec<_> = store
-        .list_versions("sensor")
-        .expect("list_versions stream")
+        .get_history("sensor", true)
+        .expect("get_history stream")
         .try_collect()
         .await
-        .expect("list_versions should succeed");
+        .expect("get_history should succeed");
 
     // The deletion marker reuses the same (version, uuid) as the live version,
     // so dedup collapses them into one entry — the deletion marker wins.
@@ -486,15 +486,15 @@ async fn test_batch_delete_versions_multiple_same_item() {
     // Both deletions target the same name, so "multi/item" appears twice.
     assert_eq!(result.deleted.len(), 2);
 
-    // Confirm exactly which versions have deletion markers via list_versions.
+    // Confirm exactly which versions have deletion markers via get_history.
     // Dedup collapses each (name, version) to one entry — deletion markers
     // replace the live entry for the same version.
     let all = store
-        .list_versions("multi/item")
-        .expect("list_versions stream")
+        .get_history("multi/item", true)
+        .expect("get_history stream")
         .try_collect::<Vec<_>>()
         .await
-        .expect("list_versions should succeed");
+        .expect("get_history should succeed");
     assert_eq!(all.len(), 3, "3 versions (2 deleted, 1 live) after dedup");
     let deleted_versions: Vec<_> = all.iter().filter(|(e, _)| e.is_deleted).map(|(e, _)| &e.version).collect();
     assert_eq!(deleted_versions.len(), 2);
@@ -547,9 +547,9 @@ async fn test_batch_delete_all_versions() {
     // All three versions should be deleted.
     assert_eq!(result.deleted.len(), 3);
 
-    // list_versions should show all as deleted.
+    // get_history should show all as deleted.
     let entries: Vec<_> = store
-        .list_versions("av/item")
+        .get_history("av/item", true)
         .unwrap()
         .try_collect()
         .await
