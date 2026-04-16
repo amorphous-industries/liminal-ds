@@ -94,6 +94,23 @@ def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> No
     emit_table(items, present)
 
 
+def emit_item_line(item: dict[str, Any], *, long: bool) -> None:
+    """Print a single item to stdout (streaming-friendly, no alignment)."""
+    name = item.get("name", "")
+    version = item.get("version", "")
+    if long:
+        size = item.get("size", "")
+        ct = item.get("content_type", "")
+        if isinstance(ct, dict):
+            ct = ct.get("type", "")
+        written = item.get("written_at", "")
+        if isinstance(written, datetime.datetime):
+            written = written.isoformat()
+        click.echo(f"{name}\t{version}\t{size}\t{ct}\t{written}")
+    else:
+        click.echo(f"{name}\t{version}")
+
+
 def emit_hard_delete_result(result: Any, json_output: bool) -> None:
     """Display a HardDeleteResult."""
     if json_output:

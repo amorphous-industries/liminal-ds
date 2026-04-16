@@ -10,6 +10,7 @@ import click
 
 from liminal_ds_cli._output import (
     emit_hard_delete_result,
+    emit_item_line,
     emit_items,
     emit_json,
     emit_metadata,
@@ -79,50 +80,80 @@ def ls(
         # Fast path: use server-side delimiter listing. This intentionally
         # omits the version column for leaf items (similar to `aws s3 ls`
         # behavior) since list_prefixes returns only names, not versions.
-        entries: list[str] = _run(lambda: store.list_prefixes(prefix=prefix))
-        dirs = [e for e in entries if e.endswith("/")]
-        leaves = [e for e in entries if not e.endswith("/")]
-        # Apply limit after grouping, with directories shown first (matching
-        # _emit_hierarchy behaviour).
-        if limit is not None:
-            if len(dirs) >= limit:
-                dirs = dirs[:limit]
-                leaves = []
+
+        async def _stream_prefixes() -> None:
+            if json_output:
+                # JSON needs the full list before emitting.
+                entries: list[str] = []
+                async for entry in store.list_prefixes(prefix=prefix):
+                    entries.append(entry)
+                dirs = [e for e in entries if e.endswith("/")]
+                leaves = [e for e in entries if not e.endswith("/")]
+                if limit is not None:
+                    if len(dirs) >= limit:
+                        dirs = dirs[:limit]
+                        leaves = []
+                    else:
+                        leaves = leaves[: limit - len(dirs)]
+                json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
+                json_entries.extend({"name": leaf} for leaf in leaves)
+                emit_json(json_entries)
             else:
-                leaves = leaves[: limit - len(dirs)]
-        if json_output:
-            json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
-            json_entries.extend({"name": leaf} for leaf in leaves)
-            emit_json(json_entries)
-        else:
-            for e in dirs + leaves:
-                click.echo(e)
+                count = 0
+                async for entry in store.list_prefixes(prefix=prefix):
+                    if limit is not None and count >= limit:
+                        break
+                    click.echo(entry)
+                    count += 1
+
+        _run(_stream_prefixes())
         return
+
+    if recursive or versions_name is not None:
+        # Streaming path: print each item as it arrives.
+
+        async def _stream_items() -> None:
+            if versions_name is not None:
+                aiter = store.get_history(
+                    versions_name,
+                    fetch_metadata=long,
+                    include_deleted=all_,
+                )
+            else:
+                aiter = store.list(
+                    prefix=prefix, include_deleted=all_, fetch_metadata=long,
+                )
+
+            if json_output:
+                items: list[dict[str, Any]] = []
+                async for entry in aiter:
+                    items.append(entry)
+                    if limit and len(items) >= limit:
+                        break
+                emit_json(items)
+            else:
+                count = 0
+                async for entry in aiter:
+                    emit_item_line(entry, long=long)
+                    count += 1
+                    if limit and count >= limit:
+                        break
+
+        _run(_stream_items())
+        return
+
+    # Non-recursive with -l or -a: collect for hierarchy grouping.
 
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        if versions_name is not None:
-            async for entry in store.get_history(
-                versions_name,
-                fetch_metadata=long,
-                include_deleted=all_,
-            ):
-                items.append(entry)
-                if limit and len(items) >= limit:
-                    break
-        else:
-            async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):
-                items.append(entry)
-                if limit and len(items) >= limit:
-                    break
+        async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):
+            items.append(entry)
+            if limit and len(items) >= limit:
+                break
         return items
 
     items = _run(_ls())
-
-    if recursive or versions_name is not None:
-        emit_items(items, long=long, json_output=json_output)
-    else:
-        _emit_hierarchy(items, prefix, long=long, json_output=json_output, limit=limit)
+    _emit_hierarchy(items, prefix, long=long, json_output=json_output, limit=limit)
 
 
 def _emit_hierarchy(
