@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
-    LiminalDS, LiminalDsError, SystemMetadata, json_codec,
+    LiminalDS, LiminalDsError, PrefixEntry, SystemMetadata, json_codec,
     uri::resolve_read_target,
 };
 
@@ -195,6 +195,51 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
     let uri = LdsUri::absolute(layer, &entry.name, &entry.version);
     dict.set_item("uri", uri.to_string())?;
     Ok(dict.into_any().unbind())
+}
+
+/// Convert a `PrefixEntry` to a Python dict.
+///
+/// Directories yield `{"type": "directory", "name": "foo/"}`.
+/// Leaves yield a full metadata dict with `"type": "leaf"`.
+fn prefix_entry_to_dict(py: Python<'_>, entry: PrefixEntry) -> PyResult<Py<PyAny>> {
+    match entry {
+        PrefixEntry::Directory(name) => {
+            let dict = PyDict::new(py);
+            dict.set_item("type", "directory")?;
+            dict.set_item("name", &name)?;
+            Ok(dict.into_any().unbind())
+        }
+        PrefixEntry::Leaf(meta) => {
+            let dict = PyDict::new(py);
+            dict.set_item("type", "leaf")?;
+            dict.set_item("metadata_version", meta.metadata_version)?;
+            dict.set_item("id", meta.id.to_string())?;
+            dict.set_item("name", &meta.name)?;
+            dict.set_item("version", meta.version.to_string())?;
+            dict.set_item("size", meta.size)?;
+            let ct_dict = content_type_to_py(py, &meta.content_type)?;
+            dict.set_item("content_type", ct_dict)?;
+            let utc = get_utc_tzinfo(py)?;
+            let dt = meta.written_at;
+            let py_dt = PyDateTime::new(
+                py,
+                dt.year(),
+                dt.month() as u8,
+                dt.day() as u8,
+                dt.hour() as u8,
+                dt.minute() as u8,
+                dt.second() as u8,
+                dt.timestamp_subsec_micros(),
+                Some(&utc),
+            )?;
+            dict.set_item("written_at", py_dt)?;
+            let user_meta = json_to_py(py, &meta.user_metadata)?;
+            dict.set_item("user_metadata", user_meta)?;
+            let is_deleted = matches!(meta.content_type, ContentType::Deleted);
+            dict.set_item("is_deleted", is_deleted)?;
+            Ok(dict.into_any().unbind())
+        }
+    }
 }
 
 /// Return the write layer (last layer), or error if no layers configured.
@@ -1519,76 +1564,83 @@ impl PyLiminalDS {
         })
     }
 
-    /// List items, optionally filtered by `prefix`.
+    /// List items, optionally filtered by ``prefix``.
     ///
     /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
     /// (default), yields lightweight dicts with keys ``id``, ``name``,
     /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
     /// metadata dicts.
     ///
+    /// When ``delimiter`` is ``True``, uses S3's ``Delimiter`` parameter
+    /// for server-side grouping.  Directory prefixes are yielded as
+    /// ``{"type": "directory", "name": "..."}`` dicts after all leaf
+    /// entries.  Leaf entries are yielded in the same format as without
+    /// ``delimiter``.
+    ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
-    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false))]
+    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false, delimiter=false))]
     fn list(
         &self,
         prefix: Option<String>,
         include_deleted: bool,
         fetch_metadata: bool,
+        delimiter: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            if fetch_metadata {
+            if delimiter {
+                if fetch_metadata {
+                    let stream =
+                        inner.list_prefixes_with_metadata(prefix.as_deref(), include_deleted);
+                    futures_util::pin_mut!(stream);
+                    loop {
+                        tokio::select! {
+                            item = stream.next() => {
+                                match item {
+                                    None => break,
+                                    Some(result) => {
+                                        let py_result = match result {
+                                            Err(e) => Err(map_err(e)),
+                                            Ok(entry) => Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                                prefix_entry_to_dict(py, entry)
+                                            }),
+                                        };
+                                        if tx.send(py_result).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ = tx.closed() => break,
+                        }
+                    }
+                } else {
+                    let (dir_set, stream) =
+                        inner.list_prefixes(prefix.as_deref(), include_deleted);
+                    drain_stream!(stream, tx, inner, list_entry_to_dict);
+                    // Yield collected directory prefixes after leaves.
+                    let dirs: Vec<String> = dir_set.lock().unwrap().drain().collect();
+                    for dir in dirs {
+                        let py_result = Python::attach(|py| -> PyResult<Py<PyAny>> {
+                            let dict = PyDict::new(py);
+                            dict.set_item("type", "directory")?;
+                            dict.set_item("name", &dir)?;
+                            Ok(dict.into_any().unbind())
+                        });
+                        if tx.send(py_result).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            } else if fetch_metadata {
                 let stream = inner.list_with_metadata(prefix.as_deref(), include_deleted);
                 drain_stream!(stream, tx, inner, metadata_to_dict);
             } else {
                 let stream = inner.list(prefix.as_deref(), include_deleted);
                 drain_stream!(stream, tx, inner, list_entry_to_dict);
-            }
-        });
-
-        Ok(PyListIter {
-            rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            _handle: handle,
-        })
-    }
-
-    /// List prefixes and leaf item names at a single hierarchy level.
-    ///
-    /// Uses S3's ``Delimiter`` parameter for server-side grouping,
-    /// avoiding enumeration of all objects under the prefix.
-    ///
-    /// Returns an async iterator of strings: directory prefixes end with
-    /// ``/``, leaf item names do not.
-    #[pyo3(signature = (prefix=None))]
-    fn list_prefixes(&self, prefix: Option<String>) -> PyResult<PyListIter> {
-        let inner = self.inner.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-
-        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            let stream = inner.list_prefixes(prefix.as_deref());
-            futures_util::pin_mut!(stream);
-            loop {
-                tokio::select! {
-                    item = stream.next() => {
-                        match item {
-                            None => break,
-                            Some(result) => {
-                                let py_result = match result {
-                                    Err(e) => Err(map_err(e)),
-                                    Ok(s) => Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                        Ok(s.into_pyobject(py)?.into_any().unbind())
-                                    }),
-                                };
-                                if tx.send(py_result).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ = tx.closed() => break,
-                }
             }
         });
 

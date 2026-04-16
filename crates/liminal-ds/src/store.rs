@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -21,6 +21,7 @@ use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
+    PrefixEntry,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri};
@@ -460,6 +461,93 @@ impl LiminalDS {
         })
     }
 
+    /// Like [`list_objects_prefix`] but with `Delimiter="/"` for
+    /// hierarchical listing. Yields leaf `(ListEntry, layer_idx)` from
+    /// `Contents` and inserts directory prefixes from `CommonPrefixes`
+    /// into `dir_sink`.
+    fn list_objects_delimiter(
+        &self,
+        layer: &Layer,
+        prefix: &str,
+        layer_idx: usize,
+        dir_sink: Arc<Mutex<HashSet<String>>>,
+    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+        let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
+            Some(bp) => bp,
+            None => return Box::pin(stream::empty()),
+        };
+        let bucket = bucket_ref.to_string();
+        let key_prefix = key_prefix_ref.to_string();
+        let full_prefix = layer.full_key(prefix);
+        let key_prefix_slash = format!("{key_prefix}/");
+
+        Box::pin(stream! {
+            let mut continuation_token: Option<String> = None;
+            let mut total_keys: usize = 0;
+            debug!(%bucket, %full_prefix, "list_objects_delimiter started");
+            loop {
+                let mut req = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&bucket)
+                    .prefix(&full_prefix)
+                    .delimiter("/");
+                if let Some(ref token) = continuation_token {
+                    req = req.continuation_token(token);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
+                        LiminalDsError::S3(e.to_string())
+                    })?;
+
+                // Directory prefixes — insert into shared set.
+                for cp in resp.common_prefixes() {
+                    if let Some(p) = cp.prefix() {
+                        let rel = if key_prefix.is_empty() {
+                            p.to_string()
+                        } else {
+                            p.strip_prefix(&key_prefix_slash)
+                                .unwrap_or(p)
+                                .to_string()
+                        };
+                        if let Some(item_prefix) = rel.strip_prefix("objects/") {
+                            if !item_prefix.is_empty() {
+                                dir_sink.lock().unwrap().insert(item_prefix.to_string());
+                            }
+                        }
+                    }
+                }
+
+                // Leaf objects.
+                for obj in resp.contents() {
+                    if let Some(key) = obj.key() {
+                        let rel = if key_prefix.is_empty() {
+                            key.to_string()
+                        } else {
+                            key.strip_prefix(&key_prefix_slash)
+                                .unwrap_or(key)
+                                .to_string()
+                        };
+                        if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                            total_keys += 1;
+                            yield Ok((ListEntry::from(parsed), layer_idx));
+                        }
+                    }
+                }
+
+                if resp.is_truncated().unwrap_or(false) {
+                    continuation_token = resp.next_continuation_token().map(|s| s.to_string());
+                } else {
+                    break;
+                }
+            }
+            debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_delimiter completed");
+        })
+    }
+
     /// Fetches the full [`SystemMetadata`] for a [`ListEntry`].
     ///
     /// For live entries, fetches the metadata blob from `metadata/{id}`.
@@ -499,33 +587,61 @@ impl LiminalDS {
     /// `list_with_metadata` / `get_history_with_metadata`.
     const LIST_METADATA_CONCURRENCY: usize = 64;
 
-    /// Uninstrumented core of [`list`] — builds the merged, deduped stream
-    /// without wrapping it in a tracing guard.  Called by both `list` (which
-    /// adds its own span) and `list_with_metadata` (which instruments at
-    /// the outer level only).
-    fn list_raw(
+    /// Unified listing core. When `delimiter` is false, behaves like the
+    /// old `list_raw` — flat enumeration of all `(name, version)` pairs.
+    /// When `delimiter` is true, uses S3's `Delimiter="/"` for
+    /// hierarchical listing and collects directory prefixes into a
+    /// shared set.
+    ///
+    /// Pipeline is identical for both modes:
+    /// `per-layer streams → kway_merge → adjacency_dedup`
+    fn list_core(
         &self,
         prefix: Option<&str>,
+        delimiter: bool,
         include_deleted: bool,
-    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+    ) -> (
+        Option<Arc<Mutex<HashSet<String>>>>,
+        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
+    ) {
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
-        let layer_streams: Vec<_> = self
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                let s = self.list_objects_prefix(layer, &s3_prefix);
-                Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
-                    as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
-            })
-            .collect();
-
-        let merged = kway_merge(layer_streams);
-        Box::pin(adjacency_dedup(merged, include_deleted))
+        if delimiter {
+            let dir_set = Arc::new(Mutex::new(HashSet::new()));
+            let layer_streams: Vec<_> = self
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(layer_idx, layer)| {
+                    self.list_objects_delimiter(
+                        layer,
+                        &s3_prefix,
+                        layer_idx,
+                        Arc::clone(&dir_set),
+                    ) as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+                })
+                .collect();
+            let merged = kway_merge(layer_streams);
+            let deduped = Box::pin(adjacency_dedup(merged, include_deleted));
+            (Some(dir_set), deduped)
+        } else {
+            let layer_streams: Vec<_> = self
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(layer_idx, layer)| {
+                    let s = self.list_objects_prefix(layer, &s3_prefix);
+                    Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
+                        as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
+                })
+                .collect();
+            let merged = kway_merge(layer_streams);
+            let deduped = Box::pin(adjacency_dedup(merged, include_deleted));
+            (None, deduped)
+        }
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
@@ -547,164 +663,79 @@ impl LiminalDS {
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
         let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list stream created");
-        instrumented_list_stream(self.list_raw(prefix, include_deleted), span, "list")
+        let (_, stream) = self.list_core(prefix, false, include_deleted);
+        instrumented_list_stream(stream, span, "list")
     }
 
     /// Returns the first level of hierarchy under `prefix`, using S3's
     /// `Delimiter` parameter for server-side grouping.
     ///
-    /// Directory prefixes (item names containing `/` below the prefix) are
-    /// returned with a trailing `/`.  Leaf item names appear without a
-    /// trailing `/` and are deduplicated (only the unique name is returned,
-    /// not individual versions).
-    ///
-    /// Results are streamed, merged, and deduplicated across all layers.
-    /// Cross-layer deletion semantics are respected: if the highest layer
-    /// containing a name has only deletion markers for it, the name is
-    /// excluded from results.
-    ///
-    /// Layers are processed from highest (most authoritative) to lowest.
-    /// Directory prefixes are yielded as soon as they are discovered.
-    /// Leaf items are yielded via adjacency dedup: since S3 returns keys
-    /// in sorted order, all versions of the same name are adjacent, so
-    /// each leaf can be emitted as soon as a different name appears
-    /// (or the layer's pagination ends).
+    /// Returns a tuple of `(dir_set, entry_stream)`:
+    /// - `dir_set`: directory prefixes (ending with `/`) collected from
+    ///   all layers, deduplicated. Populated as the stream is consumed.
+    /// - `entry_stream`: leaf `(ListEntry, layer_idx)` pairs, globally
+    ///   sorted by `(name, version)`, with cross-layer dedup applied.
+    ///   All versions are included — callers that want only the latest
+    ///   version per item must reduce client-side.
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
-    ) -> Pin<Box<dyn Stream<Item = Result<String, LiminalDsError>> + Send + '_>> {
-        let s3_prefix = match prefix {
-            Some(p) if !p.is_empty() => format!("objects/{p}"),
-            _ => "objects/".to_string(),
-        };
-        let span = tracing::debug_span!("list_prefixes", prefix = ?prefix);
+        include_deleted: bool,
+    ) -> (
+        Arc<Mutex<HashSet<String>>>,
+        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
+    ) {
+        let span = tracing::debug_span!("list_prefixes", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_prefixes stream created");
+        let (dir_set, stream) = self.list_core(prefix, true, include_deleted);
+        let dir_set = dir_set.expect("list_core with delimiter=true always returns Some");
+        (dir_set, instrumented_list_stream(stream, span, "list_prefixes"))
+    }
 
+    /// Returns a stream of [`PrefixEntry`] items — directory prefixes and
+    /// leaf items with full [`SystemMetadata`].
+    ///
+    /// Leaf metadata fetches are pipelined with up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight. Directory prefixes are
+    /// yielded after all leaf entries have been streamed (since directories
+    /// are collected from S3 responses as a side-effect of pagination).
+    pub fn list_prefixes_with_metadata(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry, LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list_prefixes_with_metadata", prefix = ?prefix, include_deleted);
+        debug!(parent: &span, "list_prefixes_with_metadata stream created");
+
+        let (dir_set, entry_stream) = self.list_core(prefix, true, include_deleted);
+        let dir_set = dir_set.expect("list_core with delimiter=true always returns Some");
+        let store = self.clone();
         let inner = Box::pin(try_stream! {
-            // Track names already resolved by higher-priority layers.
-            let mut seen_dirs: HashSet<String> = HashSet::new();
-            let mut seen_leaves: HashSet<String> = HashSet::new();
-
-            // Process layers from highest (most authoritative) to lowest.
-            for (_layer_idx, layer) in self.layers.iter().enumerate().rev() {
-                let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
-                    Some(bp) => bp,
-                    None => continue,
-                };
-                let bucket = bucket_ref.to_string();
-                let key_prefix = key_prefix_ref.to_string();
-                let full_prefix = layer.full_key(&s3_prefix);
-                let key_prefix_slash = format!("{key_prefix}/");
-
-                // Adjacency-based leaf dedup: S3 returns keys sorted by
-                // (name, version), so all versions of the same leaf are
-                // adjacent across pages.  We accumulate the current leaf
-                // and emit it when we see a new name (or finish the layer).
-                let mut current_leaf: Option<(String, LdsTimestamp, bool)> = None;
-
-                let mut continuation_token: Option<String> = None;
-                loop {
-                    let mut req = self
-                        .client
-                        .list_objects_v2()
-                        .bucket(&bucket)
-                        .prefix(&full_prefix)
-                        .delimiter("/");
-                    if let Some(ref token) = continuation_token {
-                        req = req.continuation_token(token);
-                    }
-                    let resp = req.send().await.map_err(|e| {
-                        warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
-                        LiminalDsError::S3(e.to_string())
-                    })?;
-
-                    // Directory prefixes — yield immediately if new.
-                    for cp in resp.common_prefixes() {
-                        if let Some(p) = cp.prefix() {
-                            let rel = if key_prefix.is_empty() {
-                                p.to_string()
-                            } else {
-                                p.strip_prefix(&key_prefix_slash)
-                                    .unwrap_or(p)
-                                    .to_string()
-                            };
-                            if let Some(item_prefix) = rel.strip_prefix("objects/") {
-                                if !item_prefix.is_empty()
-                                    && seen_dirs.insert(item_prefix.to_string())
-                                {
-                                    yield item_prefix.to_string();
-                                }
-                            }
+            // Phase 1: stream leaf entries with pipelined metadata fetches.
+            let mut leaf_stream = std::pin::pin!(
+                entry_stream
+                    .map(move |result| {
+                        let store = store.clone();
+                        async move {
+                            let (entry, layer_idx) = result?;
+                            let metadata =
+                                store.fetch_metadata_for_entry(&entry, layer_idx).await?;
+                            Ok::<PrefixEntry, LiminalDsError>(PrefixEntry::Leaf(metadata))
                         }
-                    }
+                    })
+                    .buffered(Self::LIST_METADATA_CONCURRENCY)
+            );
+            while let Some(item) = leaf_stream.next().await {
+                yield item?;
+            }
 
-                    // Leaf objects — adjacency dedup across pages.
-                    for obj in resp.contents() {
-                        if let Some(key) = obj.key() {
-                            let rel = if key_prefix.is_empty() {
-                                key.to_string()
-                            } else {
-                                key.strip_prefix(&key_prefix_slash)
-                                    .unwrap_or(key)
-                                    .to_string()
-                            };
-                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                                let name = parsed.name().to_string();
-                                if seen_leaves.contains(&name) {
-                                    continue;
-                                }
-                                let version = *parsed.version();
-                                let is_deleted = parsed.is_deleted();
-
-                                if let Some((ref cur_name, _, _)) = current_leaf {
-                                    if *cur_name != name {
-                                        // New name — finalize the previous leaf.
-                                        let (prev_name, _, prev_deleted) =
-                                            current_leaf.take().unwrap();
-                                        seen_leaves.insert(prev_name.clone());
-                                        if !prev_deleted {
-                                            yield prev_name;
-                                        }
-                                    }
-                                }
-
-                                match current_leaf {
-                                    Some((_, ref mut v, ref mut d)) => {
-                                        // Same name — keep latest version.
-                                        if version > *v {
-                                            *v = version;
-                                            *d = is_deleted;
-                                        } else if version == *v {
-                                            *d = *d || is_deleted;
-                                        }
-                                    }
-                                    None => {
-                                        current_leaf = Some((name, version, is_deleted));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if resp.is_truncated().unwrap_or(false) {
-                        continuation_token =
-                            resp.next_continuation_token().map(|s| s.to_string());
-                    } else {
-                        break;
-                    }
-                }
-
-                // Finalize the last accumulated leaf for this layer.
-                if let Some((name, _, is_deleted)) = current_leaf.take() {
-                    seen_leaves.insert(name.clone());
-                    if !is_deleted {
-                        yield name;
-                    }
-                }
+            // Phase 2: yield collected directory prefixes.
+            let dirs: Vec<String> = dir_set.lock().unwrap().drain().collect();
+            for dir in dirs {
+                yield PrefixEntry::Directory(dir);
             }
         });
-
-        instrumented_list_stream(inner, span, "list_prefixes")
+        instrumented_list_stream(inner, span, "list_prefixes_with_metadata")
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
@@ -721,7 +752,7 @@ impl LiminalDS {
         let span = tracing::debug_span!("list_with_metadata", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_with_metadata stream created");
 
-        let entry_stream = self.list_raw(prefix, include_deleted);
+        let (_, entry_stream) = self.list_core(prefix, false, include_deleted);
         let store = self.clone();
         let inner = Box::pin(
             entry_stream

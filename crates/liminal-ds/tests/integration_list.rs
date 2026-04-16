@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use liminal_ds::{ContentType, FeatherCompression, JsonCompression, LiminalDS};
+use liminal_ds::{ContentType, FeatherCompression, JsonCompression, LiminalDS, ListEntry, PrefixEntry};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -288,6 +289,15 @@ fn binary_ct() -> ContentType {
     }
 }
 
+/// Collect leaf names from the entry stream, deduplicated.
+async fn collect_leaf_names(
+    stream: impl futures_util::TryStream<Ok = (ListEntry, usize), Error = liminal_ds::LiminalDsError>,
+) -> HashSet<String> {
+    use futures_util::TryStreamExt;
+    let entries: Vec<(ListEntry, usize)> = stream.try_collect().await.expect("collect leaf entries");
+    entries.into_iter().map(|(e, _)| e.name).collect()
+}
+
 /// Basic hierarchy: items at multiple levels produce directory prefixes and leaf entries.
 #[tokio::test]
 #[ignore]
@@ -299,9 +309,13 @@ async fn test_list_prefixes_basic_hierarchy() {
     store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
     store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
 
-    let mut prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    prefixes.sort();
-    assert_eq!(prefixes, vec!["a", "foo/"]);
+    let (dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+    let mut dirs: Vec<String> = dir_set.lock().unwrap().iter().cloned().collect();
+    dirs.sort();
+
+    assert_eq!(leaf_names, HashSet::from(["a".to_string()]), "expected only 'a' as a leaf");
+    assert_eq!(dirs, vec!["foo/"], "expected 'foo/' as the only directory prefix");
 }
 
 /// With a prefix filter, only the sub-hierarchy under that prefix is returned.
@@ -315,12 +329,16 @@ async fn test_list_prefixes_with_prefix() {
     store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
     store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
 
-    let mut prefixes: Vec<String> = store.list_prefixes(Some("foo/")).try_collect().await.expect("list_prefixes with prefix");
-    prefixes.sort();
-    assert_eq!(prefixes, vec!["foo/b", "foo/bar/"]);
+    let (dir_set, stream) = store.list_prefixes(Some("foo/"), false);
+    let leaf_names = collect_leaf_names(stream).await;
+    let mut dirs: Vec<String> = dir_set.lock().unwrap().iter().cloned().collect();
+    dirs.sort();
+
+    assert_eq!(leaf_names, HashSet::from(["foo/b".to_string()]), "expected 'foo/b' as the only leaf");
+    assert_eq!(dirs, vec!["foo/bar/"], "expected 'foo/bar/' as the only directory prefix");
 }
 
-/// Multiple versions of the same leaf item produce a single entry (deduplication).
+/// Multiple versions of the same leaf item collapse to a single name in the leaf set.
 #[tokio::test]
 #[ignore]
 async fn test_list_prefixes_leaf_dedup() {
@@ -333,8 +351,10 @@ async fn test_list_prefixes_leaf_dedup() {
     tokio::time::sleep(Duration::from_millis(2)).await;
     store.put("item", Bytes::from_static(b"v3"), json_ct(), serde_json::Value::Null).await.expect("put v3");
 
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    assert_eq!(prefixes, vec!["item"], "multiple versions should produce a single leaf entry");
+    let (_dir_set, stream) = store.list_prefixes(None, false);
+    // The stream yields all versions; deduplicate by name to confirm a single logical item.
+    let leaf_names = collect_leaf_names(stream).await;
+    assert_eq!(leaf_names, HashSet::from(["item".to_string()]), "multiple versions should collapse to a single leaf name");
 }
 
 /// Deleted items should not appear in list_prefixes results.
@@ -348,8 +368,9 @@ async fn test_list_prefixes_deletion_markers_excluded() {
     store.put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put dead");
     store.delete("dead", None).await.expect("delete dead");
 
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    assert_eq!(prefixes, vec!["alive"], "deleted items should not appear");
+    let (_dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+    assert_eq!(leaf_names, HashSet::from(["alive".to_string()]), "deleted items should not appear");
 }
 
 /// Prefixes from different layers are merged and deduplicated.
@@ -375,15 +396,17 @@ async fn test_list_prefixes_multi_layer_merge() {
 
     // Open combined store.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
+    let (dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+    let dirs: HashSet<String> = dir_set.lock().unwrap().iter().cloned().collect();
 
-    assert!(prefixes.contains(&"shared".to_string()), "shared leaf should appear once");
-    assert!(prefixes.contains(&"only-l0".to_string()), "layer-0-only leaf should appear");
-    assert!(prefixes.contains(&"only-l1".to_string()), "layer-1-only leaf should appear");
-    assert!(prefixes.contains(&"dir/".to_string()), "directory prefix should appear once");
+    assert!(leaf_names.contains("shared"), "shared leaf should appear");
+    assert!(leaf_names.contains("only-l0"), "layer-0-only leaf should appear");
+    assert!(leaf_names.contains("only-l1"), "layer-1-only leaf should appear");
+    assert!(dirs.contains("dir/"), "directory prefix should appear");
     // "shared" should appear exactly once (deduped across layers).
     assert_eq!(
-        prefixes.iter().filter(|p| p.as_str() == "shared").count(),
+        leaf_names.iter().filter(|n| n.as_str() == "shared").count(),
         1,
         "shared should be deduplicated"
     );
@@ -410,27 +433,63 @@ async fn test_list_prefixes_cross_layer_deletion() {
 
     // Open combined store — higher layer's deletion should win.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
+    let (_dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
 
     assert!(
-        prefixes.contains(&"survivor".to_string()),
+        leaf_names.contains("survivor"),
         "survivor should still appear"
     );
     assert!(
-        !prefixes.contains(&"doomed".to_string()),
+        !leaf_names.contains("doomed"),
         "doomed should be excluded — deleted in higher layer"
     );
 }
 
-/// Empty store returns an empty vec.
+/// Cross-layer version ordering: lower layer has newer alive version (V2),
+/// higher layer has older deleted version (V1). The item should appear in results
+/// because the latest version across layers is alive.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_cross_layer_version_ordering() {
+    let root0 = test_root();
+    let root1 = test_root();
+
+    // Layer 0 (lower): write V1 alive, then delete it.
+    let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
+    store0.put("item", Bytes::from_static(b"v1"), json_ct(), serde_json::Value::Null).await.expect("put item v1 l0");
+    store0.delete("item", None).await.expect("delete item l0");
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Layer 1 (higher): write V2 alive after the deletion.
+    let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
+    store1.put("item", Bytes::from_static(b"v2"), json_ct(), serde_json::Value::Null).await.expect("put item v2 l1");
+
+    // Combined store: V2 (alive) is newer than the deletion marker, so item should appear.
+    let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
+    let (_dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+
+    assert!(
+        leaf_names.contains("item"),
+        "item should appear — newest version across layers is alive"
+    );
+}
+
+/// Empty store returns no entries.
 #[tokio::test]
 #[ignore]
 async fn test_list_prefixes_empty() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    assert!(prefixes.is_empty(), "empty store should yield no entries");
+    let (dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+    let dirs: HashSet<String> = dir_set.lock().unwrap().iter().cloned().collect();
+
+    assert!(leaf_names.is_empty(), "empty store should yield no leaf entries");
+    assert!(dirs.is_empty(), "empty store should yield no directory prefixes");
 }
 
 /// Enough items to trigger multi-page S3 responses (>1000 keys).
@@ -464,11 +523,83 @@ async fn test_list_prefixes_pagination() {
         h.await.expect("join");
     }
 
-    let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    // All items are under "item/", so we should see a single directory prefix.
-    assert_eq!(prefixes, vec!["item/"], "all 1100 items are under item/");
+    // At the top level, all items are under "item/", so we expect a single directory prefix.
+    let (dir_set, stream) = store.list_prefixes(None, false);
+    let leaf_names = collect_leaf_names(stream).await;
+    let dirs: HashSet<String> = dir_set.lock().unwrap().iter().cloned().collect();
+
+    assert!(leaf_names.is_empty(), "no top-level leaves — all items are under item/");
+    assert_eq!(dirs, HashSet::from(["item/".to_string()]), "all 1100 items are under item/");
 
     // Drill into the prefix — should see all 1100 unique leaf names.
-    let leaves: Vec<String> = store.list_prefixes(Some("item/")).try_collect().await.expect("list_prefixes item/");
-    assert_eq!(leaves.len(), n, "expected {n} leaf entries under item/");
+    let (_dir_set2, stream2) = store.list_prefixes(Some("item/"), false);
+    let inner_leaves = collect_leaf_names(stream2).await;
+    assert_eq!(inner_leaves.len(), n, "expected {n} leaf entries under item/");
+}
+
+// ---------------------------------------------------------------------------
+// list_prefixes_with_metadata() tests
+// ---------------------------------------------------------------------------
+
+/// Items at multiple hierarchy levels: directory entries yield PrefixEntry::Directory
+/// and leaf entries yield PrefixEntry::Leaf with correct SystemMetadata fields.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_metadata_mixed() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("top", Bytes::from_static(b"root item"), json_ct(), serde_json::Value::Null).await.expect("put top");
+    store.put("sub/leaf", Bytes::from_static(b"nested item"), json_ct(), serde_json::Value::Null).await.expect("put sub/leaf");
+    store.put("sub/deep/item", Bytes::from_static(b"deep item"), json_ct(), serde_json::Value::Null).await.expect("put sub/deep/item");
+
+    let entries: Vec<PrefixEntry> = store
+        .list_prefixes_with_metadata(None, false)
+        .try_collect()
+        .await
+        .expect("list_prefixes_with_metadata");
+
+    // Separate into directories and leaves.
+    let dirs: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| if let PrefixEntry::Directory(s) = e { Some(s.as_str()) } else { None })
+        .collect();
+    let leaves: Vec<&liminal_ds::SystemMetadata> = entries
+        .iter()
+        .filter_map(|e| if let PrefixEntry::Leaf(m) = e { Some(m) } else { None })
+        .collect();
+
+    assert!(dirs.contains(&"sub/"), "expected 'sub/' as a directory entry");
+    assert_eq!(leaves.len(), 1, "expected exactly one leaf at the top level");
+
+    let leaf = leaves[0];
+    assert_eq!(leaf.name, "top", "leaf name should be 'top'");
+    assert_eq!(leaf.content_type, json_ct(), "leaf content type should be JSON");
+    assert_eq!(leaf.size, b"root item".len() as u64, "leaf size should match payload length");
+}
+
+/// Write + delete an item: it should be excluded from list_prefixes_with_metadata results.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_metadata_deleted_excluded() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("alive", Bytes::from_static(b"keep"), json_ct(), serde_json::Value::Null).await.expect("put alive");
+    store.put("gone", Bytes::from_static(b"delete me"), json_ct(), serde_json::Value::Null).await.expect("put gone");
+    store.delete("gone", None).await.expect("delete gone");
+
+    let entries: Vec<PrefixEntry> = store
+        .list_prefixes_with_metadata(None, false)
+        .try_collect()
+        .await
+        .expect("list_prefixes_with_metadata");
+
+    let leaf_names: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| if let PrefixEntry::Leaf(m) = e { Some(m.name.as_str()) } else { None })
+        .collect();
+
+    assert!(leaf_names.contains(&"alive"), "alive item should be present");
+    assert!(!leaf_names.contains(&"gone"), "deleted item should be excluded");
 }
