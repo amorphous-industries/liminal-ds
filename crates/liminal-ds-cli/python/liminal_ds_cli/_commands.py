@@ -77,22 +77,32 @@ def ls(
 
     # Choose the async source iterator.
     if versions_name is not None:
+
         def _source() -> Any:
             return store.get_history(versions_name, fetch_metadata=long, include_deleted=all_)
+
         hierarchical = False
     elif recursive:
+
         def _source() -> Any:
             return store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long)
+
         hierarchical = False
     else:
+
         def _source() -> Any:
             return store.list(
-                prefix=prefix, include_deleted=all_, fetch_metadata=long, hierarchical=True,
+                prefix=prefix,
+                include_deleted=all_,
+                fetch_metadata=long,
+                hierarchical=True,
             )
+
         hierarchical = True
 
     # JSON output must buffer the full result to emit a single array.
     if json_output:
+
         async def _collect() -> list[dict[str, Any]]:
             items: list[dict[str, Any]] = []
             async for entry in _source():
