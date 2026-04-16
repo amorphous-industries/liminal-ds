@@ -99,9 +99,9 @@ def _make_store(
 
     store.list_versions = MagicMock(side_effect=_list_versions)
 
-    async def _batch_delete(names=None, versioned_names=None, prefixes=None, concurrency=None):
+    async def _batch_delete(names=None, versions=None, all_versions=None, prefixes=None, concurrency=None):
         deleted = list(names or [])
-        deleted.extend(name for name, _version in (versioned_names or []))
+        deleted.extend(name for name, _version in (versions or []))
         return {"deleted": deleted, "errors": []}
 
     store.batch_delete = AsyncMock(side_effect=_batch_delete)
@@ -203,10 +203,10 @@ class TestHardDelete:
 
         assert len(result.items) == 2
         store.list.assert_called_once()
-        # Both items are live → batch_delete called with versioned_names
+        # Both items are live → batch_delete called with versions
         store.batch_delete.assert_called_once()
         call_kwargs = store.batch_delete.call_args
-        versioned = sorted(call_kwargs.kwargs["versioned_names"])
+        versioned = sorted(call_kwargs.kwargs["versions"])
         assert [name for name, _ in versioned] == ["sensors/humidity", "sensors/temp"]
         # Versions should be the ones from enumeration
         assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z")

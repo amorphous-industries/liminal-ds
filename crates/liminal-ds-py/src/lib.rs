@@ -1636,21 +1636,26 @@ impl PyLiminalDS {
         })
     }
 
-    /// Logically delete multiple items by name, versioned name, and/or prefix.
+    /// Logically delete multiple items according to a spec dict.
     ///
-    /// For each name, the latest version is resolved and a deletion marker
-    /// is written. For each ``(name, version)`` pair in *versioned_names*,
-    /// the specified version is targeted directly. For each prefix, live
-    /// items matching the prefix are discovered and then deleted.
+    /// - **names** — latest version of each is resolved and deleted.
+    /// - **versions** — each ``(name, version)`` pair is targeted directly.
+    ///   Multiple versions of the same item are supported.
+    /// - **all_versions** — every live (non-deleted) version of each name
+    ///   is enumerated and deleted.
+    /// - **prefixes** — live items matching each prefix are discovered and
+    ///   deleted.
+    /// - **concurrency** — max in-flight S3 writes (default 16).
     ///
     /// Returns a dict with ``deleted`` (list of names) and ``errors``
     /// (list of ``(name, message)`` pairs).
-    #[pyo3(signature = (names=vec![], versioned_names=vec![], prefixes=vec![], concurrency=None))]
+    #[pyo3(signature = (names=vec![], versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
         py: Python<'py>,
         names: Vec<String>,
-        versioned_names: Vec<(String, String)>,
+        versions: Vec<(String, String)>,
+        all_versions: Vec<String>,
         prefixes: Vec<String>,
         concurrency: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -1661,7 +1666,7 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
-        let versioned_ts: Vec<(String, LdsTimestamp)> = versioned_names
+        let versioned_ts: Vec<(String, LdsTimestamp)> = versions
             .into_iter()
             .map(|(name, version_str)| {
                 let ts = version_str
@@ -1677,11 +1682,18 @@ impl PyLiminalDS {
                 .iter()
                 .map(|(n, ts)| (n.as_str(), ts))
                 .collect();
+            let all_version_refs: Vec<&str> = all_versions.iter().map(|s| s.as_str()).collect();
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
 
-            let result = inner
-                .batch_delete(&name_refs, &versioned_refs, &prefix_refs, concurrency)
-                .await;
+            let spec = liminal_ds::BatchDeleteSpec {
+                names: name_refs,
+                versions: versioned_refs,
+                all_versions: all_version_refs,
+                prefixes: prefix_refs,
+                concurrency,
+            };
+
+            let result = inner.batch_delete(&spec).await;
 
             Python::attach(|py| {
                 let dict = PyDict::new(py);
