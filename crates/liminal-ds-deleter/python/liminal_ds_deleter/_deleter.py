@@ -202,6 +202,7 @@ async def _physical_delete(
     ``list_versions``.
     """
     # Synthesise deletion-marker entries for items deleted in phase 2.
+    # Mutates versions_by_name in-place (consumed below in all_versions_flat).
     for name in logically_deleted:
         versions = versions_by_name.get(name, [])
         if not versions:

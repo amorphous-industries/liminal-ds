@@ -960,32 +960,26 @@ impl LiminalDS {
         // -- all_versions ---------------------------------------------------
         for name_str in &spec.all_versions {
             let raw = name_str.to_string();
-            match validate_write_target(&raw, layer) {
-                Ok(canonical) => {
-                    match self.list_versions(&canonical) {
-                        Ok(stream) => {
-                            match stream.try_collect::<Vec<_>>().await {
-                                Ok(entries) => {
-                                    for (entry, _layer_idx) in entries {
-                                        if !entry.is_deleted {
-                                            targets
-                                                .entry((entry.name, entry.version))
-                                                .or_insert(entry.id);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    result.errors.push((canonical, e));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            result.errors.push((canonical, e));
+            let canonical = match validate_write_target(&raw, layer) {
+                Ok(c) => c,
+                Err(e) => { result.errors.push((raw, e)); continue; }
+            };
+            let stream = match self.list_versions(&canonical) {
+                Ok(s) => s,
+                Err(e) => { result.errors.push((canonical, e)); continue; }
+            };
+            match stream.try_collect::<Vec<_>>().await {
+                Ok(entries) => {
+                    for (entry, _layer_idx) in entries {
+                        if !entry.is_deleted {
+                            targets
+                                .entry((entry.name, entry.version))
+                                .or_insert(entry.id);
                         }
                     }
                 }
                 Err(e) => {
-                    result.errors.push((raw, e));
+                    result.errors.push((canonical, e));
                 }
             }
         }
