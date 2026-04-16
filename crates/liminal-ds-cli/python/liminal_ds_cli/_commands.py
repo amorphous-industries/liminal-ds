@@ -76,6 +76,9 @@ def ls(
         store = _default_store(ctx)
 
     if not recursive and not long and not all_ and versions_name is None:
+        # Fast path: use server-side delimiter listing. This intentionally
+        # omits the version column for leaf items (similar to `aws s3 ls`
+        # behavior) since list_prefixes returns only names, not versions.
         entries: list[str] = _run(store.list_prefixes(prefix=prefix))
         dirs = [e for e in entries if e.endswith("/")]
         leaves = [e for e in entries if not e.endswith("/")]

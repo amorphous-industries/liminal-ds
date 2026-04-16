@@ -559,6 +559,9 @@ impl LiminalDS {
     /// not individual versions).
     ///
     /// Results are sorted, merged, and deduplicated across all layers.
+    /// Cross-layer deletion semantics are respected: if the highest layer
+    /// containing a name has only deletion markers for it, the name is
+    /// excluded from results.
     #[instrument(level = "debug", skip(self), fields(prefix = ?prefix))]
     pub async fn list_prefixes(
         &self,
@@ -568,11 +571,18 @@ impl LiminalDS {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
-        let objects_offset = "objects/".len();
 
-        let mut entries: BTreeSet<String> = BTreeSet::new();
+        // Directory prefixes (from CommonPrefixes) are collected directly —
+        // they have no deletion semantics.
+        let mut dir_entries: BTreeSet<String> = BTreeSet::new();
 
-        for layer in &self.layers {
+        // For leaf items, track the highest layer index where each name
+        // appears, and whether that layer has a live (non-deleted) version.
+        // Key: item name, Value: (highest_layer_idx, has_live_in_that_layer).
+        let mut leaf_state: std::collections::BTreeMap<String, (usize, bool)> =
+            std::collections::BTreeMap::new();
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
                 Some(bp) => bp,
                 None => continue,
@@ -610,7 +620,7 @@ impl LiminalDS {
                         };
                         if let Some(item_prefix) = rel.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
-                                entries.insert(item_prefix.to_string());
+                                dir_entries.insert(item_prefix.to_string());
                             }
                         }
                     }
@@ -626,11 +636,18 @@ impl LiminalDS {
                                 .unwrap_or(key)
                                 .to_string()
                         };
-                        if rel.len() > objects_offset {
-                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                                if !parsed.is_deleted() {
-                                    entries.insert(parsed.name().to_string());
-                                }
+                        if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                            let name = parsed.name().to_string();
+                            let is_live = !parsed.is_deleted();
+                            let entry = leaf_state
+                                .entry(name)
+                                .or_insert((layer_idx, is_live));
+                            if layer_idx > entry.0 {
+                                // Higher layer supersedes — reset state.
+                                *entry = (layer_idx, is_live);
+                            } else if layer_idx == entry.0 && is_live {
+                                // Same layer, found a live version.
+                                entry.1 = true;
                             }
                         }
                     }
@@ -645,7 +662,15 @@ impl LiminalDS {
             }
         }
 
-        let result: Vec<String> = entries.into_iter().collect();
+        // Merge directory prefixes and live leaf names.
+        let mut result: Vec<String> = dir_entries.into_iter().collect();
+        result.extend(
+            leaf_state
+                .into_iter()
+                .filter(|(_, (_, has_live))| *has_live)
+                .map(|(name, _)| name),
+        );
+        result.sort();
         debug!(count = result.len(), "list_prefixes completed");
         Ok(result)
     }
