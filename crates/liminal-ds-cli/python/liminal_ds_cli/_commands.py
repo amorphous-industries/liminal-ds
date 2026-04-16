@@ -9,8 +9,8 @@ from typing import Any
 import click
 
 from liminal_ds_cli._output import (
+    StreamingTable,
     emit_hard_delete_result,
-    emit_items,
     emit_json,
     emit_metadata,
     warn_binary_tty,
@@ -75,115 +75,79 @@ def ls(
     else:
         store = _default_store(ctx)
 
-    if not recursive and not long and not all_ and versions_name is None:
-        # Fast path: use server-side delimiter listing. This intentionally
-        # omits the version column for leaf items (similar to `aws s3 ls`
-        # behavior) since list_prefixes returns only names, not versions.
-        entries: list[str] = _run(lambda: store.list_prefixes(prefix=prefix))
-        dirs = [e for e in entries if e.endswith("/")]
-        leaves = [e for e in entries if not e.endswith("/")]
-        # Apply limit after grouping, with directories shown first (matching
-        # _emit_hierarchy behaviour).
-        if limit is not None:
-            if len(dirs) >= limit:
-                dirs = dirs[:limit]
-                leaves = []
-            else:
-                leaves = leaves[: limit - len(dirs)]
-        if json_output:
-            json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
-            json_entries.extend({"name": leaf} for leaf in leaves)
-            emit_json(json_entries)
-        else:
-            for e in dirs + leaves:
-                click.echo(e)
-        return
+    # Choose the async source iterator.
+    if versions_name is not None:
 
-    async def _ls() -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        if versions_name is not None:
-            async for entry in store.get_history(
-                versions_name,
-                fetch_metadata=long,
-                include_deleted=all_,
-            ):
-                items.append(entry)
-                if limit and len(items) >= limit:
-                    break
-        else:
-            async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):
-                items.append(entry)
-                if limit and len(items) >= limit:
-                    break
-        return items
+        def _source() -> Any:
+            return store.get_history(versions_name, fetch_metadata=long, include_deleted=all_)
 
-    items = _run(_ls())
+        hierarchical = False
+    elif recursive:
 
-    if recursive or versions_name is not None:
-        emit_items(items, long=long, json_output=json_output)
+        def _source() -> Any:
+            return store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long)
+
+        hierarchical = False
     else:
-        _emit_hierarchy(items, prefix, long=long, json_output=json_output, limit=limit)
 
+        def _source() -> Any:
+            return store.list(
+                prefix=prefix,
+                include_deleted=all_,
+                fetch_metadata=long,
+                hierarchical=True,
+            )
 
-def _emit_hierarchy(
-    items: list[dict[str, Any]],
-    prefix: str | None,
-    *,
-    long: bool,
-    json_output: bool,
-    limit: int | None = None,
-) -> None:
-    """Group items into first-level entries and directory prefixes."""
-    # Normalize prefix so we can strip it from names.
-    strip = (prefix.rstrip("/") + "/") if prefix else ""
+        hierarchical = True
 
-    dirs: dict[str, None] = {}  # ordered set of directory prefixes
-    leaves: list[dict[str, Any]] = []
-
-    for item in items:
-        name = item.get("name", "")
-        if strip:
-            if name.startswith(strip):
-                relative = name[len(strip) :]
-            else:
-                # Exact match or doesn't fall under the prefix — treat as leaf.
-                leaves.append(item)
-                continue
-        else:
-            relative = name
-        slash = relative.find("/")
-        if slash == -1:
-            # Leaf item at this level.
-            leaves.append(item)
-        else:
-            # Directory prefix — take the first component.
-            dir_name = relative[: slash + 1]
-            full_dir = strip + dir_name
-            dirs[full_dir] = None
-
-    # Apply limit to the displayed entries (dirs + leaves combined).
-    dir_list = list(dirs)
-    if limit is not None:
-        total = len(dir_list) + len(leaves)
-        if total > limit:
-            # Directories are shown first; cap them, then cap remaining leaves.
-            if len(dir_list) >= limit:
-                dir_list = dir_list[:limit]
-                leaves = []
-            else:
-                leaves = leaves[: limit - len(dir_list)]
-
+    # JSON output must buffer the full result to emit a single array.
     if json_output:
-        entries: list[dict[str, Any]] = [{"name": d, "type": "prefix"} for d in dir_list]
-        entries.extend(item for item in leaves)
-        emit_json(entries)
+
+        async def _collect() -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
+            async for entry in _source():
+                if hierarchical and entry.get("type") == "directory":
+                    items.append({"name": entry["name"], "type": "prefix"})
+                else:
+                    items.append(entry)
+                if limit is not None and len(items) >= limit:
+                    break
+            return items
+
+        emit_json(_run(_collect()))
         return
 
-    # Print directories first, then leaf items.
-    for d in dir_list:
-        click.echo(d)
-    if leaves:
-        emit_items(leaves, long=long, json_output=False)
+    # Text output: stream to stdout as entries arrive.
+    names_only = not recursive and not long and not all_ and versions_name is None
+
+    async def _stream() -> None:
+        count = 0
+        table: StreamingTable | None = None
+        if not names_only:
+            columns = (
+                ["name", "version", "size", "content_type", "written_at"]
+                if long
+                else ["name", "version"]
+            )
+            table = StreamingTable(columns)
+
+        async for entry in _source():
+            if hierarchical and entry.get("type") == "directory":
+                if table is not None:
+                    table.flush()
+                click.echo(entry["name"])
+            elif table is not None:
+                table.add(entry)
+            else:
+                click.echo(entry["name"])
+            count += 1
+            if limit is not None and count >= limit:
+                break
+
+        if table is not None:
+            table.flush()
+
+    _run(_stream())
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 import datetime
 from collections.abc import AsyncIterator
-from typing import Any, Literal, TypedDict, overload
+from typing import Any, Literal, NotRequired, TypedDict, overload
 
 # ---------------------------------------------------------------------------
 # Shared type aliases
@@ -61,6 +61,21 @@ class ListEntryDict(TypedDict):
     is_deleted: bool
     id: str
     uri: str
+
+class PrefixEntryDict(TypedDict):
+    """Entry yielded by ``list(hierarchical=True)``.
+
+    Directory entries have ``type="directory"`` and ``name`` only.
+    Leaf entries have ``type="leaf"`` plus all :class:`ListEntryDict` fields
+    (or full metadata fields when ``fetch_metadata=True``).
+    """
+
+    type: str
+    name: str
+    version: NotRequired[str]
+    is_deleted: NotRequired[bool]
+    id: NotRequired[str]
+    uri: NotRequired[str]
 
 # ---------------------------------------------------------------------------
 # LdsUri
@@ -311,7 +326,9 @@ class LiminalDS:
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
+        *,
         fetch_metadata: Literal[False] = False,
+        hierarchical: Literal[False] = False,
     ) -> AsyncIterator[ListEntryDict]: ...
     @overload
     def list(
@@ -320,13 +337,27 @@ class LiminalDS:
         include_deleted: bool = False,
         *,
         fetch_metadata: Literal[True],
+        hierarchical: Literal[False] = False,
     ) -> AsyncIterator[MetadataDict]: ...
+    @overload
     def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
+        *,
         fetch_metadata: bool = False,
-    ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
+        hierarchical: Literal[True],
+    ) -> AsyncIterator[PrefixEntryDict]: ...
+    def list(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        *,
+        fetch_metadata: bool = False,
+        hierarchical: bool = False,
+    ) -> (
+        AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict] | AsyncIterator[PrefixEntryDict]
+    ):
         """List all versions of all items matching *prefix*.
 
         Every ``(name, version)`` pair is yielded — callers that want only the
@@ -341,22 +372,13 @@ class LiminalDS:
         ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
         ``is_deleted``).
 
+        When *hierarchical* is ``True``, uses S3's ``Delimiter`` parameter
+        for server-side grouping.  Directory prefixes are yielded as
+        ``{"type": "directory", "name": "..."}`` dicts.  Leaf entries include
+        a ``"type": "leaf"`` field in addition to the standard fields.
+
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
-        """
-        ...
-
-    def list_prefixes(
-        self,
-        prefix: str | None = None,
-    ) -> AsyncIterator[str]:
-        """List prefixes and leaf item names at a single hierarchy level.
-
-        Uses S3's ``Delimiter`` parameter for server-side grouping,
-        avoiding enumeration of all objects under the prefix.
-
-        Returns an async iterator of strings: directory prefixes end
-        with ``/``, leaf item names do not.
         """
         ...
 

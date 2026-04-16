@@ -49,6 +49,57 @@ def emit_table(rows: list[dict[str, Any]], columns: list[str]) -> None:
         click.echo(line)
 
 
+class StreamingTable:
+    """Aligned table that streams rows to stdout.
+
+    Buffers up to *page_size* rows to determine column widths from the
+    first page, then emits all subsequent rows immediately.
+    """
+
+    def __init__(self, columns: list[str], page_size: int = 64) -> None:
+        self.columns = columns
+        self._page_size = page_size
+        self._buffer: list[dict[str, str]] = []
+        self._widths: dict[str, int] = {col: len(col) for col in columns}
+        self._flushed = False
+
+    def _stringify(self, row: dict[str, Any]) -> dict[str, str]:
+        sr: dict[str, str] = {}
+        for col in self.columns:
+            val = row.get(col, "")
+            sr[col] = str(val) if val is not None else ""
+        return sr
+
+    def _emit_row(self, sr: dict[str, str]) -> None:
+        line = "  ".join(sr[col].ljust(self._widths[col]) for col in self.columns)
+        click.echo(line)
+
+    def add(self, row: dict[str, Any]) -> None:
+        """Add a row.  Flushes the first page once *page_size* is reached."""
+        sr = self._stringify(row)
+        if not self._flushed:
+            self._buffer.append(sr)
+            for col in self.columns:
+                self._widths[col] = max(self._widths[col], len(sr[col]))
+            if len(self._buffer) >= self._page_size:
+                self.flush()
+        else:
+            self._emit_row(sr)
+
+    def flush(self) -> None:
+        """Emit the header and any buffered rows.  Safe to call multiple times."""
+        if self._flushed:
+            return
+        self._flushed = True
+        if not self._buffer:
+            return
+        header = "  ".join(col.upper().ljust(self._widths[col]) for col in self.columns)
+        click.echo(header)
+        for sr in self._buffer:
+            self._emit_row(sr)
+        self._buffer.clear()
+
+
 def emit_metadata(meta: dict[str, Any], json_output: bool) -> None:
     """Display a single metadata dict."""
     if json_output:
@@ -73,25 +124,6 @@ def emit_metadata(meta: dict[str, Any], json_output: bool) -> None:
             elif isinstance(val, dict):
                 val = json.dumps(val, default=_serialize)
             click.echo(f"{key}: {val}")
-
-
-def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> None:
-    """Display a list of items from ls or versions."""
-    if json_output:
-        emit_json(items)
-        return
-
-    if not items:
-        return
-
-    if long:
-        columns = ["name", "version", "size", "content_type", "written_at"]
-    else:
-        columns = ["name", "version"]
-
-    # Filter columns to only those present in the data.
-    present = [c for c in columns if c in items[0]]
-    emit_table(items, present)
 
 
 def emit_hard_delete_result(result: Any, json_output: bool) -> None:
