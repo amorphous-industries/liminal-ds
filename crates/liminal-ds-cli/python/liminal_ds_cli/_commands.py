@@ -152,41 +152,39 @@ def ls(
 @click.option("--limit", type=int, default=None, help="Max versions to show.")
 @click.pass_context
 def history(ctx: click.Context, name: str, long: bool, all_: bool, limit: int | None) -> None:
-    """Show version history of an item."""
+    """Show version history of an item (newest first)."""
     json_output = ctx.obj["json_output"]
     store = _store_for(ctx, name)
 
     def _source() -> Any:
         return store.get_history(name, fetch_metadata=long, include_deleted=all_)
 
+    # get_history yields oldest-first; buffer and reverse for newest-first.
+    async def _collect_all() -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        async for entry in _source():
+            items.append(entry)
+        items.reverse()
+        if limit is not None:
+            items = items[:limit]
+        return items
+
     if json_output:
-
-        async def _collect() -> list[dict[str, Any]]:
-            items: list[dict[str, Any]] = []
-            async for entry in _source():
-                items.append(entry)
-                if limit is not None and len(items) >= limit:
-                    break
-            return items
-
-        emit_json(_run(_collect()))
+        emit_json(_run(_collect_all()))
         return
 
-    columns = (
-        ["name", "version", "size", "content_type", "written_at"] if long else ["name", "version"]
-    )
+    if long:
+        columns = ["name", "version", "size", "content_type", "written_at"]
+    else:
+        columns = ["name", "version"]
+    if all_:
+        columns.append("is_deleted")
+
+    items = _run(_collect_all())
     table = StreamingTable(columns)
-
-    async def _stream() -> None:
-        count = 0
-        async for entry in _source():
-            table.add(entry)
-            count += 1
-            if limit is not None and count >= limit:
-                break
-        table.flush()
-
-    _run(_stream())
+    for entry in items:
+        table.add(entry)
+    table.flush()
 
 
 # ---------------------------------------------------------------------------
