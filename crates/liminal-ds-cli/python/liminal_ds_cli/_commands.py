@@ -133,6 +133,8 @@ def ls(
 
         async for entry in _source():
             if hierarchical and entry.get("type") == "directory":
+                if table is not None:
+                    table.flush()
                 click.echo(entry["name"])
             elif table is not None:
                 table.add(entry)

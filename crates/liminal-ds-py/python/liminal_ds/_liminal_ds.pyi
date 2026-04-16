@@ -2,7 +2,7 @@
 
 import datetime
 from collections.abc import AsyncIterator
-from typing import Any, Literal, TypedDict, overload
+from typing import Any, Literal, NotRequired, TypedDict, overload
 
 # ---------------------------------------------------------------------------
 # Shared type aliases
@@ -62,7 +62,7 @@ class ListEntryDict(TypedDict):
     id: str
     uri: str
 
-class PrefixEntryDict(TypedDict, total=False):
+class PrefixEntryDict(TypedDict):
     """Entry yielded by ``list(hierarchical=True)``.
 
     Directory entries have ``type="directory"`` and ``name`` only.
@@ -72,10 +72,10 @@ class PrefixEntryDict(TypedDict, total=False):
 
     type: str
     name: str
-    version: str
-    is_deleted: bool
-    id: str
-    uri: str
+    version: NotRequired[str]
+    is_deleted: NotRequired[bool]
+    id: NotRequired[str]
+    uri: NotRequired[str]
 
 # ---------------------------------------------------------------------------
 # LdsUri
@@ -326,6 +326,7 @@ class LiminalDS:
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
+        *,
         fetch_metadata: Literal[False] = False,
         hierarchical: Literal[False] = False,
     ) -> AsyncIterator[ListEntryDict]: ...
@@ -343,14 +344,15 @@ class LiminalDS:
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
-        fetch_metadata: bool = False,
         *,
+        fetch_metadata: bool = False,
         hierarchical: Literal[True],
     ) -> AsyncIterator[PrefixEntryDict]: ...
     def list(
         self,
         prefix: str | None = None,
         include_deleted: bool = False,
+        *,
         fetch_metadata: bool = False,
         hierarchical: bool = False,
     ) -> (

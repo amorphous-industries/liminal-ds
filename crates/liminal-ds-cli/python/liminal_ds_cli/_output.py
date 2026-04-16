@@ -126,25 +126,6 @@ def emit_metadata(meta: dict[str, Any], json_output: bool) -> None:
             click.echo(f"{key}: {val}")
 
 
-def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> None:
-    """Display a list of items from ls or versions."""
-    if json_output:
-        emit_json(items)
-        return
-
-    if not items:
-        return
-
-    if long:
-        columns = ["name", "version", "size", "content_type", "written_at"]
-    else:
-        columns = ["name", "version"]
-
-    # Filter columns to only those present in the data.
-    present = [c for c in columns if c in items[0]]
-    emit_table(items, present)
-
-
 def emit_hard_delete_result(result: Any, json_output: bool) -> None:
     """Display a HardDeleteResult."""
     if json_output:
