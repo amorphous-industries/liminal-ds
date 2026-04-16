@@ -9,6 +9,8 @@ from typing import Any
 import click
 
 from liminal_ds_cli._output import (
+    StreamingTable,
+    _item_columns,
     emit_hard_delete_result,
     emit_items,
     emit_json,
@@ -99,29 +101,54 @@ def ls(
                 click.echo(e)
         return
 
-    async def _ls() -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        if versions_name is not None:
-            async for entry in store.get_history(
-                versions_name,
-                fetch_metadata=long,
-                include_deleted=all_,
-            ):
-                items.append(entry)
-                if limit and len(items) >= limit:
+    if recursive or versions_name is not None:
+        # Streaming path — size columns from first page, then print as we go.
+        async def _ls_stream() -> None:
+            if versions_name is not None:
+                aiter = store.get_history(
+                    versions_name,
+                    fetch_metadata=long,
+                    include_deleted=all_,
+                )
+            else:
+                aiter = store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long)
+
+            if json_output:
+                items: list[dict[str, Any]] = []
+                async for entry in aiter:
+                    items.append(entry)
+                    if limit and len(items) >= limit:
+                        break
+                emit_json(items)
+                return
+
+            columns = _item_columns(long)
+            table: StreamingTable | None = None
+            count = 0
+            async for entry in aiter:
+                if table is None:
+                    present = [c for c in columns if c in entry]
+                    table = StreamingTable(present)
+                table.add(entry)
+                count += 1
+                if count == 1000:
+                    table.freeze()
+                if limit and count >= limit:
                     break
-        else:
+            if table is not None:
+                table.freeze()
+
+        _run(_ls_stream())
+    else:
+        async def _ls_buffered() -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
             async for entry in store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long):
                 items.append(entry)
                 if limit and len(items) >= limit:
                     break
-        return items
+            return items
 
-    items = _run(_ls())
-
-    if recursive or versions_name is not None:
-        emit_items(items, long=long, json_output=json_output)
-    else:
+        items = _run(_ls_buffered())
         _emit_hierarchy(items, prefix, long=long, json_output=json_output, limit=limit)
 
 

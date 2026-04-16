@@ -49,6 +49,51 @@ def emit_table(rows: list[dict[str, Any]], columns: list[str]) -> None:
         click.echo(line)
 
 
+class StreamingTable:
+    """Streams table rows, sizing columns from the first batch."""
+
+    def __init__(self, columns: list[str]) -> None:
+        self._columns = columns
+        self._widths: dict[str, int] = {col: len(col) for col in columns}
+        self._header_printed = False
+        self._buffer: list[dict[str, str]] = []
+
+    def _stringify(self, row: dict[str, Any]) -> dict[str, str]:
+        str_row: dict[str, str] = {}
+        for col in self._columns:
+            val = row.get(col, "")
+            str_row[col] = str(val) if val is not None else ""
+        return str_row
+
+    def _format_row(self, str_row: dict[str, str]) -> str:
+        return "  ".join(str_row[col].ljust(self._widths[col]) for col in self._columns)
+
+    def _flush_buffer(self) -> None:
+        header = "  ".join(
+            col.upper().ljust(self._widths[col]) for col in self._columns
+        )
+        click.echo(header)
+        self._header_printed = True
+        for str_row in self._buffer:
+            click.echo(self._format_row(str_row))
+        self._buffer.clear()
+
+    def add(self, row: dict[str, Any]) -> None:
+        """Add a row. Buffered rows are flushed after :meth:`freeze`."""
+        str_row = self._stringify(row)
+        if not self._header_printed:
+            for col in self._columns:
+                self._widths[col] = max(self._widths[col], len(str_row[col]))
+            self._buffer.append(str_row)
+        else:
+            click.echo(self._format_row(str_row))
+
+    def freeze(self) -> None:
+        """Lock column widths and flush buffered rows."""
+        if not self._header_printed and self._buffer:
+            self._flush_buffer()
+
+
 def emit_metadata(meta: dict[str, Any], json_output: bool) -> None:
     """Display a single metadata dict."""
     if json_output:
@@ -75,6 +120,12 @@ def emit_metadata(meta: dict[str, Any], json_output: bool) -> None:
             click.echo(f"{key}: {val}")
 
 
+def _item_columns(long: bool) -> list[str]:
+    if long:
+        return ["name", "version", "size", "content_type", "written_at"]
+    return ["name", "version"]
+
+
 def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> None:
     """Display a list of items from ls or versions."""
     if json_output:
@@ -84,13 +135,8 @@ def emit_items(items: list[dict[str, Any]], long: bool, json_output: bool) -> No
     if not items:
         return
 
-    if long:
-        columns = ["name", "version", "size", "content_type", "written_at"]
-    else:
-        columns = ["name", "version"]
-
     # Filter columns to only those present in the data.
-    present = [c for c in columns if c in items[0]]
+    present = [c for c in _item_columns(long) if c in items[0]]
     emit_table(items, present)
 
 
