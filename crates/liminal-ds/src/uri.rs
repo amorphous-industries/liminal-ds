@@ -272,6 +272,45 @@ pub fn validate_write_target(
     Ok(name)
 }
 
+/// Resolve input for delete operations.
+///
+/// Like [`resolve_read_target`] but validates against the write layer instead
+/// of scanning all layers. Returns `(name, effective_version)`.
+pub fn resolve_delete_target(
+    input: &str,
+    version: Option<&LdsTimestamp>,
+    write_layer: &Layer,
+) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+    reject_non_lds_scheme(input)?;
+
+    let uri = LdsUri::parse(input)?;
+
+    // Check for conflicting versions.
+    if uri.is_versioned() && version.is_some() {
+        return Err(LiminalDsError::ConflictingVersion {
+            uri: input.to_string(),
+        });
+    }
+
+    let effective_version = uri.version.or_else(|| version.copied());
+
+    let name = if uri.is_absolute() {
+        let resolved = uri.resolve(write_layer);
+        if resolved.prefix.is_none() {
+            return Err(LiminalDsError::WriteLayerMismatch {
+                uri: input.to_string(),
+                write_layer: write_layer.root.clone(),
+            });
+        }
+        resolved.name
+    } else {
+        uri.name
+    };
+
+    validate_item_name(&name)?;
+    Ok((name, effective_version))
+}
+
 /// Resolve input for read operations (get, get_metadata, list_versions).
 ///
 /// Accepts bare item names or absolute `lds://` URIs. Returns `(name, effective_version)`:

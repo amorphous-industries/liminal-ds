@@ -23,7 +23,7 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
 };
 use crate::timestamp::LdsTimestamp;
-use crate::uri::{reject_non_lds_scheme, resolve_read_target, validate_write_target, LdsUri};
+use crate::uri::{reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri};
 
 /// A node in a lineage graph returned by [`get_lineage`].
 #[derive(Debug, Clone)]
@@ -795,22 +795,43 @@ impl LiminalDS {
 
     /// Writes a deletion marker for `name` to the last layer.
     ///
-    /// The marker reuses the `(version, uuid)` of the latest version so that
-    /// it shares the same dedup key in listings. Returns
-    /// [`LiminalDsError::ItemNotFound`] if the item does not exist.
-    #[instrument(level = "debug", skip(self), fields(name))]
-    pub async fn delete(&self, name: &str) -> Result<(), LiminalDsError> {
+    /// When `version` is `Some`, the marker targets that specific version.
+    /// When `version` is `None`, the latest version is resolved and deleted.
+    ///
+    /// Returns [`LiminalDsError::ItemNotFound`] if the item (or specific
+    /// version) does not exist.
+    #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
+    pub async fn delete(
+        &self,
+        name: &str,
+        version: Option<&LdsTimestamp>,
+    ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
         let layer = self
             .layers
             .last()
             .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
 
-        let name = validate_write_target(name, layer)?;
+        let (name, effective_version) = resolve_delete_target(name, version, layer)?;
 
-        let (version, id) = match self.resolve_latest_version_key(&name).await? {
-            Some(vk) => vk,
-            None => return Err(LiminalDsError::ItemNotFound { name }),
+        let (version, id) = match effective_version {
+            Some(v) => {
+                // Specific version: narrow the S3 prefix and take the first entry.
+                let s3_prefix = format!("objects/{name}.{v}.");
+                let stream = self.version_entry_stream(&name, &s3_prefix);
+                futures_util::pin_mut!(stream);
+                match stream.next().await {
+                    Some(result) => {
+                        let (entry, _) = result?;
+                        (entry.version, entry.id)
+                    }
+                    None => return Err(LiminalDsError::ItemNotFound { name }),
+                }
+            }
+            None => match self.resolve_latest_version_key(&name).await? {
+                Some(vk) => vk,
+                None => return Err(LiminalDsError::ItemNotFound { name }),
+            },
         };
 
         self.write_deletion_marker(&name, &version, &id).await?;

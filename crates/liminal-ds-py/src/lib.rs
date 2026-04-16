@@ -1608,13 +1608,25 @@ impl PyLiminalDS {
 
     /// Write a deletion marker for `name`.
     ///
-    /// `name` may be a bare item name or an unversioned `lds://` URI
-    /// matching the store's write layer.
-    fn delete<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+    /// `name` may be a bare item name or an `lds://` URI matching the
+    /// store's write layer.  When `version` is provided, the marker
+    /// targets that specific version instead of the latest.
+    #[pyo3(signature = (name, version=None))]
+    fn delete<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
+        let version_ts: Option<LdsTimestamp> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        };
+
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.delete(&name).await.map_err(map_err)?;
+            inner.delete(&name, version_ts.as_ref()).await.map_err(map_err)?;
             Ok(())
         })
     }

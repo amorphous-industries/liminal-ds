@@ -7,6 +7,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::{ContentType, FeatherCompression, LiminalDsError, LiminalDS};
+use liminal_ds::LdsTimestamp;
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -33,7 +34,7 @@ async fn test_delete_makes_item_not_found() {
         .expect("put should succeed");
 
     store
-        .delete("item/to/delete")
+        .delete("item/to/delete", None)
         .await
         .expect("delete should succeed");
 
@@ -61,7 +62,7 @@ async fn test_delete_appears_in_list_versions() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor").await.expect("delete should succeed");
+    store.delete("sensor", None).await.expect("delete should succeed");
 
     let versions: Vec<_> = store
         .list_versions("sensor")
@@ -85,10 +86,89 @@ async fn test_delete_nonexistent_returns_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("ghost/item").await;
+    let result = store.delete("ghost/item", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound for nonexistent item, got: {:?}",
+        result
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_specific_version() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    // Put two versions of the same item.
+    let meta_v1 = store
+        .put(
+            "versioned/item",
+            Bytes::from_static(b"v1"),
+            ContentType::Binary { mime_type: "application/octet-stream".to_string() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put v1 should succeed");
+
+    let meta_v2 = store
+        .put(
+            "versioned/item",
+            Bytes::from_static(b"v2"),
+            ContentType::Binary { mime_type: "application/octet-stream".to_string() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put v2 should succeed");
+
+    let v1 = meta_v1.version;
+    let v2 = meta_v2.version;
+
+    // Delete only v1.
+    store
+        .delete("versioned/item", Some(&v1))
+        .await
+        .expect("delete v1 should succeed");
+
+    // v2 should still be retrievable.
+    let (data, _, _) = store.get("versioned/item", None).await.expect("get latest should succeed");
+    assert_eq!(data.as_ref(), b"v2");
+
+    // v1 should be gone.
+    let result = store.get("versioned/item", Some(&v1)).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound for deleted v1, got: {:?}",
+        result
+    );
+
+    // v2 should still be accessible by version.
+    let (data, _, _) = store.get("versioned/item", Some(&v2)).await.expect("get v2 should succeed");
+    assert_eq!(data.as_ref(), b"v2");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_delete_specific_version_nonexistent() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
+
+    store
+        .put(
+            "versioned/ghost",
+            Bytes::from_static(b"data"),
+            ContentType::Binary { mime_type: "application/octet-stream".to_string() },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("put should succeed");
+
+    // Try to delete a version that doesn't exist.
+    let fake_version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
+    let result = store.delete("versioned/ghost", Some(&fake_version)).await;
+    assert!(
+        matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
+        "expected ItemNotFound for nonexistent version, got: {:?}",
         result
     );
 }
@@ -99,7 +179,7 @@ async fn test_delete_invalid_name_rejected() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("bad.LDS.name").await;
+    let result = store.delete("bad.LDS.name", None).await;
     assert!(
         matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
@@ -126,7 +206,7 @@ async fn test_delete_feather_item() {
         .expect("put_feather should succeed");
 
     store
-        .delete("feather/to/delete")
+        .delete("feather/to/delete", None)
         .await
         .expect("delete should succeed");
 
@@ -258,7 +338,7 @@ async fn test_delete_removes_from_list() {
         .await
         .expect("put should succeed");
 
-    store.delete("vanish").await.expect("delete should succeed");
+    store.delete("vanish", None).await.expect("delete should succeed");
 
     // Default list should NOT show the deleted item.
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
@@ -290,8 +370,8 @@ async fn test_delete_already_deleted_is_idempotent() {
         .await
         .expect("put should succeed");
 
-    store.delete("idem").await.expect("first delete should succeed");
-    store.delete("idem").await.expect("second delete should succeed");
+    store.delete("idem", None).await.expect("first delete should succeed");
+    store.delete("idem", None).await.expect("second delete should succeed");
 
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
     assert!(

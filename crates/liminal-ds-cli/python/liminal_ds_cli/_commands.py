@@ -345,6 +345,7 @@ def put(
 
 @click.command()
 @click.argument("name", required=False, default=None)
+@click.option("--version", "version_", default=None, help="LDS timestamp.")
 @click.option("-R", "--recursive", is_flag=True, help="Delete all items under NAME as a prefix.")
 @click.option("--hard", is_flag=True, help="Hard delete (physical S3 removal).")
 @click.option("--dry-run", is_flag=True, help="Preview hard deletion without mutating.")
@@ -353,6 +354,7 @@ def put(
 def rm(
     ctx: click.Context,
     name: str | None,
+    version_: str | None,
     recursive: bool,
     hard: bool,
     dry_run: bool,
@@ -361,9 +363,10 @@ def rm(
     """Delete items from the store.
 
     \b
-    lds rm NAME              Soft-delete a single item.
-    lds rm -R PREFIX         Soft-delete all items under PREFIX.
-    lds rm --hard -R PREFIX  Hard-delete all items under PREFIX (physical S3 removal).
+    lds rm NAME                       Soft-delete the latest version.
+    lds rm NAME --version TIMESTAMP   Soft-delete a specific version.
+    lds rm -R PREFIX                  Soft-delete all items under PREFIX.
+    lds rm --hard -R PREFIX           Hard-delete all items under PREFIX (physical S3 removal).
     """
     json_output = ctx.obj["json_output"]
 
@@ -378,6 +381,9 @@ def rm(
             "--hard requires -R/--recursive (hard delete operates as a prefix match)."
         )
 
+    if version_ and (recursive or hard):
+        raise click.UsageError("--version cannot be combined with -R/--recursive or --hard.")
+
     store = _store_for(ctx, name)
 
     if hard:
@@ -385,11 +391,12 @@ def rm(
     elif recursive:
         _rm_recursive(store, name, concurrency, json_output)
     else:
-        _run(lambda: store.delete(name))
+        _run(lambda: store.delete(name, version=version_))
         if json_output:
-            emit_json({"deleted": name})
+            emit_json({"deleted": name, "version": version_})
         else:
-            click.echo(f"deleted: {name}")
+            suffix = f" (version {version_})" if version_ else ""
+            click.echo(f"deleted: {name}{suffix}")
 
 
 def _rm_recursive(
