@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -1057,24 +1057,19 @@ impl LiminalDS {
         }
 
         // -- names (latest version of each) ---------------------------------
-        let mut name_lookups: Vec<String> = Vec::new();
+        let mut name_set: HashSet<String> = HashSet::with_capacity(spec.names.len());
         for name_str in &spec.names {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
                 Ok(canonical) => {
-                    // `names` is additive with the other selector types, so
-                    // always resolve the latest version for each requested
-                    // canonical name. Only avoid redundant latest-version
-                    // lookups for duplicate entries within `spec.names` itself.
-                    if !name_lookups.iter().any(|name| name == &canonical) {
-                        name_lookups.push(canonical);
-                    }
+                    name_set.insert(canonical);
                 }
                 Err(e) => {
                     result.errors.push((raw, e));
                 }
             }
         }
+        let name_lookups: Vec<String> = name_set.into_iter().collect();
 
         let store = self.clone();
         let lookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
