@@ -653,9 +653,10 @@ impl LiminalDS {
                                     // Same layer, newer version supersedes.
                                     entry.1 = version;
                                     entry.2 = is_deleted;
-                                } else if version == entry.1 && is_deleted {
-                                    // Same version — deletion marker wins.
-                                    entry.2 = true;
+                                } else if version == entry.1 {
+                                    // Same version — deletion marker wins
+                                    // (defensive: order-independent).
+                                    entry.2 = entry.2 || is_deleted;
                                 }
                             }
                         }

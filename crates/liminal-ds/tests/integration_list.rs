@@ -387,6 +387,39 @@ async fn test_list_prefixes_multi_layer_merge() {
     );
 }
 
+/// Cross-layer deletion: higher layer deletes an item that exists in a lower layer.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_cross_layer_deletion() {
+    let root0 = test_root();
+    let root1 = test_root();
+
+    // Layer 0: write a live item.
+    let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
+    store0.put("doomed", Bytes::from_static(b"alive"), json_ct(), serde_json::Value::Null).await.expect("put doomed");
+    store0.put("survivor", Bytes::from_static(b"ok"), json_ct(), serde_json::Value::Null).await.expect("put survivor");
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Layer 1 (higher): delete "doomed".
+    let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
+    store1.put("doomed", Bytes::from_static(b"temp"), json_ct(), serde_json::Value::Null).await.expect("put doomed l1");
+    store1.delete("doomed", None).await.expect("delete doomed l1");
+
+    // Open combined store — higher layer's deletion should win.
+    let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+
+    assert!(
+        prefixes.contains(&"survivor".to_string()),
+        "survivor should still appear"
+    );
+    assert!(
+        !prefixes.contains(&"doomed".to_string()),
+        "doomed should be excluded — deleted in higher layer"
+    );
+}
+
 /// Empty store returns an empty vec.
 #[tokio::test]
 #[ignore]
