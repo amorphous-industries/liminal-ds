@@ -203,6 +203,16 @@ class TestGetHistory:
         assert len(versions) == 1
         assert versions[0]["is_deleted"]
 
+    async def test_get_history_excludes_deleted_by_default(self, store):
+        """Default include_deleted=False should omit deletion markers."""
+        await store.put("item", b"data", "binary")
+        await store.delete("item")
+
+        # Without include_deleted (defaults to False), history should be empty
+        # because the only entry is a deletion marker.
+        versions = [v async for v in store.get_history("item")]
+        assert len(versions) == 0
+
     async def test_get_history_versioned_uri_raises(self, store):
         """get_history with a versioned URI should raise ValueError synchronously."""
         with pytest.raises(ValueError, match="[Vv]ersioned"):
