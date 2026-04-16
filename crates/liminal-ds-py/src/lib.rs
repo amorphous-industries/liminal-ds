@@ -1638,7 +1638,7 @@ impl PyLiminalDS {
         })
     }
 
-    /// Logically delete multiple items according to a spec dict.
+    /// Logically delete multiple items by keyword arguments.
     ///
     /// - **names** — latest version of each is resolved and deleted.
     /// - **versions** — each ``(name, version)`` or ``(name, version, id)``

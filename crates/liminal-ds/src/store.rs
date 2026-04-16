@@ -892,7 +892,7 @@ impl LiminalDS {
         version_count = spec.versions.len(),
         all_versions_count = spec.all_versions.len(),
         prefix_count = spec.prefixes.len(),
-        concurrency,
+        concurrency = spec.concurrency.unwrap_or(16),
     ))]
     pub async fn batch_delete(&self, spec: &BatchDeleteSpec<'_>) -> BatchDeleteResult {
         let t = Instant::now();
@@ -1056,12 +1056,11 @@ impl LiminalDS {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
                 Ok(canonical) => {
-                    // Skip if any version of this name is already targeted.
-                    // This preserves the old dedup behavior: if a name
-                    // appears both in `names` and via prefix/all_versions,
-                    // the explicit latest-version lookup is skipped.
-                    let already_targeted = targets.keys().any(|(n, _)| n == &canonical);
-                    if !already_targeted {
+                    // `names` is additive with the other selector types, so
+                    // always resolve the latest version for each requested
+                    // canonical name. Only avoid redundant latest-version
+                    // lookups for duplicate entries within `spec.names` itself.
+                    if !name_lookups.iter().any(|name| name == &canonical) {
                         name_lookups.push(canonical);
                     }
                 }

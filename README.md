@@ -212,7 +212,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminal_ds::{LiminalDS, FeatherCompression, JsonCompression, ContentType};
+use liminal_ds::{LiminalDS, BatchDeleteSpec, FeatherCompression, JsonCompression, ContentType};
 use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
