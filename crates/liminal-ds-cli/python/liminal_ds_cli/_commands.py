@@ -76,35 +76,34 @@ def ls(
         store = _default_store(ctx)
 
     if not recursive and not long and not all_ and versions_name is None:
-        # Fast path: use server-side delimiter listing. This intentionally
-        # omits the version column for leaf items (similar to `aws s3 ls`
-        # behavior) since the hierarchical view returns only names for dirs.
-        async def _ls_fast() -> tuple[list[str], list[str]]:
-            dirs: list[str] = []
-            leaves: list[str] = []
-            async for entry in store.list(prefix=prefix, hierarchical=True):
-                if entry["type"] == "directory":
-                    dirs.append(entry["name"])
-                else:
-                    leaves.append(entry["name"])
-            return dirs, leaves
-
-        dirs, leaves = _run(_ls_fast())
-        # Apply limit after grouping, with directories shown first (matching
-        # _emit_hierarchy behaviour).
-        if limit is not None:
-            if len(dirs) >= limit:
-                dirs = dirs[:limit]
-                leaves = []
-            else:
-                leaves = leaves[: limit - len(dirs)]
+        # Fast path: use server-side delimiter listing.
         if json_output:
-            json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
-            json_entries.extend({"name": leaf} for leaf in leaves)
-            emit_json(json_entries)
+            # JSON must buffer the full result to emit a single array.
+            async def _ls_json() -> list[dict]:
+                entries: list[dict] = []
+                count = 0
+                async for entry in store.list(prefix=prefix, hierarchical=True):
+                    if entry["type"] == "directory":
+                        entries.append({"name": entry["name"], "type": "prefix"})
+                    else:
+                        entries.append({"name": entry["name"]})
+                    count += 1
+                    if limit is not None and count >= limit:
+                        break
+                return entries
+
+            emit_json(_run(_ls_json()))
         else:
-            for e in dirs + leaves:
-                click.echo(e)
+            # Stream entries to stdout as they arrive.
+            async def _ls_stream() -> None:
+                count = 0
+                async for entry in store.list(prefix=prefix, hierarchical=True):
+                    click.echo(entry["name"])
+                    count += 1
+                    if limit is not None and count >= limit:
+                        break
+
+            _run(_ls_stream())
         return
 
     async def _ls() -> list[dict[str, Any]]:
