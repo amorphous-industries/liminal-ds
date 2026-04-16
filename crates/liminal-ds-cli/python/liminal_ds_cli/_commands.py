@@ -497,6 +497,31 @@ def lineage(
 # ---------------------------------------------------------------------------
 
 
+_FEATHER_HEAD_N = 20
+_FEATHER_MAX_CELL_WIDTH = 40
+
+
+def _feather_head_rows(data: Any, n: int = _FEATHER_HEAD_N) -> list[dict[str, Any]]:
+    """Return the first *n* rows of a RecordBatch as a row-oriented list of dicts.
+
+    PyArrow values are coerced to native Python types; non-serialisable types
+    fall back to their str() representation.
+    """
+    col_dict = data.slice(0, n).to_pydict()
+    column_names = [field.name for field in data.schema]
+    rows = []
+    for i in range(min(n, data.num_rows)):
+        row: dict[str, Any] = {}
+        for col in column_names:
+            val = col_dict[col][i]
+            # Coerce to a JSON-safe type; fall back to str for anything exotic.
+            if not isinstance(val, (bool, int, float, str, type(None))):
+                val = str(val)
+            row[col] = val
+        rows.append(row)
+    return rows
+
+
 def _feather_summary(data: Any) -> dict[str, Any]:
     """Build a JSON-friendly summary of a feather RecordBatch."""
     try:
@@ -504,6 +529,7 @@ def _feather_summary(data: Any) -> dict[str, Any]:
             "num_rows": data.num_rows,
             "num_columns": data.num_columns,
             "schema": [{"name": field.name, "type": str(field.type)} for field in data.schema],
+            "head": _feather_head_rows(data, _FEATHER_HEAD_N),
         }
     except Exception:
         return {"repr": repr(data)}
@@ -516,5 +542,35 @@ def _print_feather(data: Any) -> None:
         click.echo()
         for field in data.schema:
             click.echo(f"  {field.name}: {field.type}")
+
+        if data.num_rows == 0:
+            return
+
+        click.echo()
+        head_rows = _feather_head_rows(data, _FEATHER_HEAD_N)
+        column_names = [field.name for field in data.schema]
+
+        def _cell(val: Any) -> str:
+            s = "" if val is None else str(val)
+            if len(s) > _FEATHER_MAX_CELL_WIDTH:
+                s = s[: _FEATHER_MAX_CELL_WIDTH - 3] + "..."
+            return s
+
+        # Compute column widths from headers and cell values.
+        col_widths: dict[str, int] = {col: len(col) for col in column_names}
+        for row in head_rows:
+            for col in column_names:
+                col_widths[col] = max(col_widths[col], len(_cell(row[col])))
+
+        header = "  " + "  ".join(col.ljust(col_widths[col]) for col in column_names)
+        separator = "  " + "  ".join("-" * col_widths[col] for col in column_names)
+        click.echo(header)
+        click.echo(separator)
+        for row in head_rows:
+            line = "  " + "  ".join(_cell(row[col]).ljust(col_widths[col]) for col in column_names)
+            click.echo(line)
+
+        click.echo()
+        click.echo(f"({data.num_rows} rows × {data.num_columns} columns)")
     except Exception:
         click.echo(repr(data))
