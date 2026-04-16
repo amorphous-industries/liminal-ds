@@ -506,7 +506,7 @@ async fn test_list_prefixes_empty() {
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
     let prefixes: Vec<String> = store.list_prefixes(None).try_collect().await.expect("list_prefixes");
-    assert!(prefixes.is_empty(), "empty store should return empty vec");
+    assert!(prefixes.is_empty(), "empty store should yield no entries");
 }
 
 /// Enough items to trigger multi-page S3 responses (>1000 keys).

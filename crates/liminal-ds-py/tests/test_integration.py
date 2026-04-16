@@ -177,6 +177,37 @@ class TestList:
 
 
 # ---------------------------------------------------------------------------
+# list_prefixes
+# ---------------------------------------------------------------------------
+
+
+class TestListPrefixes:
+    async def test_list_prefixes_returns_dirs_and_leaves(self, store):
+        """list_prefixes streams directory prefixes (ending in /) and leaf items."""
+        await store.put("alpha/item", b"data", "binary")
+        await store.put("beta", b"data", "binary")
+
+        results = [entry async for entry in store.list_prefixes()]
+        dirs = [r for r in results if r.endswith("/")]
+        leaves = [r for r in results if not r.endswith("/")]
+        assert "alpha/" in dirs
+        assert "beta" in leaves
+
+    async def test_list_prefixes_with_prefix(self, store):
+        await store.put("sensors/temp", b"1", "binary")
+        await store.put("sensors/humidity", b"2", "binary")
+        await store.put("logs/app", b"3", "binary")
+
+        results = [entry async for entry in store.list_prefixes(prefix="sensors/")]
+        assert "temp" in results or "sensors/temp" in results or any("temp" in r for r in results)
+        assert all("logs" not in r for r in results)
+
+    async def test_list_prefixes_empty_store(self, store):
+        results = [entry async for entry in store.list_prefixes()]
+        assert results == []
+
+
+# ---------------------------------------------------------------------------
 # get_history
 # ---------------------------------------------------------------------------
 

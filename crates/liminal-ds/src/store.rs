@@ -692,12 +692,16 @@ impl LiminalDS {
     /// containing a name has only deletion markers for it, the name is
     /// excluded from results.
     ///
-    /// Layers are processed from highest (most authoritative) to lowest.
-    /// Directory prefixes are yielded as soon as they are discovered.
-    /// Leaf items are yielded via adjacency dedup: since S3 returns keys
-    /// in sorted order, all versions of the same name are adjacent, so
-    /// each leaf can be emitted as soon as a different name appears
-    /// (or the layer's pagination ends).
+    /// Ordering is not globally sorted and should not be relied upon beyond
+    /// the guarantees documented here. Layers are processed from highest
+    /// (most authoritative) to lowest. Within that processing, directory
+    /// prefixes may be yielded as soon as they are discovered, so they can
+    /// appear before leaf items with names that would sort earlier or later.
+    /// Leaf items are yielded via adjacency dedup: since S3 returns keys in
+    /// sorted order within a layer, all versions of the same name are
+    /// adjacent, so each leaf can be emitted as soon as a different name
+    /// appears (or the layer's pagination ends). Callers must therefore treat
+    /// the exact interleaving of prefixes and leaf items as unspecified.
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
