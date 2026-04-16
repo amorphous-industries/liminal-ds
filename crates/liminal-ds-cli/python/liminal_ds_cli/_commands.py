@@ -76,37 +76,54 @@ def ls(
     else:
         store = _default_store(ctx)
 
-    if not recursive and not long and not all_ and versions_name is None:
-        # Fast path: use server-side delimiter listing. This intentionally
-        # omits the version column for leaf items (similar to `aws s3 ls`
-        # behavior) since list_prefixes returns only names, not versions.
+    if not recursive and not all_ and versions_name is None:
+        # Non-recursive without -a: use list_prefixes (S3 delimiter) for
+        # the hierarchy, then fetch metadata only for displayed leaf items
+        # when -l is set.  This avoids the expensive recursive list +
+        # per-object HEAD that the old path performed.
 
-        async def _stream_prefixes() -> None:
+        async def _hierarchy_prefixes() -> None:
+            dirs: list[str] = []
+            leaves: list[str] = []
+            async for entry in store.list_prefixes(prefix=prefix):
+                if entry.endswith("/"):
+                    dirs.append(entry)
+                else:
+                    leaves.append(entry)
+
+            if limit is not None:
+                if len(dirs) >= limit:
+                    dirs = dirs[:limit]
+                    leaves = []
+                else:
+                    leaves = leaves[: limit - len(dirs)]
+
+            if long and leaves:
+                leaf_metadata = await asyncio.gather(
+                    *(store.get_metadata(name) for name in leaves)
+                )
+            else:
+                leaf_metadata = None
+
             if json_output:
-                # JSON needs the full list before emitting.
-                entries: list[str] = []
-                async for entry in store.list_prefixes(prefix=prefix):
-                    entries.append(entry)
-                dirs = [e for e in entries if e.endswith("/")]
-                leaves = [e for e in entries if not e.endswith("/")]
-                if limit is not None:
-                    if len(dirs) >= limit:
-                        dirs = dirs[:limit]
-                        leaves = []
-                    else:
-                        leaves = leaves[: limit - len(dirs)]
-                json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
-                json_entries.extend({"name": leaf} for leaf in leaves)
+                json_entries: list[dict] = [
+                    {"name": d, "type": "prefix"} for d in dirs
+                ]
+                if leaf_metadata is not None:
+                    json_entries.extend(leaf_metadata)
+                else:
+                    json_entries.extend({"name": leaf} for leaf in leaves)
                 emit_json(json_entries)
             else:
-                count = 0
-                async for entry in store.list_prefixes(prefix=prefix):
-                    if limit is not None and count >= limit:
-                        break
-                    click.echo(entry)
-                    count += 1
+                for d in dirs:
+                    click.echo(d)
+                if leaf_metadata is not None:
+                    emit_items(leaf_metadata, long=True, json_output=False)
+                else:
+                    for leaf in leaves:
+                        click.echo(leaf)
 
-        _run(_stream_prefixes())
+        _run(_hierarchy_prefixes())
         return
 
     if recursive or versions_name is not None:
@@ -142,7 +159,8 @@ def ls(
         _run(_stream_items())
         return
 
-    # Non-recursive with -l or -a: collect for hierarchy grouping.
+    # Non-recursive with -a (include_deleted): list_prefixes doesn't
+    # support deletion markers, so fall back to list() + hierarchy grouping.
 
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
