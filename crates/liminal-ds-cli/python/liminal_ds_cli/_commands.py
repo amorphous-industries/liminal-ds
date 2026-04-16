@@ -75,12 +75,18 @@ def ls(
     else:
         store = _default_store(ctx)
 
-    if not recursive and not long and versions_name is None:
+    if not recursive and not long and not all_ and versions_name is None:
         entries: list[str] = _run(store.list_prefixes(prefix=prefix))
-        if limit is not None:
-            entries = entries[:limit]
         dirs = [e for e in entries if e.endswith("/")]
         leaves = [e for e in entries if not e.endswith("/")]
+        # Apply limit after grouping, with directories shown first (matching
+        # _emit_hierarchy behaviour).
+        if limit is not None:
+            if len(dirs) >= limit:
+                dirs = dirs[:limit]
+                leaves = []
+            else:
+                leaves = leaves[: limit - len(dirs)]
         if json_output:
             json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
             json_entries.extend({"name": leaf} for leaf in leaves)

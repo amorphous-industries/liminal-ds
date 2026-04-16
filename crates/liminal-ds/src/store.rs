@@ -628,7 +628,9 @@ impl LiminalDS {
                         };
                         if rel.len() > objects_offset {
                             if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                                entries.insert(parsed.name().to_string());
+                                if !parsed.is_deleted() {
+                                    entries.insert(parsed.name().to_string());
+                                }
                             }
                         }
                     }
