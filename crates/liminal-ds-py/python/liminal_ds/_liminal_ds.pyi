@@ -354,9 +354,7 @@ class LiminalDS:
         fetch_metadata: bool = False,
         hierarchical: bool = False,
     ) -> (
-        AsyncIterator[ListEntryDict]
-        | AsyncIterator[MetadataDict]
-        | AsyncIterator[PrefixEntryDict]
+        AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict] | AsyncIterator[PrefixEntryDict]
     ):
         """List all versions of all items matching *prefix*.
 
