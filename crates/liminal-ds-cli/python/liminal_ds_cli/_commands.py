@@ -78,7 +78,11 @@ def ls(
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if versions_name is not None:
-            async for entry in store.get_history(versions_name, fetch_metadata=long, include_deleted=all_):
+            async for entry in store.get_history(
+                versions_name,
+                fetch_metadata=long,
+                include_deleted=all_,
+            ):
                 items.append(entry)
                 if limit and len(items) >= limit:
                     break
