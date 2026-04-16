@@ -78,10 +78,18 @@ def ls(
     if not recursive and not long and not all_ and versions_name is None:
         # Fast path: use server-side delimiter listing. This intentionally
         # omits the version column for leaf items (similar to `aws s3 ls`
-        # behavior) since list_prefixes returns only names, not versions.
-        entries: list[str] = _run(lambda: store.list_prefixes(prefix=prefix))
-        dirs = [e for e in entries if e.endswith("/")]
-        leaves = [e for e in entries if not e.endswith("/")]
+        # behavior) since the hierarchical view returns only names for dirs.
+        async def _ls_fast() -> tuple[list[str], list[str]]:
+            dirs: list[str] = []
+            leaves: list[str] = []
+            async for entry in store.list(prefix=prefix, hierarchical=True):
+                if entry["type"] == "directory":
+                    dirs.append(entry["name"])
+                else:
+                    leaves.append(entry["name"])
+            return dirs, leaves
+
+        dirs, leaves = _run(_ls_fast())
         # Apply limit after grouping, with directories shown first (matching
         # _emit_hierarchy behaviour).
         if limit is not None:
