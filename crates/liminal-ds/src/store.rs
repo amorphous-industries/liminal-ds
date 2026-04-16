@@ -14,6 +14,30 @@ use std::pin::Pin;
 use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
+/// Wraps a [`tokio::task::JoinHandle`] and aborts the task when dropped,
+/// preventing detached S3 requests from completing uselessly when a
+/// listing stream is dropped early (e.g. `--limit`).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn await_result(mut self) -> Result<T, tokio::task::JoinError> {
+        // Take the handle out so Drop doesn't abort it after we've awaited.
+        self.0.take().expect("handle already consumed").await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
 use crate::json_codec;
@@ -415,26 +439,60 @@ impl LiminalDS {
         let key_prefix_slash = format!("{key_prefix}/");
 
         Box::pin(stream! {
-            let mut continuation_token: Option<String> = None;
             let mut total_keys: usize = 0;
             debug!(%bucket, %full_prefix, "list_objects_prefix started");
-            loop {
-                let mut req = self
-                    .client
-                    .list_objects_v2()
-                    .bucket(&bucket)
-                    .prefix(&full_prefix);
-                if let Some(ref token) = continuation_token {
-                    req = req.continuation_token(token);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        warn!(error = %e, "S3 ListObjectsV2 failed");
-                        LiminalDsError::S3(e.to_string())
-                    })?;
 
+            // Fetch the first page.
+            let first = self
+                .client
+                .list_objects_v2()
+                .bucket(&bucket)
+                .prefix(&full_prefix)
+                .send()
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "S3 ListObjectsV2 failed");
+                    LiminalDsError::S3(e.to_string())
+                })?;
+
+            let mut resp = first;
+            loop {
+                // If there is a next page, start fetching it now in a
+                // background task so the network round-trip overlaps with
+                // the consumer processing the current page.
+                let prefetch = if resp.is_truncated().unwrap_or(false) {
+                    let token = match resp.next_continuation_token() {
+                        Some(token) => token.to_string(),
+                        None => {
+                            warn!(
+                                %bucket,
+                                %full_prefix,
+                                "S3 ListObjectsV2 response was truncated but missing next continuation token"
+                            );
+                            yield Err(LiminalDsError::S3(
+                                "S3 ListObjectsV2 response was truncated but missing next continuation token".to_string()
+                            ));
+                            break;
+                        }
+                    };
+                    let client = self.client.clone();
+                    let b = bucket.clone();
+                    let p = full_prefix.clone();
+                    Some(AbortOnDrop::new(tokio::spawn(async move {
+                        client
+                            .list_objects_v2()
+                            .bucket(&b)
+                            .prefix(&p)
+                            .continuation_token(&token)
+                            .send()
+                            .await
+                    })))
+                } else {
+                    None
+                };
+
+                // Yield items from the current page while the next page
+                // is being fetched in the background.
                 for obj in resp.contents() {
                     if let Some(key) = obj.key() {
                         let rel = if key_prefix.is_empty() {
@@ -451,10 +509,19 @@ impl LiminalDS {
                     }
                 }
 
-                if resp.is_truncated().unwrap_or(false) {
-                    continuation_token = resp.next_continuation_token().map(|s| s.to_string());
-                } else {
-                    break;
+                // Await the pre-fetched next page, or break if there
+                // are no more pages.
+                match prefetch {
+                    Some(handle) => {
+                        resp = handle.await_result().await.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 prefetch task failed");
+                            LiminalDsError::S3(format!("S3 ListObjectsV2 prefetch task failed: {e}"))
+                        })?.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 failed");
+                            LiminalDsError::S3(e.to_string())
+                        })?;
+                    }
+                    None => break,
                 }
             }
             debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_prefix completed");
@@ -482,26 +549,57 @@ impl LiminalDS {
         let key_prefix_slash = format!("{key_prefix}/");
 
         Box::pin(stream! {
-            let mut continuation_token: Option<String> = None;
             let mut total_keys: usize = 0;
             debug!(%bucket, %full_prefix, "list_objects_delimiter started");
+
+            // Fetch the first page.
+            let first = self
+                .client
+                .list_objects_v2()
+                .bucket(&bucket)
+                .prefix(&full_prefix)
+                .delimiter("/")
+                .send()
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
+                    LiminalDsError::S3(e.to_string())
+                })?;
+
+            let mut resp = first;
             loop {
-                let mut req = self
-                    .client
-                    .list_objects_v2()
-                    .bucket(&bucket)
-                    .prefix(&full_prefix)
-                    .delimiter("/");
-                if let Some(ref token) = continuation_token {
-                    req = req.continuation_token(token);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
-                        LiminalDsError::S3(e.to_string())
-                    })?;
+                // Pre-fetch the next page in the background.
+                let prefetch = if resp.is_truncated().unwrap_or(false) {
+                    let token = match resp.next_continuation_token() {
+                        Some(token) => token.to_string(),
+                        None => {
+                            warn!(
+                                %bucket,
+                                %full_prefix,
+                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token"
+                            );
+                            yield Err(LiminalDsError::S3(
+                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token".to_string()
+                            ));
+                            break;
+                        }
+                    };
+                    let client = self.client.clone();
+                    let b = bucket.clone();
+                    let p = full_prefix.clone();
+                    Some(AbortOnDrop::new(tokio::spawn(async move {
+                        client
+                            .list_objects_v2()
+                            .bucket(&b)
+                            .prefix(&p)
+                            .delimiter("/")
+                            .continuation_token(&token)
+                            .send()
+                            .await
+                    })))
+                } else {
+                    None
+                };
 
                 // Directory prefixes — insert into shared set.
                 for cp in resp.common_prefixes() {
@@ -545,10 +643,18 @@ impl LiminalDS {
                     }
                 }
 
-                if resp.is_truncated().unwrap_or(false) {
-                    continuation_token = resp.next_continuation_token().map(|s| s.to_string());
-                } else {
-                    break;
+                // Await the pre-fetched next page, or break.
+                match prefetch {
+                    Some(handle) => {
+                        resp = handle.await_result().await.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 (delimiter) prefetch task failed");
+                            LiminalDsError::S3(format!("S3 ListObjectsV2 (delimiter) prefetch task failed: {e}"))
+                        })?.map_err(|e| {
+                            warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
+                            LiminalDsError::S3(e.to_string())
+                        })?;
+                    }
+                    None => break,
                 }
             }
             debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_delimiter completed");

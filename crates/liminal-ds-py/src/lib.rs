@@ -20,6 +20,13 @@ use liminal_ds::{
 };
 
 // ---------------------------------------------------------------------------
+// Channel capacity for Rust→Python streaming iterators.
+// Sized to hold a full S3 ListObjectsV2 page (1 000 items) so Rust can
+// immediately start fetching the next page while Python drains the buffer.
+// ---------------------------------------------------------------------------
+const ITER_CHANNEL_CAPACITY: usize = 1024;
+
+// ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
 
@@ -1608,7 +1615,7 @@ impl PyLiminalDS {
         hierarchical: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             if hierarchical {
@@ -1668,7 +1675,7 @@ impl PyLiminalDS {
             }));
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             if fetch_metadata {
