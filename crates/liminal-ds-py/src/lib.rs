@@ -1640,50 +1640,6 @@ impl PyLiminalDS {
         })
     }
 
-    /// List prefixes and leaf item names at a single hierarchy level.
-    ///
-    /// Uses S3's ``Delimiter`` parameter for server-side grouping,
-    /// avoiding enumeration of all objects under the prefix.
-    ///
-    /// Returns an async iterator of strings: directory prefixes end with
-    /// ``/``, leaf item names do not.
-    #[pyo3(signature = (prefix=None))]
-    fn list_prefixes(&self, prefix: Option<String>) -> PyResult<PyListIter> {
-        let inner = self.inner.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-
-        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            let stream = inner.list_prefixes(prefix.as_deref());
-            futures_util::pin_mut!(stream);
-            loop {
-                tokio::select! {
-                    item = stream.next() => {
-                        match item {
-                            None => break,
-                            Some(result) => {
-                                let py_result = match result {
-                                    Err(e) => Err(map_err(e)),
-                                    Ok(s) => Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                        Ok(s.into_pyobject(py)?.into_any().unbind())
-                                    }),
-                                };
-                                if tx.send(py_result).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ = tx.closed() => break,
-                }
-            }
-        });
-
-        Ok(PyListIter {
-            rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            _handle: handle,
-        })
-    }
-
     /// Return the full version history of ``name``.
     ///
     /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
