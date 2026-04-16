@@ -515,7 +515,14 @@ impl LiminalDS {
                         };
                         if let Some(item_prefix) = rel.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
-                                dir_sink.lock().expect("dir_sink lock poisoned").insert(item_prefix.to_string());
+                                let mut dir_set = match dir_sink.lock() {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => {
+                                        warn!("dir_sink lock poisoned; recovering inner state");
+                                        poisoned.into_inner()
+                                    }
+                                };
+                                dir_set.insert(item_prefix.to_string());
                             }
                         }
                     }
@@ -693,10 +700,13 @@ impl LiminalDS {
                 let (entry, layer_idx) = item?;
                 yield PrefixEntry::Leaf((entry, layer_idx));
             }
-            let dirs: Vec<String> = dir_set.lock()
-                .expect("dir_set lock poisoned")
-                .drain()
-                .collect();
+            let dirs: Vec<String> = match dir_set.lock() {
+                Ok(mut guard) => guard.drain().collect(),
+                Err(poisoned) => {
+                    warn!("dir_set lock poisoned; recovering inner state");
+                    poisoned.into_inner().drain().collect()
+                }
+            };
             for dir in dirs {
                 yield PrefixEntry::Directory(dir);
             }

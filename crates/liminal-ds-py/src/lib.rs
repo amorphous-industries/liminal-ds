@@ -152,7 +152,7 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyRe
 }
 
 /// Convert a lightweight `ListEntry` to a Python dict with keys:
-/// `name`, `version`, `is_deleted`, `uri`.
+/// `name`, `version`, `is_deleted`, `id`, `uri`.
 fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("name", &entry.name)?;
@@ -204,7 +204,11 @@ fn prefix_entry_to_dict(
         }
         PrefixEntry::Leaf((le, layer_idx)) => {
             let layer = get_layer(inner, layer_idx)?;
-            list_entry_to_dict(py, le, layer)
+            let obj = list_entry_to_dict(py, le, layer)?;
+            obj.bind(py).cast::<PyDict>()
+                .expect("list_entry_to_dict returns a dict")
+                .set_item("type", "leaf")?;
+            Ok(obj)
         }
     }
 }
@@ -1590,8 +1594,8 @@ impl PyLiminalDS {
     /// When ``hierarchical`` is ``True``, uses S3's delimiter parameter
     /// for server-side grouping.  Directory prefixes are yielded as
     /// ``{"type": "directory", "name": "..."}`` dicts after all leaf
-    /// entries.  Leaf entries are yielded in the same format as without
-    /// ``hierarchical``.
+    /// entries.  Leaf entries include a ``"type": "leaf"`` field in
+    /// addition to the standard fields.
     ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
