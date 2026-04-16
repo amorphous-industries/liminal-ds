@@ -1554,6 +1554,26 @@ impl PyLiminalDS {
         })
     }
 
+    /// List prefixes and leaf item names at a single hierarchy level.
+    ///
+    /// Uses S3's ``Delimiter`` parameter for server-side grouping,
+    /// avoiding enumeration of all objects under the prefix.
+    ///
+    /// Returns a list of strings: directory prefixes end with ``/``,
+    /// leaf item names do not.
+    #[pyo3(signature = (prefix=None))]
+    fn list_prefixes<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let prefixes = inner.list_prefixes(prefix.as_deref()).await.map_err(map_err)?;
+            Ok::<_, PyErr>(prefixes)
+        })
+    }
+
     /// Return the full version history of ``name``.
     ///
     /// Returns an async iterator.  When ``fetch_metadata`` is ``False``

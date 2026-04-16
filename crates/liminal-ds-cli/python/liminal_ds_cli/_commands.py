@@ -75,6 +75,30 @@ def ls(
     else:
         store = _default_store(ctx)
 
+    if not recursive and not long and not all_ and versions_name is None:
+        # Fast path: use server-side delimiter listing. This intentionally
+        # omits the version column for leaf items (similar to `aws s3 ls`
+        # behavior) since list_prefixes returns only names, not versions.
+        entries: list[str] = _run(store.list_prefixes(prefix=prefix))
+        dirs = [e for e in entries if e.endswith("/")]
+        leaves = [e for e in entries if not e.endswith("/")]
+        # Apply limit after grouping, with directories shown first (matching
+        # _emit_hierarchy behaviour).
+        if limit is not None:
+            if len(dirs) >= limit:
+                dirs = dirs[:limit]
+                leaves = []
+            else:
+                leaves = leaves[: limit - len(dirs)]
+        if json_output:
+            json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
+            json_entries.extend({"name": leaf} for leaf in leaves)
+            emit_json(json_entries)
+        else:
+            for e in dirs + leaves:
+                click.echo(e)
+        return
+
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if versions_name is not None:
