@@ -362,13 +362,15 @@ class TestHardDelete:
         not just the latest returned by list(). Regression test for #213."""
         from liminal_ds_deleter import hard_delete
 
+        ID_V1 = "11111111-2222-3333-4444-555555555555"
+        ID_V2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
         # list() only returns the latest version (v2).
-        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z")
+        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z", item_id=ID_V2)
 
         # list_versions() returns both v1 and v2.
-        v1 = _lightweight("item", "LDS20260307.000000.000000Z",
-                          item_id="11111111-2222-3333-4444-555555555555")
-        v2 = _lightweight("item", "LDS20260308.000000.000000Z")
+        v1 = _lightweight("item", "LDS20260307.000000.000000Z", item_id=ID_V1)
+        v2 = _lightweight("item", "LDS20260308.000000.000000Z", item_id=ID_V2)
         store = _make_store(
             list_results=[v2_lw],
             list_versions_results={"item": [v1, v2]},
@@ -384,8 +386,46 @@ class TestHardDelete:
         assert len(result.items) == 1
         # Both versions must be found (not just the latest).
         assert result.items[0].versions_found == 2
+        # list_versions must have been called for "item".
+        store.list_versions.assert_any_call("item", fetch_metadata=False)
         # 3 keys per live version (objects + metadata + data) = 6 total.
         assert result.total_s3_keys_deleted == 6
+        # Verify S3 keys for *both* UUIDs were targeted.
+        delete_call_args = mock_s3.delete_objects.call_args
+        deleted_keys = [
+            obj["Key"] for obj in delete_call_args.kwargs["Delete"]["Objects"]
+        ]
+        v1_hex = ID_V1.replace("-", "")
+        v2_hex = ID_V2.replace("-", "")
+        assert any(v1_hex in k for k in deleted_keys), f"v1 keys missing: {deleted_keys}"
+        assert any(v2_hex in k for k in deleted_keys), f"v2 keys missing: {deleted_keys}"
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_dry_run_enumerates_all_versions(self):
+        """Dry-run must also enumerate all versions, not just latest. #213."""
+        from liminal_ds_deleter import hard_delete
+
+        # list() returns only v2 (latest).
+        v2_lw = _lightweight("item", "LDS20260308.000000.000000Z")
+
+        # list_versions() returns v1 and v2.
+        v1 = _lightweight("item", "LDS20260307.000000.000000Z",
+                          item_id="11111111-2222-3333-4444-555555555555")
+        v2 = _lightweight("item", "LDS20260308.000000.000000Z")
+        store = _make_store(
+            list_results=[v2_lw],
+            list_versions_results={"item": [v1, v2]},
+        )
+
+        result = await hard_delete(store, "item", dry_run=True)
+
+        assert result.dry_run is True
+        assert len(result.items) == 1
+        assert result.items[0].versions_found == 2
+        # 2 live versions × 3 keys each = 6, plus 1 new deletion marker = 7.
+        assert result.items[0].s3_keys_targeted == 7
+        assert result.total_s3_keys_deleted == 7
+        store.batch_delete.assert_not_called()
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_s3_batch_delete_exception_does_not_crash(self):
