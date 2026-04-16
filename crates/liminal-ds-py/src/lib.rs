@@ -1559,18 +1559,42 @@ impl PyLiminalDS {
     /// Uses S3's ``Delimiter`` parameter for server-side grouping,
     /// avoiding enumeration of all objects under the prefix.
     ///
-    /// Returns a list of strings: directory prefixes end with ``/``,
-    /// leaf item names do not.
+    /// Returns an async iterator of strings: directory prefixes end with
+    /// ``/``, leaf item names do not.
     #[pyo3(signature = (prefix=None))]
-    fn list_prefixes<'py>(
-        &self,
-        py: Python<'py>,
-        prefix: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    fn list_prefixes(&self, prefix: Option<String>) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let prefixes = inner.list_prefixes(prefix.as_deref()).await.map_err(map_err)?;
-            Ok::<_, PyErr>(prefixes)
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+            let stream = inner.list_prefixes(prefix.as_deref());
+            futures_util::pin_mut!(stream);
+            loop {
+                tokio::select! {
+                    item = stream.next() => {
+                        match item {
+                            None => break,
+                            Some(result) => {
+                                let py_result = match result {
+                                    Err(e) => Err(map_err(e)),
+                                    Ok(s) => Python::attach(|py| -> PyResult<Py<PyAny>> {
+                                        Ok(s.into_pyobject(py)?.into_any().unbind())
+                                    }),
+                                };
+                                if tx.send(py_result).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ = tx.closed() => break,
+                }
+            }
+        });
+
+        Ok(PyListIter {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _handle: handle,
         })
     }
 

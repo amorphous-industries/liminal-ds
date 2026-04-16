@@ -346,17 +346,17 @@ class LiminalDS:
         """
         ...
 
-    async def list_prefixes(
+    def list_prefixes(
         self,
         prefix: str | None = None,
-    ) -> list[str]:
+    ) -> AsyncIterator[str]:
         """List prefixes and leaf item names at a single hierarchy level.
 
         Uses S3's ``Delimiter`` parameter for server-side grouping,
         avoiding enumeration of all objects under the prefix.
 
-        Returns a list of strings: directory prefixes end with ``/``,
-        leaf item names do not.
+        Returns an async iterator of strings: directory prefixes end
+        with ``/``, leaf item names do not.
         """
         ...
 
