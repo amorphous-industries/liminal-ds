@@ -11,6 +11,8 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
+use uuid::Uuid;
+
 use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, SystemMetadata, json_codec,
@@ -1639,7 +1641,9 @@ impl PyLiminalDS {
     /// Logically delete multiple items according to a spec dict.
     ///
     /// - **names** — latest version of each is resolved and deleted.
-    /// - **versions** — each ``(name, version)`` pair is targeted directly.
+    /// - **versions** — each ``(name, version)`` or ``(name, version, id)``
+    ///   tuple is targeted directly. When the *id* (hex UUID) is provided,
+    ///   the deletion marker is written immediately without an S3 LIST call.
     ///   Multiple versions of the same item are supported.
     /// - **all_versions** — every live (non-deleted) version of each name
     ///   is enumerated and deleted.
@@ -1654,7 +1658,7 @@ impl PyLiminalDS {
         &self,
         py: Python<'py>,
         names: Vec<String>,
-        versions: Vec<(String, String)>,
+        versions: Vec<Bound<'py, PyTuple>>,
         all_versions: Vec<String>,
         prefixes: Vec<String>,
         concurrency: Option<usize>,
@@ -1666,21 +1670,42 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
-        let versioned_ts: Vec<(String, LdsTimestamp)> = versions
+        let versioned_ts: Vec<(String, LdsTimestamp, Option<Uuid>)> = versions
             .into_iter()
-            .map(|(name, version_str)| {
+            .map(|tup| {
+                let len = tup.len();
+                if len < 2 || len > 3 {
+                    return Err(PyValueError::new_err(format!(
+                        "versions entries must be (name, version) or (name, version, id); got {len}-tuple"
+                    )));
+                }
+                let name: String = tup.get_item(0)?.extract()?;
+                let version_str: String = tup.get_item(1)?.extract()?;
                 let ts = version_str
                     .parse::<LdsTimestamp>()
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                Ok((name, ts))
+                let id = if len == 3 {
+                    let id_obj = tup.get_item(2)?;
+                    if id_obj.is_none() {
+                        None
+                    } else {
+                        let id_str: String = id_obj.extract()?;
+                        let uuid = Uuid::parse_str(&id_str)
+                            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
+                        Some(uuid)
+                    }
+                } else {
+                    None
+                };
+                Ok((name, ts, id))
             })
             .collect::<PyResult<Vec<_>>>()?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-            let versioned_refs: Vec<(&str, &LdsTimestamp)> = versioned_ts
+            let versioned_refs: Vec<(&str, &LdsTimestamp, Option<Uuid>)> = versioned_ts
                 .iter()
-                .map(|(n, ts)| (n.as_str(), ts))
+                .map(|(n, ts, id)| (n.as_str(), ts, *id))
                 .collect();
             let all_version_refs: Vec<&str> = all_versions.iter().map(|s| s.as_str()).collect();
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();

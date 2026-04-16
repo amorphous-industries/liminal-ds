@@ -107,7 +107,7 @@ def _make_store(
         concurrency=None,
     ):
         deleted = list(names or [])
-        deleted.extend(name for name, _version in (versions or []))
+        deleted.extend(name for name, *_ in (versions or []))
         return {"deleted": deleted, "errors": []}
 
     store.batch_delete = AsyncMock(side_effect=_batch_delete)
@@ -213,10 +213,11 @@ class TestHardDelete:
         store.batch_delete.assert_called_once()
         call_kwargs = store.batch_delete.call_args
         versioned = sorted(call_kwargs.kwargs["versions"])
-        assert [name for name, _ in versioned] == ["sensors/humidity", "sensors/temp"]
-        # Versions should be the ones from enumeration
-        assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z")
-        assert versioned[1] == ("sensors/temp", "LDS20260307.000000.000000Z")
+        assert [name for name, *_ in versioned] == ["sensors/humidity", "sensors/temp"]
+        # Versions and ids should be the ones from enumeration
+        item_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z", item_id)
+        assert versioned[1] == ("sensors/temp", "LDS20260307.000000.000000Z", item_id)
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_exact_name_match(self):

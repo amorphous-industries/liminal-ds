@@ -53,10 +53,12 @@ pub struct LineageNode {
 pub struct BatchDeleteSpec<'a> {
     /// Bare item names — the latest version of each is resolved and deleted.
     pub names: Vec<&'a str>,
-    /// Explicit `(name, version)` pairs — each version is targeted directly,
-    /// with no latest-version scan. Multiple versions of the same item are
-    /// supported (unlike the old `versioned_names` HashMap approach).
-    pub versions: Vec<(&'a str, &'a LdsTimestamp)>,
+    /// Explicit `(name, version, id)` tuples — each version is targeted
+    /// directly, with no latest-version scan. Multiple versions of the same
+    /// item are supported. When the `id` is provided, the deletion marker is
+    /// written immediately (no S3 LIST call); when `None`, the id is resolved
+    /// via a LIST on the `objects/` prefix for that version.
+    pub versions: Vec<(&'a str, &'a LdsTimestamp, Option<Uuid>)>,
     /// Item names for which *every* live (non-deleted) version is deleted.
     /// Internally enumerates versions via [`LiminalDS::list_versions`].
     pub all_versions: Vec<&'a str>,
@@ -988,15 +990,20 @@ impl LiminalDS {
             }
         }
 
-        // -- versions (explicit (name, version) pairs) ----------------------
+        // -- versions (explicit (name, version, optional id) tuples) ---------
         let mut versioned_lookups: Vec<(String, LdsTimestamp)> = Vec::new();
-        for (name_str, version) in &spec.versions {
+        for (name_str, version, maybe_id) in &spec.versions {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
                 Ok(canonical) => {
                     let key = (canonical.clone(), (*version).clone());
                     if !targets.contains_key(&key) {
-                        versioned_lookups.push((canonical, (*version).clone()));
+                        if let Some(id) = maybe_id {
+                            // Caller already knows the id — skip LIST.
+                            targets.insert(key, *id);
+                        } else {
+                            versioned_lookups.push((canonical, (*version).clone()));
+                        }
                     }
                 }
                 Err(e) => {
@@ -1005,7 +1012,7 @@ impl LiminalDS {
             }
         }
 
-        {
+        if !versioned_lookups.is_empty() {
             let store = self.clone();
             let vlookup_results: Vec<(String, LdsTimestamp, Result<Option<Uuid>, LiminalDsError>)> =
                 stream::iter(versioned_lookups)

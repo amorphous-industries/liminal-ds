@@ -168,13 +168,13 @@ async def _logical_delete(
 
     Returns the set of item names that were logically deleted in this call.
     """
-    targets: list[tuple[str, str]] = []  # (name, version)
+    targets: list[tuple[str, str, str]] = []  # (name, version, id)
     for name, versions in versions_by_name.items():
         if not versions:
             continue
         latest = versions[-1]
         if not latest["is_deleted"]:
-            targets.append((name, latest["version"]))
+            targets.append((name, latest["version"], latest["id"]))
 
     if dry_run or not targets:
         return set()

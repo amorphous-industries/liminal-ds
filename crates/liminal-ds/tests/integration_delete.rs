@@ -474,10 +474,11 @@ async fn test_batch_delete_versions_multiple_same_item() {
     }
 
     // Delete the first and third versions via `versions`, leaving the second.
+    // Pass None for id to exercise the LIST-based resolution path.
     let result = store.batch_delete(&BatchDeleteSpec {
         versions: vec![
-            ("multi/item", &versions[0]),
-            ("multi/item", &versions[2]),
+            ("multi/item", &versions[0], None),
+            ("multi/item", &versions[2], None),
         ],
         ..Default::default()
     }).await;
@@ -571,4 +572,31 @@ async fn test_batch_delete_all_versions_skips_already_deleted() {
     }).await;
     assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
     assert_eq!(result.deleted.len(), 1, "only the live version should be deleted");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_versions_with_known_id() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    // Put an item and capture its metadata (which includes id).
+    let meta = store
+        .put("id/item", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    // Delete using the known id — this should skip the S3 LIST call.
+    let result = store.batch_delete(&BatchDeleteSpec {
+        versions: vec![("id/item", &meta.version, Some(meta.id))],
+        ..Default::default()
+    }).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(result.deleted.len(), 1);
+
+    // Item should be gone.
+    assert!(matches!(
+        store.get("id/item", None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
 }

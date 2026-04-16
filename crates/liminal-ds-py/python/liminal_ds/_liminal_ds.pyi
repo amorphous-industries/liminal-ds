@@ -392,7 +392,7 @@ class LiminalDS:
     async def batch_delete(
         self,
         names: list[str] = ...,
-        versions: list[tuple[str, str]] = ...,
+        versions: list[tuple[str, str] | tuple[str, str, str | None]] = ...,
         all_versions: list[str] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
@@ -400,8 +400,11 @@ class LiminalDS:
         """Logically delete multiple items according to a spec.
 
         - **names** — latest version of each is resolved and deleted.
-        - **versions** — each ``(name, version)`` pair is targeted directly.
-          Multiple versions of the same item are supported.
+        - **versions** — each ``(name, version)`` or
+          ``(name, version, id)`` tuple is targeted directly. When *id*
+          (hex UUID string) is provided, the deletion marker is written
+          immediately without an S3 LIST call. Multiple versions of the
+          same item are supported.
         - **all_versions** — every live (non-deleted) version of each name
           is enumerated and deleted.
         - **prefixes** — live items matching each prefix are discovered and
