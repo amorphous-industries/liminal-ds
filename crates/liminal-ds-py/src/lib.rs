@@ -1608,9 +1608,13 @@ impl PyLiminalDS {
 
     /// Write a deletion marker for `name`.
     ///
-    /// `name` may be a bare item name or an `lds://` URI matching the
-    /// store's write layer.  When `version` is provided, the marker
-    /// targets that specific version instead of the latest.
+    /// `name` may be a bare item name, a relative URI, or an `lds://` URI
+    /// matching the store's write layer. Relative and `lds://` URIs may
+    /// include ``?version=...`` to target a specific version.
+    ///
+    /// When `version` is provided, the marker targets that specific version
+    /// instead of the latest. If both `name` and `version` specify a
+    /// version, they must agree; otherwise an error is raised.
     #[pyo3(signature = (name, version=None))]
     fn delete<'py>(
         &self,

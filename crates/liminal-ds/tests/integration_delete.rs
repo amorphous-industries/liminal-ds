@@ -100,7 +100,7 @@ async fn test_delete_specific_version() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    // Put two versions of the same item.
+    // Put two versions of the same item with a small sleep to ensure distinct timestamps.
     let meta_v1 = store
         .put(
             "versioned/item",
@@ -110,6 +110,8 @@ async fn test_delete_specific_version() {
         )
         .await
         .expect("put v1 should succeed");
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
     let meta_v2 = store
         .put(

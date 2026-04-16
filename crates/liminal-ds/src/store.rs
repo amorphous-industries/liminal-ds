@@ -795,8 +795,13 @@ impl LiminalDS {
 
     /// Writes a deletion marker for `name` to the last layer.
     ///
-    /// When `version` is `Some`, the marker targets that specific version.
-    /// When `version` is `None`, the latest version is resolved and deleted.
+    /// `name` may be either a plain item name or an `lds://` URI. A version
+    /// may be provided either via the URI query (`?version=`) or via the
+    /// `version` parameter.
+    ///
+    /// When both the URI query and `version` provide a version, they must
+    /// match; otherwise an error is returned. When neither provides a
+    /// version, the latest version is resolved and deleted.
     ///
     /// Returns [`LiminalDsError::ItemNotFound`] if the item (or specific
     /// version) does not exist.
