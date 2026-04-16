@@ -799,8 +799,9 @@ impl LiminalDS {
     /// may be provided either via the URI query (`?version=`) or via the
     /// `version` parameter.
     ///
-    /// When both the URI query and `version` provide a version, they must
-    /// match; otherwise an error is returned. When neither provides a
+    /// When both the URI query and `version` provide a version,
+    /// `ConflictingVersion` is returned — provide the version in one
+    /// place only. When neither provides a
     /// version, the latest version is resolved and deleted.
     ///
     /// Returns [`LiminalDsError::ItemNotFound`] if the item (or specific

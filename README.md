@@ -265,6 +265,7 @@ let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
 
 store.delete("sensors/temperature/station42", None).await?;        // delete latest version
+// Assuming `v1` is an `LdsTimestamp` from a prior `put()` call:
 store.delete("sensors/temperature/station42", Some(&v1)).await?;   // delete a specific version
 let result = store.batch_delete(&["item1", "item2"], &["prefix/"], None).await;
 
@@ -346,6 +347,7 @@ async def main():
     results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
 
     await store.delete("sensors/temperature/station42")                   # delete latest version
+    # Assuming `v1` is a version string/datetime from a prior `put()` call:
     await store.delete("sensors/temperature/station42", version=v1)      # delete a specific version
     result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
 
