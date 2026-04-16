@@ -311,7 +311,7 @@ pub fn resolve_delete_target(
     Ok((name, effective_version))
 }
 
-/// Resolve input for read operations (get, get_metadata, list_versions).
+/// Resolve input for read operations (get, get_metadata, get_history).
 ///
 /// Accepts bare item names or absolute `lds://` URIs. Returns `(name, effective_version)`:
 /// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)

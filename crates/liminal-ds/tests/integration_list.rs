@@ -112,7 +112,7 @@ async fn test_list_includes_all_versions() {
 
 #[tokio::test]
 #[ignore]
-async fn test_list_versions() {
+async fn test_get_history() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -131,7 +131,7 @@ async fn test_list_versions() {
         .await
         .expect("third put");
 
-    let results = store.list_versions("readings/x").expect("list_versions should succeed").try_collect::<Vec<_>>().await.expect("list_versions collect");
+    let results = store.get_history("readings/x", false).expect("get_history should succeed").try_collect::<Vec<_>>().await.expect("get_history collect");
     assert_eq!(results.len(), 3, "expected 3 versions, got: {}", results.len());
     // Ascending order.
     assert!(results[0].0.version < results[1].0.version);
@@ -140,16 +140,16 @@ async fn test_list_versions() {
 
 #[tokio::test]
 #[ignore]
-async fn test_list_versions_not_found() {
+async fn test_get_history_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
     let results = store
-        .list_versions("nonexistent")
-        .expect("list_versions stream")
+        .get_history("nonexistent", false)
+        .expect("get_history stream")
         .try_collect::<Vec<_>>()
         .await
-        .expect("list_versions on empty store should return Ok, not an error");
+        .expect("get_history on empty store should return Ok, not an error");
     assert!(results.is_empty(), "expected empty vec for nonexistent item");
 }
 
@@ -192,7 +192,7 @@ async fn test_list_with_metadata_mixed_feather_and_json() {
 
 #[tokio::test]
 #[ignore]
-async fn test_list_versions_dotted_name() {
+async fn test_get_history_dotted_name() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -206,14 +206,14 @@ async fn test_list_versions_dotted_name() {
         .await
         .expect("second put");
 
-    let results = store.list_versions("config.json").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions should succeed");
+    let results = store.get_history("config.json", false).expect("get_history stream").try_collect::<Vec<_>>().await.expect("get_history should succeed");
     assert_eq!(results.len(), 2, "expected 2 versions of config.json, got: {}", results.len());
     assert!(results[0].0.version < results[1].0.version);
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_list_versions_dot_prefix_overlap() {
+async fn test_get_history_dot_prefix_overlap() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
@@ -227,13 +227,13 @@ async fn test_list_versions_dot_prefix_overlap() {
         .await
         .expect("put data.csv");
 
-    // list_versions("data") should return only the "data" item, not "data.csv"
-    let data_versions = store.list_versions("data").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions data");
+    // get_history("data") should return only the "data" item, not "data.csv"
+    let data_versions = store.get_history("data", false).expect("get_history stream").try_collect::<Vec<_>>().await.expect("get_history data");
     assert_eq!(data_versions.len(), 1, "expected 1 version of 'data', got: {}", data_versions.len());
     assert_eq!(data_versions[0].0.name, "data");
 
-    // list_versions("data.csv") should return only the "data.csv" item
-    let csv_versions = store.list_versions("data.csv").expect("list_versions stream").try_collect::<Vec<_>>().await.expect("list_versions data.csv");
+    // get_history("data.csv") should return only the "data.csv" item
+    let csv_versions = store.get_history("data.csv", false).expect("get_history stream").try_collect::<Vec<_>>().await.expect("get_history data.csv");
     assert_eq!(csv_versions.len(), 1, "expected 1 version of 'data.csv', got: {}", csv_versions.len());
     assert_eq!(csv_versions[0].0.name, "data.csv");
 }

@@ -336,12 +336,12 @@ async fn test_write_after_delete_multi_layer() {
 }
 
 // ---------------------------------------------------------------------------
-// list_versions across layers
+// get_history across layers
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore]
-async fn test_list_versions_multi_layer() {
+async fn test_get_history_multi_layer() {
     let root0 = test_root();
     let root1 = test_root();
 
@@ -361,11 +361,11 @@ async fn test_list_versions_multi_layer() {
         .await
         .unwrap();
 
-    // Both versions should appear in list_versions.
+    // Both versions should appear in get_history.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
     let versions: Vec<_> = store
-        .list_versions("sensor")
-        .expect("list_versions stream")
+        .get_history("sensor", false)
+        .expect("get_history stream")
         .try_collect()
         .await
         .unwrap();
@@ -436,8 +436,8 @@ async fn test_delete_specific_version_on_layer_restores_when_layer_popped() {
 
     // All three versions should be live.
     let versions: Vec<_> = store_base
-        .list_versions("sensor")
-        .expect("list_versions stream")
+        .get_history("sensor", false)
+        .expect("get_history stream")
         .try_collect()
         .await
         .unwrap();

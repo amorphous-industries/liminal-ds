@@ -199,7 +199,7 @@ async def _physical_delete(
     Phase 1 already discovered every version with its id.  For items that
     were logically deleted in phase 2 we synthesise the new deletion-marker
     entry (its key is deterministic) instead of re-fetching via
-    ``list_versions``.
+    ``get_history``.
     """
     # Synthesise deletion-marker entries for items deleted in phase 2.
     # Mutates versions_by_name in-place (consumed below in all_versions_flat).

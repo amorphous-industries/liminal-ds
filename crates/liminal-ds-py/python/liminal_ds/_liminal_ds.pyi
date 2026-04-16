@@ -50,7 +50,7 @@ MetadataDict = dict[str, Any]
 # Lightweight list-entry dict
 # ---------------------------------------------------------------------------
 #
-# Returned by ``list`` / ``list_versions`` when ``fetch_metadata=False``
+# Returned by ``list`` / ``get_history`` when ``fetch_metadata=False``
 # (the default).  No extra S3 round-trips beyond ``ListObjectsV2``.
 
 class ListEntryDict(TypedDict):
@@ -327,7 +327,10 @@ class LiminalDS:
         include_deleted: bool = False,
         fetch_metadata: bool = False,
     ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
-        """List items, optionally filtered by *prefix*.
+        """List all versions of all items matching *prefix*.
+
+        Every ``(name, version)`` pair is yielded — callers that want only the
+        latest version per item must reduce client-side.
 
         Returns an async iterator.  When *fetch_metadata* is ``False``
         (default), yields lightweight dicts with keys ``name``, ``version``,
@@ -344,30 +347,36 @@ class LiminalDS:
         ...
 
     @overload
-    def list_versions(
+    def get_history(
         self,
         name: str,
         fetch_metadata: Literal[False] = False,
+        include_deleted: bool = False,
     ) -> AsyncIterator[ListEntryDict]: ...
     @overload
-    def list_versions(
+    def get_history(
         self,
         name: str,
         *,
         fetch_metadata: Literal[True],
+        include_deleted: bool = False,
     ) -> AsyncIterator[MetadataDict]: ...
-    def list_versions(
+    def get_history(
         self,
         name: str,
         fetch_metadata: bool = False,
+        include_deleted: bool = False,
     ) -> AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict]:
-        """List all versions of *name*.
+        """Return the full version history of *name*.
 
         *name* may be a bare item name or an ``lds://`` URI.
 
         Returns an async iterator.  When *fetch_metadata* is ``False``
         (default), yields lightweight dicts.  When ``True``, yields full
         metadata dicts.
+
+        By default, deletion markers are excluded. Pass ``include_deleted=True``
+        to include them.
         """
         ...
 
@@ -551,7 +560,7 @@ async def get_lineage(
     depth:
         Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
     check_fresh:
-        When ``True``, calls ``list_versions`` per unique item to populate
+        When ``True``, calls ``get_history`` per unique item to populate
         ``latest_version``. **Warning:** incurs one extra S3 call per unique
         item in the graph.
     concurrency:

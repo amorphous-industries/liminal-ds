@@ -177,36 +177,36 @@ class TestList:
 
 
 # ---------------------------------------------------------------------------
-# list_versions
+# get_history
 # ---------------------------------------------------------------------------
 
 
-class TestListVersions:
-    async def test_list_versions_ascending_order(self, store):
+class TestGetHistory:
+    async def test_get_history_ascending_order(self, store):
         await store.put("item", b"v1", "binary")
         await store.put("item", b"v2", "binary")
         await store.put("item", b"v3", "binary")
 
-        versions = [v async for v in store.list_versions("item")]
+        versions = [v async for v in store.get_history("item")]
         assert len(versions) == 3
         # Versions should be in ascending LDS timestamp order
         cds_versions = [v["version"] for v in versions]
         assert cds_versions == sorted(cds_versions)
 
-    async def test_list_versions_includes_deletion_marker(self, store):
+    async def test_get_history_includes_deletion_marker(self, store):
         await store.put("item", b"data", "binary")
         await store.delete("item")
 
         # Deletion marker reuses the same (version, uuid) as the live version,
         # so dedup collapses them into one entry — the deletion marker wins.
-        versions = [v async for v in store.list_versions("item")]
+        versions = [v async for v in store.get_history("item", include_deleted=True)]
         assert len(versions) == 1
         assert versions[0]["is_deleted"]
 
-    async def test_list_versions_versioned_uri_raises(self, store):
-        """list_versions with a versioned URI should raise ValueError synchronously."""
+    async def test_get_history_versioned_uri_raises(self, store):
+        """get_history with a versioned URI should raise ValueError synchronously."""
         with pytest.raises(ValueError, match="[Vv]ersioned"):
-            store.list_versions("item?version=LDS20260308.143022.518734Z")
+            store.get_history("item?version=LDS20260308.143022.518734Z")
 
 
 # ---------------------------------------------------------------------------
@@ -378,11 +378,11 @@ class TestJsonMethods:
         with pytest.raises(ValueError, match="expected json"):
             await store.get_json("typed/binary_item")
 
-    async def test_list_versions(self, store):
+    async def test_get_history(self, store):
         await store.put_json("config/multi", {"v": 1})
         await store.put_json("config/multi", {"v": 2})
 
-        versions = [v async for v in store.list_versions("config/multi")]
+        versions = [v async for v in store.get_history("config/multi")]
         assert len(versions) == 2
         v_strs = [v["version"] for v in versions]
         assert v_strs == sorted(v_strs)
@@ -429,12 +429,12 @@ class TestFeatherMethods:
         with pytest.raises(ValueError, match="expected feather"):
             await store.get_feather("typed/json_for_arrow")
 
-    async def test_list_versions_and_delete(self, store):
+    async def test_get_history_and_delete(self, store):
         batch = pa.record_batch({"x": [1]})
         await store.put_feather("typed/arrow_versions", batch)
         await store.put_feather("typed/arrow_versions", batch)
 
-        versions = [v async for v in store.list_versions("typed/arrow_versions")]
+        versions = [v async for v in store.get_history("typed/arrow_versions")]
         assert len(versions) == 2
 
         await store.delete("typed/arrow_versions")
@@ -491,11 +491,11 @@ class TestBinaryMethods:
         meta = await store.put("typed/pdf", b"%PDF-1.4", "binary", mime_type="application/pdf")
         assert meta["content_type"]["mime_type"] == "application/pdf"
 
-    async def test_list_versions_and_delete(self, store):
+    async def test_get_history_and_delete(self, store):
         await store.put("typed/bin_versions", b"v1", "binary")
         await store.put("typed/bin_versions", b"v2", "binary")
 
-        versions = [v async for v in store.list_versions("typed/bin_versions")]
+        versions = [v async for v in store.get_history("typed/bin_versions")]
         assert len(versions) == 2
 
         await store.delete("typed/bin_versions")
@@ -622,10 +622,10 @@ class TestMetadataUri:
         assert all("uri" in m for m in items)
         assert all(m["uri"].startswith("lds://") for m in items)
 
-    async def test_list_versions_returns_uri(self, store):
+    async def test_get_history_returns_uri(self, store):
         await store.put("items/foo", b"v1", "binary")
         await store.put("items/foo", b"v2", "binary")
-        versions = [v async for v in store.list_versions("items/foo")]
+        versions = [v async for v in store.get_history("items/foo")]
         assert all("uri" in m for m in versions)
         # Each version should have a distinct URI
         uris = [m["uri"] for m in versions]

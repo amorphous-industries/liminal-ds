@@ -1554,16 +1554,20 @@ impl PyLiminalDS {
         })
     }
 
-    /// List all versions of ``name``.
+    /// Return the full version history of ``name``.
     ///
     /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
     /// (default), yields lightweight dicts.  When ``True``, yields full
     /// metadata dicts.
-    #[pyo3(signature = (name, fetch_metadata=false))]
-    fn list_versions(
+    ///
+    /// By default, deletion markers are excluded. Pass ``include_deleted=True``
+    /// to include them.
+    #[pyo3(signature = (name, fetch_metadata=false, include_deleted=false))]
+    fn get_history(
         &self,
         name: String,
         fetch_metadata: bool,
+        include_deleted: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
 
@@ -1582,7 +1586,7 @@ impl PyLiminalDS {
 
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             if fetch_metadata {
-                match inner.list_versions_with_metadata(&name) {
+                match inner.get_history_with_metadata(&name, include_deleted) {
                     Ok(stream) => {
                         drain_stream!(stream, tx, inner, metadata_to_dict);
                     }
@@ -1591,7 +1595,7 @@ impl PyLiminalDS {
                     }
                 }
             } else {
-                match inner.list_versions(&name) {
+                match inner.get_history(&name, include_deleted) {
                     Ok(stream) => {
                         drain_stream!(stream, tx, inner, list_entry_to_dict);
                     }
@@ -1969,7 +1973,7 @@ impl PyLdsUri {
 /// depth : int | None
 ///     Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
 /// check_fresh : bool
-///     When ``True``, calls ``list_versions`` per unique item to populate
+///     When ``True``, calls ``get_history`` per unique item to populate
 ///     ``latest_version``. **Warning:** incurs one extra S3 call per
 ///     unique item in the graph.
 /// concurrency : int | None
@@ -2054,7 +2058,7 @@ fn get_lineage<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// Async iterators for list / list_versions
+// Async iterators for list / get_history
 // ---------------------------------------------------------------------------
 
 /// Async iterator that yields list entries from a background Rust stream.

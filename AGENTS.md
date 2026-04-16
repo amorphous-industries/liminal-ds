@@ -78,8 +78,8 @@ All methods live directly on `LiminalDS`. All accept bare item names or `lds://`
 - `put(name, data, content_type, user_metadata, mime_type, compression)` → metadata — auto-serializes based on content_type
 - `get(name, version?)` → (data, metadata) — auto-deserializes based on stored content_type
 - `batch_get(uris, concurrency?)` → list of (data, metadata) or Exception — batch auto-deserialize
-- `list(prefix?, include_deleted?, fetch_metadata?)` → lightweight entries by default (name, version, is_deleted); pass `fetch_metadata=True` (Python) or use `list_with_metadata` (Rust) for full SystemMetadata
-- `list_versions(name, fetch_metadata?)` → all versions of a single item; same lightweight/full-metadata split as `list`
+- `list(prefix?, include_deleted?, fetch_metadata?)` → all `(name, version)` pairs matching the prefix; pass `fetch_metadata=True` (Python) or use `list_with_metadata` (Rust) for full SystemMetadata. Callers that want only the latest version per item must reduce client-side
+- `get_history(name, include_deleted?, fetch_metadata?)` → full version history of a single item; same lightweight/full-metadata split as `list`
 - `delete(name, version?)` → writes a deletion marker for the given version, or the latest if unspecified
 - `batch_delete(spec)` (Rust) / `batch_delete(names=..., versions=..., all_versions=..., prefixes=..., concurrency=...)` (Python) → batch delete with fields: `names` (latest version), `versions` (specific `(name, version)` pairs), `all_versions` (all live versions of each name), `prefixes`, `concurrency`
 
