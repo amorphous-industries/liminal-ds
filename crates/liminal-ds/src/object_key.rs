@@ -180,6 +180,20 @@ impl From<ParsedObjectKey> for ListEntry {
     }
 }
 
+/// An entry from a delimiter-based prefix listing that distinguishes
+/// directory prefixes from leaf items.
+///
+/// Generic over the leaf payload: `PrefixEntry<(ListEntry, usize)>` for
+/// lightweight listings, `PrefixEntry<SystemMetadata>` when full metadata
+/// is fetched.
+#[derive(Debug, Clone)]
+pub enum PrefixEntry<T> {
+    /// A directory prefix (trailing `/`). No metadata — synthetic grouping.
+    Directory(String),
+    /// A leaf item.
+    Leaf(T),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
