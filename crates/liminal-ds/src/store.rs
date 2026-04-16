@@ -21,9 +21,16 @@ use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
+    PrefixEntry,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri};
+
+/// Raw prefix entry carrying enough info for metadata fetches.
+enum PrefixEntryRaw {
+    Directory(String),
+    Leaf(ListEntry, usize),
+}
 
 /// A node in a lineage graph returned by [`get_lineage`].
 #[derive(Debug, Clone)]
@@ -569,24 +576,24 @@ impl LiminalDS {
     /// in sorted order, all versions of the same name are adjacent, so
     /// each leaf can be emitted as soon as a different name appears
     /// (or the layer's pagination ends).
-    pub fn list_prefixes(
+    /// Uninstrumented core of [`list_prefixes`] — yields `PrefixEntryRaw`
+    /// items that carry enough information for metadata fetches.
+    fn list_prefixes_raw(
         &self,
         prefix: Option<&str>,
-    ) -> Pin<Box<dyn Stream<Item = Result<String, LiminalDsError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntryRaw, LiminalDsError>> + Send + '_>> {
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
-        let span = tracing::debug_span!("list_prefixes", prefix = ?prefix);
-        debug!(parent: &span, "list_prefixes stream created");
 
-        let inner = Box::pin(try_stream! {
+        Box::pin(try_stream! {
             // Track names already resolved by higher-priority layers.
             let mut seen_dirs: HashSet<String> = HashSet::new();
             let mut seen_leaves: HashSet<String> = HashSet::new();
 
             // Process layers from highest (most authoritative) to lowest.
-            for (_layer_idx, layer) in self.layers.iter().enumerate().rev() {
+            for (layer_idx, layer) in self.layers.iter().enumerate().rev() {
                 let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
                     Some(bp) => bp,
                     None => continue,
@@ -600,7 +607,7 @@ impl LiminalDS {
                 // (name, version), so all versions of the same leaf are
                 // adjacent across pages.  We accumulate the current leaf
                 // and emit it when we see a new name (or finish the layer).
-                let mut current_leaf: Option<(String, LdsTimestamp, bool)> = None;
+                let mut current_leaf: Option<(String, LdsTimestamp, bool, Uuid, usize)> = None;
 
                 let mut continuation_token: Option<String> = None;
                 loop {
@@ -632,7 +639,7 @@ impl LiminalDS {
                                 if !item_prefix.is_empty()
                                     && seen_dirs.insert(item_prefix.to_string())
                                 {
-                                    yield item_prefix.to_string();
+                                    yield PrefixEntryRaw::Directory(item_prefix.to_string());
                                 }
                             }
                         }
@@ -655,31 +662,42 @@ impl LiminalDS {
                                 }
                                 let version = *parsed.version();
                                 let is_deleted = parsed.is_deleted();
+                                let id = parsed.id();
 
-                                if let Some((ref cur_name, _, _)) = current_leaf {
+                                if let Some((ref cur_name, _, _, _, _)) = current_leaf {
                                     if *cur_name != name {
                                         // New name — finalize the previous leaf.
-                                        let (prev_name, _, prev_deleted) =
+                                        let (prev_name, prev_version, prev_deleted, prev_id, prev_layer_idx) =
                                             current_leaf.take().unwrap();
                                         seen_leaves.insert(prev_name.clone());
                                         if !prev_deleted {
-                                            yield prev_name;
+                                            yield PrefixEntryRaw::Leaf(
+                                                ListEntry {
+                                                    name: prev_name,
+                                                    version: prev_version,
+                                                    is_deleted: false,
+                                                    id: prev_id,
+                                                },
+                                                prev_layer_idx,
+                                            );
                                         }
                                     }
                                 }
 
                                 match current_leaf {
-                                    Some((_, ref mut v, ref mut d)) => {
+                                    Some((_, ref mut v, ref mut d, ref mut cur_id, ref mut cur_layer_idx)) => {
                                         // Same name — keep latest version.
                                         if version > *v {
                                             *v = version;
                                             *d = is_deleted;
+                                            *cur_id = id;
+                                            *cur_layer_idx = layer_idx;
                                         } else if version == *v {
                                             *d = *d || is_deleted;
                                         }
                                     }
                                     None => {
-                                        current_leaf = Some((name, version, is_deleted));
+                                        current_leaf = Some((name, version, is_deleted, id, layer_idx));
                                     }
                                 }
                             }
@@ -695,16 +713,71 @@ impl LiminalDS {
                 }
 
                 // Finalize the last accumulated leaf for this layer.
-                if let Some((name, _, is_deleted)) = current_leaf.take() {
+                if let Some((name, version, is_deleted, id, leaf_layer_idx)) = current_leaf.take() {
                     seen_leaves.insert(name.clone());
                     if !is_deleted {
-                        yield name;
+                        yield PrefixEntryRaw::Leaf(
+                            ListEntry {
+                                name,
+                                version,
+                                is_deleted: false,
+                                id,
+                            },
+                            leaf_layer_idx,
+                        );
                     }
                 }
             }
-        });
+        })
+    }
 
+    pub fn list_prefixes(
+        &self,
+        prefix: Option<&str>,
+    ) -> Pin<Box<dyn Stream<Item = Result<String, LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list_prefixes", prefix = ?prefix);
+        debug!(parent: &span, "list_prefixes stream created");
+
+        let raw = self.list_prefixes_raw(prefix);
+        let inner = Box::pin(raw.map(|r| r.map(|e| match e {
+            PrefixEntryRaw::Directory(name) => name,
+            PrefixEntryRaw::Leaf(entry, _) => entry.name,
+        })));
         instrumented_list_stream(inner, span, "list_prefixes")
+    }
+
+    /// Returns a stream of [`PrefixEntry`] items — directory prefixes and
+    /// leaf items with full [`SystemMetadata`].
+    ///
+    /// Metadata fetches are pipelined with up to
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight.
+    pub fn list_prefixes_with_metadata(
+        &self,
+        prefix: Option<&str>,
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry, LiminalDsError>> + Send + '_>> {
+        let span = tracing::debug_span!("list_prefixes_with_metadata", prefix = ?prefix);
+        debug!(parent: &span, "list_prefixes_with_metadata stream created");
+
+        let raw_stream = self.list_prefixes_raw(prefix);
+        let store = self.clone();
+        let inner = Box::pin(
+            raw_stream
+                .map(move |result| {
+                    let store = store.clone();
+                    async move {
+                        match result? {
+                            PrefixEntryRaw::Directory(name) => Ok(PrefixEntry::Directory(name)),
+                            PrefixEntryRaw::Leaf(entry, layer_idx) => {
+                                let metadata =
+                                    store.fetch_metadata_for_entry(&entry, layer_idx).await?;
+                                Ok(PrefixEntry::Leaf(metadata))
+                            }
+                        }
+                    }
+                })
+                .buffered(Self::LIST_METADATA_CONCURRENCY),
+        );
+        instrumented_list_stream(inner, span, "list_prefixes_with_metadata")
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally

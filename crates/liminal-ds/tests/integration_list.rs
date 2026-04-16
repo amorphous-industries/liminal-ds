@@ -7,7 +7,7 @@ use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use liminal_ds::{ContentType, FeatherCompression, JsonCompression, LiminalDS};
+use liminal_ds::{ContentType, FeatherCompression, JsonCompression, LiminalDS, PrefixEntry};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -471,4 +471,155 @@ async fn test_list_prefixes_pagination() {
     // Drill into the prefix — should see all 1100 unique leaf names.
     let leaves: Vec<String> = store.list_prefixes(Some("item/")).try_collect().await.expect("list_prefixes item/");
     assert_eq!(leaves.len(), n, "expected {n} leaf entries under item/");
+}
+
+// ── list_prefixes_with_metadata ─────────────────────────────────────────
+
+/// Mixed dirs + leaves: dirs yield PrefixEntry::Directory, leaves yield
+/// PrefixEntry::Leaf with correct SystemMetadata fields.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_metadata_mixed() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let data_a = Bytes::from_static(b"hello");
+    let meta_a = store
+        .put("a", data_a.clone(), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put a");
+    store
+        .put("foo/b", Bytes::from_static(b"nested"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put foo/b");
+
+    let entries: Vec<PrefixEntry> = store
+        .list_prefixes_with_metadata(None)
+        .try_collect()
+        .await
+        .expect("list_prefixes_with_metadata");
+
+    let mut dirs = Vec::new();
+    let mut leaves = Vec::new();
+    for entry in &entries {
+        match entry {
+            PrefixEntry::Directory(name) => dirs.push(name.clone()),
+            PrefixEntry::Leaf(meta) => leaves.push(meta.clone()),
+        }
+    }
+    dirs.sort();
+    leaves.sort_by(|a, b| a.name.cmp(&b.name));
+
+    assert_eq!(dirs, vec!["foo/"], "directory prefixes");
+    assert_eq!(leaves.len(), 1, "one leaf at root level");
+    assert_eq!(leaves[0].name, "a");
+    assert_eq!(leaves[0].id, meta_a.id);
+    assert_eq!(leaves[0].size, data_a.len() as u64);
+}
+
+/// Deleted items should not appear in list_prefixes_with_metadata results.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_metadata_deleted_excluded() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store
+        .put("alive", Bytes::from_static(b"1"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put alive");
+    store
+        .put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put dead");
+    store.delete("dead", None).await.expect("delete dead");
+
+    let entries: Vec<PrefixEntry> = store
+        .list_prefixes_with_metadata(None)
+        .try_collect()
+        .await
+        .expect("list_prefixes_with_metadata");
+
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            PrefixEntry::Leaf(meta) => Some(meta.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["alive"], "deleted items should not appear");
+}
+
+/// Multi-layer dedup + deletion semantics with metadata.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_metadata_multi_layer() {
+    let root0 = test_root();
+    let root1 = test_root();
+
+    // Write to layer 0.
+    let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
+    store0
+        .put("shared", Bytes::from_static(b"l0"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put shared l0");
+    store0
+        .put("only-l0", Bytes::from_static(b"a"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put only-l0");
+    store0
+        .put("dir/x", Bytes::from_static(b"b"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put dir/x l0");
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Write to layer 1 (higher priority).
+    let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
+    let meta_shared = store1
+        .put("shared", Bytes::from_static(b"l1-value"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put shared l1");
+    store1
+        .put("only-l1", Bytes::from_static(b"c"), json_ct(), serde_json::Value::Null)
+        .await
+        .expect("put only-l1");
+
+    // Open combined store.
+    let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
+    let entries: Vec<PrefixEntry> = store
+        .list_prefixes_with_metadata(None)
+        .try_collect()
+        .await
+        .expect("list_prefixes_with_metadata");
+
+    let mut dirs = Vec::new();
+    let mut leaf_names: Vec<String> = Vec::new();
+    let mut shared_meta = None;
+    for entry in &entries {
+        match entry {
+            PrefixEntry::Directory(name) => dirs.push(name.clone()),
+            PrefixEntry::Leaf(meta) => {
+                if meta.name == "shared" {
+                    shared_meta = Some(meta.clone());
+                }
+                leaf_names.push(meta.name.clone());
+            }
+        }
+    }
+    leaf_names.sort();
+
+    assert!(dirs.contains(&"dir/".to_string()), "directory prefix present");
+    assert!(leaf_names.contains(&"shared".to_string()), "shared leaf present");
+    assert!(leaf_names.contains(&"only-l0".to_string()), "layer-0-only present");
+    assert!(leaf_names.contains(&"only-l1".to_string()), "layer-1-only present");
+    assert_eq!(
+        leaf_names.iter().filter(|n| n.as_str() == "shared").count(),
+        1,
+        "shared deduplicated"
+    );
+    // The higher layer's version should win — verify via metadata id.
+    let shared = shared_meta.expect("shared metadata should exist");
+    assert_eq!(shared.id, meta_shared.id, "higher layer version wins");
+    assert_eq!(shared.size, b"l1-value".len() as u64, "metadata reflects higher layer data");
 }
