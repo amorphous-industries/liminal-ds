@@ -709,9 +709,10 @@ class TestUriValidation:
         with pytest.raises(ValueError, match="does not match"):
             await store.get_json("lds://nonexistent-bucket/prefix/name")
 
-    async def test_delete_versioned_uri_raises(self, store):
-        """delete with a versioned URI should raise ValueError."""
-        with pytest.raises(ValueError, match="[Vv]ersioned"):
+    async def test_delete_versioned_uri_targets_version(self, store):
+        """delete with a versioned URI should target that specific version."""
+        # The item doesn't exist, so we expect ItemNotFound (KeyError), not ValueError.
+        with pytest.raises(KeyError):
             await store.delete("uri_test/x?version=LDS20260308.143022.518734Z")
 
 

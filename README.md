@@ -264,8 +264,10 @@ let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).awa
 let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
 
-store.delete("sensors/temperature/station42").await?;
-let result = store.batch_delete(&["item1", "item2"], &["prefix/"], None).await;
+store.delete("sensors/temperature/station42", None).await?;        // delete latest version
+// Assuming `v1` is an `LdsTimestamp` from a prior `put()` call:
+store.delete("sensors/temperature/station42", Some(&v1)).await?;   // delete a specific version
+let result = store.batch_delete(&["item1", "item2"], &[], &["prefix/"], None).await;
 
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
@@ -344,7 +346,9 @@ async def main():
     results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
 
-    await store.delete("sensors/temperature/station42")
+    await store.delete("sensors/temperature/station42")                   # delete latest version
+    # Assuming `v1` is a version string/datetime from a prior `put()` call:
+    await store.delete("sensors/temperature/station42", version=v1)      # delete a specific version
     result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
 
     # Lineage — trace data provenance across stores via user_metadata references.
@@ -387,8 +391,8 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | | `list_versions` | List all versions of a single item (Stream/AsyncIterator) |
 | | `list_versions_with_metadata` | List versions with full metadata (Rust only; use `fetch_metadata=True` in Python) |
-| **Delete** | `delete` | Write a deletion marker |
-| | `batch_delete` | Batch delete by names and/or prefixes |
+| **Delete** | `delete` | Write a deletion marker for latest or a specific version |
+| | `batch_delete` | Batch delete by names, versioned names, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
 ### Hard Deletion (`liminal-ds-deleter`)

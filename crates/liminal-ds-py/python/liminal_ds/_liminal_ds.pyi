@@ -371,24 +371,38 @@ class LiminalDS:
         """
         ...
 
-    async def delete(self, name: str) -> None:
+    async def delete(
+        self,
+        name: str,
+        version: VersionArg | None = None,
+    ) -> None:
         """Write a deletion marker for *name*.
 
-        *name* may be a bare item name or an unversioned ``lds://`` URI
-        matching the store's write layer.
+        *name* may be a bare item name, a relative URI, or an ``lds://`` URI
+        matching the store's write layer. Relative and ``lds://`` URIs may
+        include ``?version=...`` to target a specific version.
+
+        When *version* is provided, the marker targets that specific version
+        instead of the latest. If both *name* and *version* specify a
+        version, a ``ConflictingVersion`` error is raised — provide the
+        version in one place only.
         """
         ...
 
     async def batch_delete(
         self,
         names: list[str] = ...,
+        versioned_names: list[tuple[str, str]] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
     ) -> dict[str, list]:
-        """Logically delete multiple items by name and/or prefix.
+        """Logically delete multiple items by name, versioned name, and/or prefix.
 
-        For each name, a deletion marker is written directly.  For each prefix,
-        live items matching the prefix are discovered and then deleted.
+        For each *name*, the latest version is resolved and a deletion marker
+        is written. For each ``(name, version)`` pair in *versioned_names*,
+        the specified version is targeted directly (no latest-version scan).
+        For each prefix, live items matching the prefix are discovered and
+        then deleted.
 
         Returns a dict with ``deleted`` (list of names) and ``errors``
         (list of ``(name, message)`` pairs).

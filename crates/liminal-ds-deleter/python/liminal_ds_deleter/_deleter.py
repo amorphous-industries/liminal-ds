@@ -163,21 +163,24 @@ async def _logical_delete(
 ) -> set[str]:
     """Write deletion markers for items that aren't already logically deleted.
 
+    Uses ``versioned_names`` so each delete targets exactly the version
+    observed during enumeration — never re-resolves "latest".
+
     Returns the set of item names that were logically deleted in this call.
     """
-    names_to_delete: list[str] = []
+    targets: list[tuple[str, str]] = []  # (name, version)
     for name, versions in versions_by_name.items():
         if not versions:
             continue
         latest = versions[-1]
         if not latest["is_deleted"]:
-            names_to_delete.append(name)
+            targets.append((name, latest["version"]))
 
-    if dry_run or not names_to_delete:
+    if dry_run or not targets:
         return set()
 
     try:
-        batch_result = await store.batch_delete(names=names_to_delete)
+        batch_result = await store.batch_delete(versioned_names=targets)
     except Exception as exc:
         result.errors.append(f"Logical delete batch failed: {exc}")
         return set()
