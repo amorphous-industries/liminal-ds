@@ -525,14 +525,18 @@ def _feather_head_rows(data: Any, n: int = _FEATHER_HEAD_N) -> list[dict[str, An
 def _feather_summary(data: Any) -> dict[str, Any]:
     """Build a JSON-friendly summary of a feather RecordBatch."""
     try:
-        return {
+        summary: dict[str, Any] = {
             "num_rows": data.num_rows,
             "num_columns": data.num_columns,
             "schema": [{"name": field.name, "type": str(field.type)} for field in data.schema],
-            "head": _feather_head_rows(data, _FEATHER_HEAD_N),
         }
     except Exception:
         return {"repr": repr(data)}
+    try:
+        summary["head"] = _feather_head_rows(data, _FEATHER_HEAD_N)
+    except Exception:
+        summary["head"] = []
+    return summary
 
 
 def _print_feather(data: Any) -> None:
