@@ -99,15 +99,8 @@ def ls(
                     leaves = leaves[: limit - len(dirs)]
 
             if long and leaves:
-                sem = asyncio.Semaphore(64)
-
-                async def _fetch(name: str) -> dict:
-                    async with sem:
-                        return await store.get_metadata(name)
-
-                leaf_metadata = await asyncio.gather(
-                    *(_fetch(name) for name in leaves)
-                )
+                results = await store.batch_get_metadata(leaves)
+                leaf_metadata = [r for r in results if not isinstance(r, Exception)]
             else:
                 leaf_metadata = None
 
