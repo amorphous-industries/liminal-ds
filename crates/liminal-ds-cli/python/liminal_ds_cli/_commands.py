@@ -75,6 +75,21 @@ def ls(
     else:
         store = _default_store(ctx)
 
+    if not recursive and not long and versions_name is None:
+        entries: list[str] = _run(store.list_prefixes(prefix=prefix))
+        if limit is not None:
+            entries = entries[:limit]
+        dirs = [e for e in entries if e.endswith("/")]
+        leaves = [e for e in entries if not e.endswith("/")]
+        if json_output:
+            json_entries: list[dict] = [{"name": d, "type": "prefix"} for d in dirs]
+            json_entries.extend({"name": leaf} for leaf in leaves)
+            emit_json(json_entries)
+        else:
+            for e in dirs + leaves:
+                click.echo(e)
+        return
+
     async def _ls() -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if versions_name is not None:

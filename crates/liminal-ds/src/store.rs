@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -548,6 +548,104 @@ impl LiminalDS {
         let span = tracing::debug_span!("list", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list stream created");
         instrumented_list_stream(self.list_raw(prefix, include_deleted), span, "list")
+    }
+
+    /// Returns the first level of hierarchy under `prefix`, using S3's
+    /// `Delimiter` parameter for server-side grouping.
+    ///
+    /// Directory prefixes (item names containing `/` below the prefix) are
+    /// returned with a trailing `/`.  Leaf item names appear without a
+    /// trailing `/` and are deduplicated (only the unique name is returned,
+    /// not individual versions).
+    ///
+    /// Results are sorted, merged, and deduplicated across all layers.
+    #[instrument(level = "debug", skip(self), fields(prefix = ?prefix))]
+    pub async fn list_prefixes(
+        &self,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>, LiminalDsError> {
+        let s3_prefix = match prefix {
+            Some(p) if !p.is_empty() => format!("objects/{p}"),
+            _ => "objects/".to_string(),
+        };
+        let objects_offset = "objects/".len();
+
+        let mut entries: BTreeSet<String> = BTreeSet::new();
+
+        for layer in &self.layers {
+            let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
+                Some(bp) => bp,
+                None => continue,
+            };
+            let bucket = bucket_ref.to_string();
+            let key_prefix = key_prefix_ref.to_string();
+            let full_prefix = layer.full_key(&s3_prefix);
+            let key_prefix_slash = format!("{key_prefix}/");
+
+            let mut continuation_token: Option<String> = None;
+            loop {
+                let mut req = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&bucket)
+                    .prefix(&full_prefix)
+                    .delimiter("/");
+                if let Some(ref token) = continuation_token {
+                    req = req.continuation_token(token);
+                }
+                let resp = req.send().await.map_err(|e| {
+                    warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
+                    LiminalDsError::S3(e.to_string())
+                })?;
+
+                // Directory prefixes from S3's CommonPrefixes.
+                for cp in resp.common_prefixes() {
+                    if let Some(p) = cp.prefix() {
+                        let rel = if key_prefix.is_empty() {
+                            p.to_string()
+                        } else {
+                            p.strip_prefix(&key_prefix_slash)
+                                .unwrap_or(p)
+                                .to_string()
+                        };
+                        if let Some(item_prefix) = rel.strip_prefix("objects/") {
+                            if !item_prefix.is_empty() {
+                                entries.insert(item_prefix.to_string());
+                            }
+                        }
+                    }
+                }
+
+                // Leaf objects at this level.
+                for obj in resp.contents() {
+                    if let Some(key) = obj.key() {
+                        let rel = if key_prefix.is_empty() {
+                            key.to_string()
+                        } else {
+                            key.strip_prefix(&key_prefix_slash)
+                                .unwrap_or(key)
+                                .to_string()
+                        };
+                        if rel.len() > objects_offset {
+                            if let Some(parsed) = ParsedObjectKey::parse(&rel) {
+                                entries.insert(parsed.name().to_string());
+                            }
+                        }
+                    }
+                }
+
+                if resp.is_truncated().unwrap_or(false) {
+                    continuation_token =
+                        resp.next_continuation_token().map(|s| s.to_string());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let result: Vec<String> = entries.into_iter().collect();
+        debug!(count = result.len(), "list_prefixes completed");
+        Ok(result)
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
