@@ -79,7 +79,7 @@ def ls(
         # Fast path: use server-side delimiter listing. This intentionally
         # omits the version column for leaf items (similar to `aws s3 ls`
         # behavior) since list_prefixes returns only names, not versions.
-        entries: list[str] = _run(store.list_prefixes(prefix=prefix))
+        entries: list[str] = _run(lambda: store.list_prefixes(prefix=prefix))
         dirs = [e for e in entries if e.endswith("/")]
         leaves = [e for e in entries if not e.endswith("/")]
         # Apply limit after grouping, with directories shown first (matching

@@ -1,6 +1,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -271,4 +272,201 @@ async fn test_list_excludes_deleted_by_default() {
         results_all.iter().any(|(entry, _)| entry.is_deleted),
         "include_deleted=true should contain deletion markers"
     );
+}
+
+// ---------------------------------------------------------------------------
+// list_prefixes() tests
+// ---------------------------------------------------------------------------
+
+fn json_ct() -> ContentType {
+    ContentType::Json { compression: JsonCompression::None }
+}
+
+fn binary_ct() -> ContentType {
+    ContentType::Binary {
+        mime_type: "application/octet-stream".to_string(),
+    }
+}
+
+/// Basic hierarchy: items at multiple levels produce directory prefixes and leaf entries.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_basic_hierarchy() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("a", Bytes::from_static(b"1"), json_ct(), serde_json::Value::Null).await.expect("put a");
+    store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
+    store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
+
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    assert_eq!(prefixes, vec!["a", "foo/"]);
+}
+
+/// With a prefix filter, only the sub-hierarchy under that prefix is returned.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_with_prefix() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("a", Bytes::from_static(b"1"), json_ct(), serde_json::Value::Null).await.expect("put a");
+    store.put("foo/b", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put foo/b");
+    store.put("foo/bar/c", Bytes::from_static(b"3"), json_ct(), serde_json::Value::Null).await.expect("put foo/bar/c");
+
+    let prefixes = store.list_prefixes(Some("foo/")).await.expect("list_prefixes with prefix");
+    assert_eq!(prefixes, vec!["foo/b", "foo/bar/"]);
+}
+
+/// Multiple versions of the same leaf item produce a single entry (deduplication).
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_leaf_dedup() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("item", Bytes::from_static(b"v1"), json_ct(), serde_json::Value::Null).await.expect("put v1");
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    store.put("item", Bytes::from_static(b"v2"), json_ct(), serde_json::Value::Null).await.expect("put v2");
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    store.put("item", Bytes::from_static(b"v3"), json_ct(), serde_json::Value::Null).await.expect("put v3");
+
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    assert_eq!(prefixes, vec!["item"], "multiple versions should produce a single leaf entry");
+}
+
+/// Deleted items should not appear in list_prefixes results.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_deletion_markers_excluded() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    store.put("alive", Bytes::from_static(b"1"), json_ct(), serde_json::Value::Null).await.expect("put alive");
+    store.put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put dead");
+    store.delete("dead", None).await.expect("delete dead");
+
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    assert_eq!(prefixes, vec!["alive"], "deleted items should not appear");
+}
+
+/// Prefixes from different layers are merged and deduplicated.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_multi_layer_merge() {
+    let root0 = test_root();
+    let root1 = test_root();
+
+    // Write to layer 0.
+    let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
+    store0.put("shared", Bytes::from_static(b"l0"), json_ct(), serde_json::Value::Null).await.expect("put shared l0");
+    store0.put("only-l0", Bytes::from_static(b"a"), json_ct(), serde_json::Value::Null).await.expect("put only-l0");
+    store0.put("dir/x", Bytes::from_static(b"b"), json_ct(), serde_json::Value::Null).await.expect("put dir/x l0");
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Write to layer 1.
+    let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
+    store1.put("shared", Bytes::from_static(b"l1"), json_ct(), serde_json::Value::Null).await.expect("put shared l1");
+    store1.put("only-l1", Bytes::from_static(b"c"), json_ct(), serde_json::Value::Null).await.expect("put only-l1");
+    store1.put("dir/y", Bytes::from_static(b"d"), json_ct(), serde_json::Value::Null).await.expect("put dir/y l1");
+
+    // Open combined store.
+    let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+
+    assert!(prefixes.contains(&"shared".to_string()), "shared leaf should appear once");
+    assert!(prefixes.contains(&"only-l0".to_string()), "layer-0-only leaf should appear");
+    assert!(prefixes.contains(&"only-l1".to_string()), "layer-1-only leaf should appear");
+    assert!(prefixes.contains(&"dir/".to_string()), "directory prefix should appear once");
+    // "shared" should appear exactly once (deduped across layers).
+    assert_eq!(
+        prefixes.iter().filter(|p| p.as_str() == "shared").count(),
+        1,
+        "shared should be deduplicated"
+    );
+}
+
+/// Cross-layer deletion: higher layer deletes an item that exists in a lower layer.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_cross_layer_deletion() {
+    let root0 = test_root();
+    let root1 = test_root();
+
+    // Layer 0: write a live item.
+    let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
+    store0.put("doomed", Bytes::from_static(b"alive"), json_ct(), serde_json::Value::Null).await.expect("put doomed");
+    store0.put("survivor", Bytes::from_static(b"ok"), json_ct(), serde_json::Value::Null).await.expect("put survivor");
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Layer 1 (higher): delete "doomed".
+    let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
+    store1.put("doomed", Bytes::from_static(b"temp"), json_ct(), serde_json::Value::Null).await.expect("put doomed l1");
+    store1.delete("doomed", None).await.expect("delete doomed l1");
+
+    // Open combined store — higher layer's deletion should win.
+    let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+
+    assert!(
+        prefixes.contains(&"survivor".to_string()),
+        "survivor should still appear"
+    );
+    assert!(
+        !prefixes.contains(&"doomed".to_string()),
+        "doomed should be excluded — deleted in higher layer"
+    );
+}
+
+/// Empty store returns an empty vec.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_empty() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    assert!(prefixes.is_empty(), "empty store should return empty vec");
+}
+
+/// Enough items to trigger multi-page S3 responses (>1000 keys).
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_pagination() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.expect("new");
+
+    let n = 1100usize;
+    let payload = Bytes::from_static(b"x");
+    let ct = binary_ct();
+
+    // Put items with bounded concurrency to avoid overwhelming S3.
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut handles = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = store.clone();
+        let p = payload.clone();
+        let c = ct.clone();
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let name = format!("item/{:04}", i);
+        handles.push(tokio::spawn(async move {
+            s.put(&name, p, c, serde_json::Value::Null)
+                .await
+                .unwrap_or_else(|e| panic!("put {name} failed: {e}"));
+            drop(permit);
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+
+    let prefixes = store.list_prefixes(None).await.expect("list_prefixes");
+    // All items are under "item/", so we should see a single directory prefix.
+    assert_eq!(prefixes, vec!["item/"], "all 1100 items are under item/");
+
+    // Drill into the prefix — should see all 1100 unique leaf names.
+    let leaves = store.list_prefixes(Some("item/")).await.expect("list_prefixes item/");
+    assert_eq!(leaves.len(), n, "expected {n} leaf entries under item/");
 }
