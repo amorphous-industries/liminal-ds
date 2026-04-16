@@ -1614,7 +1614,8 @@ impl PyLiminalDS {
     ///
     /// When `version` is provided, the marker targets that specific version
     /// instead of the latest. If both `name` and `version` specify a
-    /// version, they must agree; otherwise an error is raised.
+    /// version, a `ConflictingVersion` error is raised — provide the
+    /// version in one place only.
     #[pyo3(signature = (name, version=None))]
     fn delete<'py>(
         &self,
