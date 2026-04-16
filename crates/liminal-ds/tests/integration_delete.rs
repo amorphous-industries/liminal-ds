@@ -487,16 +487,15 @@ async fn test_batch_delete_versions_multiple_same_item() {
     assert_eq!(result.deleted.len(), 2);
 
     // Confirm exactly which versions have deletion markers via list_versions.
+    // Dedup collapses each (name, version) to one entry — deletion markers
+    // replace the live entry for the same version.
     let all = store
         .list_versions("multi/item")
         .expect("list_versions stream")
         .try_collect::<Vec<_>>()
         .await
         .expect("list_versions should succeed");
-    // 3 original versions + 2 deletion markers = 5 entries.
-    assert_eq!(all.len(), 5, "expected 3 originals + 2 deletion markers");
-    // Versions 0 and 2 should each have a deletion marker (is_deleted == true),
-    // while version 1 should remain live.
+    assert_eq!(all.len(), 3, "3 versions (2 deleted, 1 live) after dedup");
     let deleted_versions: Vec<_> = all.iter().filter(|(e, _)| e.is_deleted).map(|(e, _)| &e.version).collect();
     assert_eq!(deleted_versions.len(), 2);
     assert!(deleted_versions.iter().any(|v| *v == &versions[0]), "v0 should be deleted");
