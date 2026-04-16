@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import click
 from liminal_ds import LiminalDS
 
-from liminal_ds_cli._commands import cat, get, info, layers, lineage, ls, put, rm
+from liminal_ds_cli._commands import cat, get, history, info, layers, lineage, ls, put, rm
 
 CONFIG_PATH = Path.home() / ".config" / "liminal_ds" / "config.toml"
 
@@ -159,6 +159,7 @@ def cli(ctx: click.Context, store: tuple[str, ...], json_output: bool) -> None:
 cli.add_command(ls)
 cli.add_command(cat)
 cli.add_command(get)
+cli.add_command(history)
 cli.add_command(info)
 cli.add_command(put)
 cli.add_command(rm)
