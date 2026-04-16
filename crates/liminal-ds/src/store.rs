@@ -1057,7 +1057,7 @@ impl LiminalDS {
         }
 
         // -- names (latest version of each) ---------------------------------
-        let mut name_set: HashSet<String> = HashSet::new();
+        let mut name_set: HashSet<String> = HashSet::with_capacity(spec.names.len());
         for name_str in &spec.names {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
