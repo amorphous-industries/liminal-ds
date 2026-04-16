@@ -72,15 +72,13 @@ async def _async_iter(items):
 def _make_store(
     *,
     list_results: list[dict] | None = None,
-    list_versions_results: dict[str, list[dict]] | None = None,
 ) -> AsyncMock:
     """Build a mock store.
 
     *list_results* provides lightweight dicts for ``list(fetch_metadata=False)``.
-    *list_versions_results* maps item names to version lists for ``list_versions()``.
 
-    ``list`` and ``list_versions`` now return async iterators (consumed via
-    ``async for``), so the mocks return async generators rather than lists.
+    ``list`` returns an async iterator (consumed via ``async for``), so
+    the mock returns an async generator rather than a list.
     """
     store = AsyncMock()
     store.layers = [ROOT]
@@ -92,16 +90,15 @@ def _make_store(
 
     store.list = MagicMock(side_effect=_list)
 
-    lv = list_versions_results or {}
-
-    def _list_versions(name, fetch_metadata=False):
-        return _async_iter(lv.get(name, []))
-
-    store.list_versions = MagicMock(side_effect=_list_versions)
-
-    async def _batch_delete(names=None, versioned_names=None, prefixes=None, concurrency=None):
+    async def _batch_delete(
+        names=None,
+        versions=None,
+        all_versions=None,
+        prefixes=None,
+        concurrency=None,
+    ):
         deleted = list(names or [])
-        deleted.extend(name for name, _version in (versioned_names or []))
+        deleted.extend(name for name, *_ in (versions or []))
         return {"deleted": deleted, "errors": []}
 
     store.batch_delete = AsyncMock(side_effect=_batch_delete)
@@ -184,15 +181,7 @@ class TestHardDelete:
 
         v1 = _lightweight("sensors/temp", "LDS20260307.000000.000000Z")
         v2 = _lightweight("sensors/humidity", "LDS20260307.000000.000001Z")
-        v1_full = _meta("sensors/temp", "LDS20260307.000000.000000Z")
-        v2_full = _meta("sensors/humidity", "LDS20260307.000000.000001Z")
-        store = _make_store(
-            list_results=[v1, v2],
-            list_versions_results={
-                "sensors/temp": [v1_full],
-                "sensors/humidity": [v2_full],
-            },
-        )
+        store = _make_store(list_results=[v1, v2])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -203,14 +192,15 @@ class TestHardDelete:
 
         assert len(result.items) == 2
         store.list.assert_called_once()
-        # Both items are live → batch_delete called with versioned_names
+        # Both items are live → batch_delete called with versions
         store.batch_delete.assert_called_once()
         call_kwargs = store.batch_delete.call_args
-        versioned = sorted(call_kwargs.kwargs["versioned_names"])
-        assert [name for name, _ in versioned] == ["sensors/humidity", "sensors/temp"]
-        # Versions should be the ones from enumeration
-        assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z")
-        assert versioned[1] == ("sensors/temp", "LDS20260307.000000.000000Z")
+        versioned = sorted(call_kwargs.kwargs["versions"])
+        assert [name for name, *_ in versioned] == ["sensors/humidity", "sensors/temp"]
+        # Versions and ids should be the ones from enumeration
+        item_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        assert versioned[0] == ("sensors/humidity", "LDS20260307.000000.000001Z", item_id)
+        assert versioned[1] == ("sensors/temp", "LDS20260307.000000.000000Z", item_id)
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_exact_name_match(self):
@@ -218,11 +208,7 @@ class TestHardDelete:
         from liminal_ds_deleter import hard_delete
 
         v1 = _lightweight("myitem", "LDS20260307.000000.000000Z")
-        v1_full = _meta("myitem", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_results=[v1],
-            list_versions_results={"myitem": [v1_full]},
-        )
+        store = _make_store(list_results=[v1])
 
         with patch("liminal_ds_deleter._s3.boto3") as mock_boto3:
             mock_s3 = MagicMock()
@@ -328,11 +314,7 @@ class TestHardDelete:
         from liminal_ds_deleter import hard_delete
 
         v1 = _lightweight("item", "LDS20260307.000000.000000Z")
-        v1_full = _meta("item", "LDS20260307.000000.000000Z")
-        store = _make_store(
-            list_results=[v1],
-            list_versions_results={"item": [v1_full]},
-        )
+        store = _make_store(list_results=[v1])
         store.batch_delete = AsyncMock(
             return_value={"deleted": [], "errors": [("item", "transient error")]}
         )

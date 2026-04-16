@@ -6,7 +6,7 @@ use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use liminal_ds::{ContentType, FeatherCompression, LiminalDsError, LiminalDS};
+use liminal_ds::{BatchDeleteSpec, ContentType, FeatherCompression, LiminalDsError, LiminalDS};
 use liminal_ds::LdsTimestamp;
 use uuid::Uuid;
 
@@ -241,7 +241,10 @@ async fn test_batch_delete_by_names() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&["bd/a", "bd/b"], &[], &[], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec {
+        names: vec!["bd/a", "bd/b"],
+        ..Default::default()
+    }).await;
     assert_eq!(result.deleted.len(), 2);
     assert!(result.errors.is_empty());
 
@@ -265,7 +268,10 @@ async fn test_batch_delete_by_prefix() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&[], &[], &["pfx/"], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec {
+        prefixes: vec!["pfx/"],
+        ..Default::default()
+    }).await;
     assert_eq!(result.deleted.len(), 2);
     assert!(result.errors.is_empty());
 
@@ -282,7 +288,7 @@ async fn test_batch_delete_empty_is_noop() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    let result = store.batch_delete(&[], &[], &[], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec::default()).await;
     assert!(result.deleted.is_empty());
     assert!(result.errors.is_empty());
 }
@@ -293,7 +299,10 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    let mut result = store.batch_delete(&["good", "bad.LDS.name"], &[], &[], None).await;
+    let mut result = store.batch_delete(&BatchDeleteSpec {
+        names: vec!["good", "bad.LDS.name"],
+        ..Default::default()
+    }).await;
     // Neither item exists — both are errors now.
     assert!(result.deleted.is_empty());
     assert_eq!(result.errors.len(), 2);
@@ -317,7 +326,11 @@ async fn test_batch_delete_deduplicates_names_and_prefixes() {
         .unwrap();
 
     // Pass the same item both as an explicit name and via prefix expansion.
-    let result = store.batch_delete(&["dup/item"], &[], &["dup/"], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec {
+        names: vec!["dup/item"],
+        prefixes: vec!["dup/"],
+        ..Default::default()
+    }).await;
     // Should still only appear once in the deleted list.
     assert_eq!(result.deleted.len(), 1);
     assert_eq!(result.deleted[0], "dup/item");
@@ -395,7 +408,11 @@ async fn test_batch_delete_removes_from_list() {
             .unwrap();
     }
 
-    let result = store.batch_delete(&["bl/a"], &[], &["bl/b"], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec {
+        names: vec!["bl/a"],
+        prefixes: vec!["bl/b"],
+        ..Default::default()
+    }).await;
     assert!(result.errors.is_empty());
 
     let results: Vec<_> = store.list(Some("bl/"), false).try_collect().await.expect("list should succeed");
@@ -420,7 +437,10 @@ async fn test_batch_delete_with_absolute_uri() {
     let lds_root = root.replace("s3://", "lds://");
     let abs_uri = format!("{lds_root}/uri/item");
 
-    let result = store.batch_delete(&[abs_uri.as_str()], &[], &[], None).await;
+    let result = store.batch_delete(&BatchDeleteSpec {
+        names: vec![abs_uri.as_str()],
+        ..Default::default()
+    }).await;
     assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
     assert_eq!(result.deleted.len(), 1);
 
@@ -430,4 +450,168 @@ async fn test_batch_delete_with_absolute_uri() {
         !results.iter().any(|(e, _)| e.name == "uri/item"),
         "item deleted via lds:// URI should not appear in list"
     );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_versions_multiple_same_item() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    // Put three versions of the same item.
+    let mut versions = Vec::new();
+    for i in 0..3u8 {
+        let meta = store
+            .put(
+                "multi/item",
+                Bytes::from(vec![i]),
+                binary_ct(),
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+        versions.push(meta.version);
+    }
+
+    // Delete the first and third versions via `versions`, leaving the second.
+    // Pass None for id to exercise the LIST-based resolution path.
+    let result = store.batch_delete(&BatchDeleteSpec {
+        versions: vec![
+            ("multi/item", &versions[0], None),
+            ("multi/item", &versions[2], None),
+        ],
+        ..Default::default()
+    }).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    // Both deletions target the same name, so "multi/item" appears twice.
+    assert_eq!(result.deleted.len(), 2);
+
+    // Confirm exactly which versions have deletion markers via list_versions.
+    // Dedup collapses each (name, version) to one entry — deletion markers
+    // replace the live entry for the same version.
+    let all = store
+        .list_versions("multi/item")
+        .expect("list_versions stream")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list_versions should succeed");
+    assert_eq!(all.len(), 3, "3 versions (2 deleted, 1 live) after dedup");
+    let deleted_versions: Vec<_> = all.iter().filter(|(e, _)| e.is_deleted).map(|(e, _)| &e.version).collect();
+    assert_eq!(deleted_versions.len(), 2);
+    assert!(deleted_versions.iter().any(|v| *v == &versions[0]), "v0 should be deleted");
+    assert!(deleted_versions.iter().any(|v| *v == &versions[2]), "v2 should be deleted");
+
+    // The second version should still be accessible.
+    let (data, _, _) = store.get("multi/item", Some(&versions[1])).await.unwrap();
+    assert_eq!(data.as_ref(), &[1u8]);
+
+    // The first and third should be gone.
+    assert!(matches!(
+        store.get("multi/item", Some(&versions[0])).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+    assert!(matches!(
+        store.get("multi/item", Some(&versions[2])).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_all_versions() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    // Put three versions of "av/item" and one unrelated item.
+    for i in 0..3u8 {
+        store
+            .put(
+                "av/item",
+                Bytes::from(vec![i]),
+                binary_ct(),
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .put("av/other", Bytes::from_static(b"keep"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    let result = store.batch_delete(&BatchDeleteSpec {
+        all_versions: vec!["av/item"],
+        ..Default::default()
+    }).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    // All three versions should be deleted.
+    assert_eq!(result.deleted.len(), 3);
+
+    // list_versions should show all as deleted.
+    let entries: Vec<_> = store
+        .list_versions("av/item")
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        entries.iter().all(|(e, _)| e.is_deleted),
+        "all versions should be marked deleted"
+    );
+
+    // The unrelated item should still be accessible.
+    store.get("av/other", None).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_all_versions_skips_already_deleted() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    // Put two versions, delete the first manually.
+    let v1 = store
+        .put("skip/item", Bytes::from_static(b"v1"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+    store
+        .put("skip/item", Bytes::from_static(b"v2"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+    store.delete("skip/item", Some(&v1.version)).await.unwrap();
+
+    // all_versions should only delete the live version (v2), not re-mark v1.
+    let result = store.batch_delete(&BatchDeleteSpec {
+        all_versions: vec!["skip/item"],
+        ..Default::default()
+    }).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(result.deleted.len(), 1, "only the live version should be deleted");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_batch_delete_versions_with_known_id() {
+    let root = test_root();
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+
+    // Put an item and capture its metadata (which includes id).
+    let meta = store
+        .put("id/item", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    // Delete using the known id — this should skip the S3 LIST call.
+    let result = store.batch_delete(&BatchDeleteSpec {
+        versions: vec![("id/item", &meta.version, Some(meta.id))],
+        ..Default::default()
+    }).await;
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(result.deleted.len(), 1);
+
+    // Item should be gone.
+    assert!(matches!(
+        store.get("id/item", None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
 }

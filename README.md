@@ -212,7 +212,7 @@ A store can consist of multiple **layers**, each an independent S3 root (e.g. `s
 ### Rust
 
 ```rust
-use liminal_ds::{LiminalDS, FeatherCompression, JsonCompression, ContentType};
+use liminal_ds::{LiminalDS, BatchDeleteSpec, FeatherCompression, JsonCompression, ContentType};
 use bytes::Bytes;
 
 let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?;
@@ -267,7 +267,11 @@ let results = store.batch_get_metadata(&[("item1", None)], None).await;
 store.delete("sensors/temperature/station42", None).await?;        // delete latest version
 // Assuming `v1` is an `LdsTimestamp` from a prior `put()` call:
 store.delete("sensors/temperature/station42", Some(&v1)).await?;   // delete a specific version
-let result = store.batch_delete(&["item1", "item2"], &[], &["prefix/"], None).await;
+let result = store.batch_delete(&BatchDeleteSpec {
+    names: vec!["item1", "item2"],
+    prefixes: vec!["prefix/"],
+    ..Default::default()
+}).await;
 
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
@@ -392,7 +396,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `list_versions` | List all versions of a single item (Stream/AsyncIterator) |
 | | `list_versions_with_metadata` | List versions with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for latest or a specific version |
-| | `batch_delete` | Batch delete by names, versioned names, and/or prefixes |
+| | `batch_delete` | Batch delete by names, specific versions, all versions, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
 ### Hard Deletion (`liminal-ds-deleter`)

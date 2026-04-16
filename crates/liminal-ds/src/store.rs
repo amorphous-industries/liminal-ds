@@ -45,6 +45,31 @@ pub struct LineageNode {
     pub latest_version: Option<LdsTimestamp>,
 }
 
+/// Declarative specification for a [`LiminalDS::batch_delete`] operation.
+///
+/// Each field targets items in a different way; all fields are additive.
+/// An empty spec is a no-op.
+#[derive(Debug, Default)]
+pub struct BatchDeleteSpec<'a> {
+    /// Bare item names — the latest version of each is resolved and deleted.
+    pub names: Vec<&'a str>,
+    /// Explicit `(name, version, id)` tuples — each version is targeted
+    /// directly, with no latest-version scan. Multiple versions of the same
+    /// item are supported. When the `id` is provided, the deletion marker is
+    /// written immediately (no S3 LIST call); when `None`, the id is resolved
+    /// via a LIST on the `objects/` prefix for that version.
+    pub versions: Vec<(&'a str, &'a LdsTimestamp, Option<Uuid>)>,
+    /// Item names for which *every* live (non-deleted) version is deleted.
+    /// Internally enumerates versions via [`LiminalDS::list_versions`].
+    pub all_versions: Vec<&'a str>,
+    /// Prefix strings — live items matching each prefix are discovered via
+    /// [`LiminalDS::list`] and then deleted.
+    pub prefixes: Vec<&'a str>,
+    /// Maximum number of in-flight S3 PutObject calls.
+    /// Defaults to 16 — a conservative limit for write operations.
+    pub concurrency: Option<usize>,
+}
+
 /// Result of a [`LiminalDS::batch_delete`] operation.
 #[derive(Debug)]
 pub struct BatchDeleteResult {
@@ -846,36 +871,32 @@ impl LiminalDS {
         Ok(())
     }
 
-    /// Logically delete multiple items by name, versioned name, and/or prefix.
+    /// Logically delete multiple items according to a [`BatchDeleteSpec`].
     ///
-    /// For each entry in `names`, the latest version is resolved and a deletion
-    /// marker is written. For each entry in `versioned_names`, the specified
-    /// version is resolved directly (no latest-version scan). Names that do not
-    /// exist are reported as [`LiminalDsError::ItemNotFound`] in
-    /// [`BatchDeleteResult::errors`].
-    /// For each entry in `prefixes`, live items matching the prefix are
-    /// discovered via [`list`] and then deletion markers are written for each.
+    /// - **`names`** — latest version of each name is resolved and deleted.
+    /// - **`versions`** — each `(name, version)` pair is targeted directly
+    ///   (no latest-version scan). Multiple versions of the same item are
+    ///   supported.
+    /// - **`all_versions`** — every live (non-deleted) version of each name
+    ///   is enumerated via [`list_versions`] and deleted.
+    /// - **`prefixes`** — live items matching each prefix are discovered via
+    ///   [`list`] and deleted.
     ///
-    /// **Note:** prefix expansion and deletion are not atomic. Items written
-    /// under a prefix after expansion begins may not be deleted.
+    /// All fields are additive. Duplicate targets (same name + version) are
+    /// coalesced so each version is deleted at most once.
     ///
-    /// `concurrency` caps the number of in-flight S3 PutObject calls.
-    /// Defaults to 16 — a conservative limit for write operations.
-    #[instrument(level = "debug", skip(self, names, versioned_names, prefixes), fields(
-        name_count = names.len(),
-        versioned_name_count = versioned_names.len(),
-        prefix_count = prefixes.len(),
-        concurrency,
+    /// **Note:** prefix and `all_versions` expansion are not atomic — items
+    /// written after expansion begins may not be deleted.
+    #[instrument(level = "debug", skip(self, spec), fields(
+        name_count = spec.names.len(),
+        version_count = spec.versions.len(),
+        all_versions_count = spec.all_versions.len(),
+        prefix_count = spec.prefixes.len(),
+        concurrency = spec.concurrency.unwrap_or(16),
     ))]
-    pub async fn batch_delete(
-        &self,
-        names: &[&str],
-        versioned_names: &[(&str, &LdsTimestamp)],
-        prefixes: &[&str],
-        concurrency: Option<usize>,
-    ) -> BatchDeleteResult {
+    pub async fn batch_delete(&self, spec: &BatchDeleteSpec<'_>) -> BatchDeleteResult {
         let t = Instant::now();
-        let concurrency = concurrency.unwrap_or(16);
+        let concurrency = spec.concurrency.unwrap_or(16);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
         let mut result = BatchDeleteResult {
@@ -883,7 +904,11 @@ impl LiminalDS {
             errors: Vec::new(),
         };
 
-        if names.is_empty() && versioned_names.is_empty() && prefixes.is_empty() {
+        if spec.names.is_empty()
+            && spec.versions.is_empty()
+            && spec.all_versions.is_empty()
+            && spec.prefixes.is_empty()
+        {
             return result;
         }
 
@@ -907,13 +932,13 @@ impl LiminalDS {
         };
         let bucket = bucket.to_string();
 
-        // Collect all targets with their version info, deduplicating by
-        // canonical name.  Targets from prefix expansion already have
-        // (version, id) from list().  Explicit names are validated/
-        // canonicalized first, then resolved concurrently.
-        let mut targets: HashMap<String, (LdsTimestamp, Uuid)> = HashMap::new();
+        // Collect all targets keyed by (canonical_name, version) to
+        // deduplicate across fields while allowing multiple versions of
+        // the same item.
+        let mut targets: HashMap<(String, LdsTimestamp), Uuid> = HashMap::new();
 
-        for prefix in prefixes {
+        // -- prefixes -------------------------------------------------------
+        for prefix in &spec.prefixes {
             match self
                 .list(Some(prefix), false)
                 .try_collect::<Vec<_>>()
@@ -922,8 +947,8 @@ impl LiminalDS {
                 Ok(entries) => {
                     for (entry, _layer_idx) in entries {
                         targets
-                            .entry(entry.name)
-                            .or_insert((entry.version, entry.id));
+                            .entry((entry.name, entry.version))
+                            .or_insert(entry.id);
                     }
                 }
                 Err(e) => {
@@ -932,15 +957,47 @@ impl LiminalDS {
             }
         }
 
-        // Validate/canonicalize versioned names, then resolve their specific
-        // version keys concurrently (bounded by `concurrency`).
+        // -- all_versions ---------------------------------------------------
+        for name_str in &spec.all_versions {
+            let raw = name_str.to_string();
+            let canonical = match validate_write_target(&raw, layer) {
+                Ok(c) => c,
+                Err(e) => { result.errors.push((raw, e)); continue; }
+            };
+            let stream = match self.list_versions(&canonical) {
+                Ok(s) => s,
+                Err(e) => { result.errors.push((canonical, e)); continue; }
+            };
+            match stream.try_collect::<Vec<_>>().await {
+                Ok(entries) => {
+                    for (entry, _layer_idx) in entries {
+                        if !entry.is_deleted {
+                            targets
+                                .entry((entry.name, entry.version))
+                                .or_insert(entry.id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    result.errors.push((canonical, e));
+                }
+            }
+        }
+
+        // -- versions (explicit (name, version, optional id) tuples) ---------
         let mut versioned_lookups: Vec<(String, LdsTimestamp)> = Vec::new();
-        for (name_str, version) in versioned_names {
+        for (name_str, version, maybe_id) in &spec.versions {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
                 Ok(canonical) => {
-                    if !targets.contains_key(&canonical) {
-                        versioned_lookups.push((canonical, (*version).clone()));
+                    let key = (canonical.clone(), (*version).clone());
+                    if !targets.contains_key(&key) {
+                        if let Some(id) = maybe_id {
+                            // Caller already knows the id — skip LIST.
+                            targets.insert(key, *id);
+                        } else {
+                            versioned_lookups.push((canonical, (*version).clone()));
+                        }
                     }
                 }
                 Err(e) => {
@@ -949,9 +1006,9 @@ impl LiminalDS {
             }
         }
 
-        {
+        if !versioned_lookups.is_empty() {
             let store = self.clone();
-            let vlookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
+            let vlookup_results: Vec<(String, LdsTimestamp, Result<Option<Uuid>, LiminalDsError>)> =
                 stream::iter(versioned_lookups)
                     .map(|(canonical, version)| {
                         let store = store.clone();
@@ -960,21 +1017,21 @@ impl LiminalDS {
                             let stream = store.version_entry_stream(&canonical, &s3_prefix);
                             futures_util::pin_mut!(stream);
                             let res = match stream.next().await {
-                                Some(Ok((entry, _))) => Ok(Some((entry.version, entry.id))),
+                                Some(Ok((entry, _))) => Ok(Some(entry.id)),
                                 Some(Err(e)) => Err(e),
                                 None => Ok(None),
                             };
-                            (canonical, res)
+                            (canonical, version, res)
                         }
                     })
                     .buffer_unordered(concurrency)
                     .collect()
                     .await;
 
-            for (canonical, res) in vlookup_results {
+            for (canonical, version, res) in vlookup_results {
                 match res {
-                    Ok(Some((version, id))) => {
-                        targets.insert(canonical, (version, id));
+                    Ok(Some(id)) => {
+                        targets.insert((canonical, version), id);
                     }
                     Ok(None) => {
                         let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
@@ -987,14 +1044,17 @@ impl LiminalDS {
             }
         }
 
-        // Validate/canonicalize unversioned names, then resolve their latest
-        // version keys concurrently (bounded by `concurrency`).
+        // -- names (latest version of each) ---------------------------------
         let mut name_lookups: Vec<String> = Vec::new();
-        for name_str in names {
+        for name_str in &spec.names {
             let raw = name_str.to_string();
             match validate_write_target(&raw, layer) {
                 Ok(canonical) => {
-                    if !targets.contains_key(&canonical) {
+                    // `names` is additive with the other selector types, so
+                    // always resolve the latest version for each requested
+                    // canonical name. Only avoid redundant latest-version
+                    // lookups for duplicate entries within `spec.names` itself.
+                    if !name_lookups.iter().any(|name| name == &canonical) {
                         name_lookups.push(canonical);
                     }
                 }
@@ -1021,7 +1081,7 @@ impl LiminalDS {
         for (canonical, res) in lookup_results {
             match res {
                 Ok(Some((version, id))) => {
-                    targets.insert(canonical, (version, id));
+                    targets.insert((canonical, version), id);
                 }
                 Ok(None) => {
                     let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
@@ -1040,7 +1100,7 @@ impl LiminalDS {
         // All targets are already validated/canonical — collect them directly.
         let valid_targets: Vec<(String, LdsTimestamp, Uuid)> = targets
             .into_iter()
-            .map(|(name, (version, id))| (name, version, id))
+            .map(|((name, version), id)| (name, version, id))
             .collect();
 
         // Write deletion markers concurrently, reusing the pre-resolved

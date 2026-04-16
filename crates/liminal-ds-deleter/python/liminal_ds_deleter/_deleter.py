@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
@@ -11,8 +10,6 @@ from liminal_ds_deleter._types import HardDeleteResult, ItemDeleteDetail
 
 if TYPE_CHECKING:
     from liminal_ds import LiminalDS
-
-_CHUNK_SIZE = 1008  # limits task creation in _physical_delete
 
 
 async def hard_delete(
@@ -163,24 +160,24 @@ async def _logical_delete(
 ) -> set[str]:
     """Write deletion markers for items that aren't already logically deleted.
 
-    Uses ``versioned_names`` so each delete targets exactly the version
+    Uses ``versions`` so each delete targets exactly the version
     observed during enumeration — never re-resolves "latest".
 
     Returns the set of item names that were logically deleted in this call.
     """
-    targets: list[tuple[str, str]] = []  # (name, version)
+    targets: list[tuple[str, str, str]] = []  # (name, version, id)
     for name, versions in versions_by_name.items():
         if not versions:
             continue
         latest = versions[-1]
         if not latest["is_deleted"]:
-            targets.append((name, latest["version"]))
+            targets.append((name, latest["version"], latest["id"]))
 
     if dry_run or not targets:
         return set()
 
     try:
-        batch_result = await store.batch_delete(versioned_names=targets)
+        batch_result = await store.batch_delete(versions=targets)
     except Exception as exc:
         result.errors.append(f"Logical delete batch failed: {exc}")
         return set()
@@ -197,36 +194,28 @@ async def _physical_delete(
     logically_deleted: set[str],
     result: HardDeleteResult,
 ) -> None:
-    """Collect all S3 keys for every version of each item and delete them.
+    """Construct all S3 keys from the already-enumerated versions and delete them.
 
-    Items that were logically deleted in phase 2 are re-fetched so the
-    new deletion marker is included in the S3 key set.
+    Phase 1 already discovered every version with its id.  For items that
+    were logically deleted in phase 2 we synthesise the new deletion-marker
+    entry (its key is deterministic) instead of re-fetching via
+    ``list_versions``.
     """
-    sem = asyncio.Semaphore(16)
-
-    # Re-fetch only items that got a new deletion marker in phase 2.
-    if logically_deleted:
-
-        async def _get_versions(name: str) -> tuple[str, list[dict[str, Any]]]:
-            async with sem:
-                try:
-                    versions = [v async for v in store.list_versions(name)]
-                except Exception as exc:
-                    raise RuntimeError(f"list_versions({name!r}) failed: {exc}") from exc
-                return name, versions
-
-        # Process in chunks to avoid creating O(N) tasks at once.
-        deleted_list = list(logically_deleted)
-        for i in range(0, len(deleted_list), _CHUNK_SIZE):
-            chunk = deleted_list[i : i + _CHUNK_SIZE]
-            tasks = [_get_versions(name) for name in chunk]
-            chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
-            for entry in chunk_results:
-                if isinstance(entry, Exception):
-                    result.errors.append(str(entry))
-                    continue
-                name, versions = entry
-                versions_by_name[name] = versions
+    # Synthesise deletion-marker entries for items deleted in phase 2.
+    # Mutates versions_by_name in-place (consumed below in all_versions_flat).
+    for name in logically_deleted:
+        versions = versions_by_name.get(name, [])
+        if not versions:
+            continue
+        latest = versions[-1]
+        versions.append(
+            {
+                "name": name,
+                "version": latest["version"],
+                "id": NIL_UUID,
+                "is_deleted": True,
+            }
+        )
 
     all_versions_flat: list[dict[str, Any]] = []
     for name in sorted(versions_by_name):
