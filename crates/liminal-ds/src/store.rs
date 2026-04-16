@@ -564,9 +564,11 @@ impl LiminalDS {
     /// excluded from results.
     ///
     /// Layers are processed from highest (most authoritative) to lowest.
-    /// Directory prefixes are yielded as soon as they are discovered;
-    /// leaf items are yielded after each layer is fully scanned (because
-    /// the latest version's deletion status may span multiple S3 pages).
+    /// Directory prefixes are yielded as soon as they are discovered.
+    /// Leaf items are yielded via adjacency dedup: since S3 returns keys
+    /// in sorted order, all versions of the same name are adjacent, so
+    /// each leaf can be emitted as soon as a different name appears
+    /// (or the layer's pagination ends).
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
@@ -594,11 +596,11 @@ impl LiminalDS {
                 let full_prefix = layer.full_key(&s3_prefix);
                 let key_prefix_slash = format!("{key_prefix}/");
 
-                // Leaf items for this layer: name → (latest_version, is_deleted).
-                let mut leaf_state: std::collections::BTreeMap<
-                    String,
-                    (crate::timestamp::LdsTimestamp, bool),
-                > = std::collections::BTreeMap::new();
+                // Adjacency-based leaf dedup: S3 returns keys sorted by
+                // (name, version), so all versions of the same leaf are
+                // adjacent across pages.  We accumulate the current leaf
+                // and emit it when we see a new name (or finish the layer).
+                let mut current_leaf: Option<(String, LdsTimestamp, bool)> = None;
 
                 let mut continuation_token: Option<String> = None;
                 loop {
@@ -636,8 +638,7 @@ impl LiminalDS {
                         }
                     }
 
-                    // Leaf objects — collect for this layer (need all pages
-                    // to determine latest version's deletion status).
+                    // Leaf objects — adjacency dedup across pages.
                     for obj in resp.contents() {
                         if let Some(key) = obj.key() {
                             let rel = if key_prefix.is_empty() {
@@ -649,24 +650,38 @@ impl LiminalDS {
                             };
                             if let Some(parsed) = ParsedObjectKey::parse(&rel) {
                                 let name = parsed.name().to_string();
-                                // Skip names already resolved by a higher layer.
                                 if seen_leaves.contains(&name) {
                                     continue;
                                 }
                                 let version = *parsed.version();
                                 let is_deleted = parsed.is_deleted();
-                                leaf_state
-                                    .entry(name)
-                                    .and_modify(|(v, d)| {
+
+                                if let Some((ref cur_name, _, _)) = current_leaf {
+                                    if *cur_name != name {
+                                        // New name — finalize the previous leaf.
+                                        let (prev_name, _, prev_deleted) =
+                                            current_leaf.take().unwrap();
+                                        seen_leaves.insert(prev_name.clone());
+                                        if !prev_deleted {
+                                            yield prev_name;
+                                        }
+                                    }
+                                }
+
+                                match current_leaf {
+                                    Some((_, ref mut v, ref mut d)) => {
+                                        // Same name — keep latest version.
                                         if version > *v {
                                             *v = version;
                                             *d = is_deleted;
                                         } else if version == *v {
-                                            // Same version — deletion marker wins.
                                             *d = *d || is_deleted;
                                         }
-                                    })
-                                    .or_insert((version, is_deleted));
+                                    }
+                                    None => {
+                                        current_leaf = Some((name, version, is_deleted));
+                                    }
+                                }
                             }
                         }
                     }
@@ -679,8 +694,8 @@ impl LiminalDS {
                     }
                 }
 
-                // Yield live leaf items from this layer and mark all as seen.
-                for (name, (_version, is_deleted)) in leaf_state {
+                // Finalize the last accumulated leaf for this layer.
+                if let Some((name, _, is_deleted)) = current_leaf.take() {
                     seen_leaves.insert(name.clone());
                     if !is_deleted {
                         yield name;
