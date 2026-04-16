@@ -83,44 +83,59 @@ def ls(
         # per-object HEAD that the old path performed.
 
         async def _hierarchy_prefixes() -> None:
-            dirs: list[str] = []
+            if json_output:
+                # JSON needs the full structure before emitting.
+                dirs: list[str] = []
+                leaves: list[str] = []
+                async for entry in store.list_prefixes(prefix=prefix):
+                    if entry.endswith("/"):
+                        dirs.append(entry)
+                    else:
+                        leaves.append(entry)
+                if limit is not None:
+                    if len(dirs) >= limit:
+                        dirs = dirs[:limit]
+                        leaves = []
+                    else:
+                        leaves = leaves[: limit - len(dirs)]
+                json_entries: list[dict] = [
+                    {"name": d, "type": "prefix"} for d in dirs
+                ]
+                if long and leaves:
+                    results = await store.batch_get_metadata(leaves)
+                    json_entries.extend(
+                        r for r in results if not isinstance(r, Exception)
+                    )
+                else:
+                    json_entries.extend({"name": leaf} for leaf in leaves)
+                emit_json(json_entries)
+                return
+
+            # Streaming text output: print dirs immediately, collect
+            # leaves for a batch metadata fetch when -l is set.
+            count = 0
             leaves: list[str] = []
             async for entry in store.list_prefixes(prefix=prefix):
+                if limit is not None and count >= limit:
+                    break
                 if entry.endswith("/"):
-                    dirs.append(entry)
+                    click.echo(entry)
+                    count += 1
                 else:
                     leaves.append(entry)
 
             if limit is not None:
-                if len(dirs) >= limit:
-                    dirs = dirs[:limit]
-                    leaves = []
-                else:
-                    leaves = leaves[: limit - len(dirs)]
+                leaves = leaves[: limit - count]
 
             if long and leaves:
                 results = await store.batch_get_metadata(leaves)
-                leaf_metadata = [r for r in results if not isinstance(r, Exception)]
-            else:
-                leaf_metadata = None
-
-            if json_output:
-                json_entries: list[dict] = [
-                    {"name": d, "type": "prefix"} for d in dirs
+                leaf_metadata = [
+                    r for r in results if not isinstance(r, Exception)
                 ]
-                if leaf_metadata is not None:
-                    json_entries.extend(leaf_metadata)
-                else:
-                    json_entries.extend({"name": leaf} for leaf in leaves)
-                emit_json(json_entries)
+                emit_items(leaf_metadata, long=True, json_output=False)
             else:
-                for d in dirs:
-                    click.echo(d)
-                if leaf_metadata is not None:
-                    emit_items(leaf_metadata, long=True, json_output=False)
-                else:
-                    for leaf in leaves:
-                        click.echo(leaf)
+                for leaf in leaves:
+                    click.echo(leaf)
 
         _run(_hierarchy_prefixes())
         return
