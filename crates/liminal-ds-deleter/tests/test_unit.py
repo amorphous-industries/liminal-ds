@@ -99,7 +99,13 @@ def _make_store(
 
     store.list_versions = MagicMock(side_effect=_list_versions)
 
-    async def _batch_delete(names=None, versions=None, all_versions=None, prefixes=None, concurrency=None):
+    async def _batch_delete(
+        names=None,
+        versions=None,
+        all_versions=None,
+        prefixes=None,
+        concurrency=None,
+    ):
         deleted = list(names or [])
         deleted.extend(name for name, _version in (versions or []))
         return {"deleted": deleted, "errors": []}
