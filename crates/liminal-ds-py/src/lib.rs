@@ -145,42 +145,9 @@ fn content_type_to_py<'py>(py: Python<'py>, ct: &ContentType) -> PyResult<Bound<
 /// The `layer` parameter is used to construct an absolute `lds://` URI for the item.
 fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
-
-    dict.set_item("metadata_version", meta.metadata_version)?;
-    dict.set_item("id", meta.id.to_string())?;
-    dict.set_item("name", &meta.name)?;
-    dict.set_item("version", meta.version.to_string())?;
-    dict.set_item("size", meta.size)?;
-
-    let ct_dict = content_type_to_py(py, &meta.content_type)?;
-    dict.set_item("content_type", ct_dict)?;
-
-    // Convert written_at to a timezone-aware Python datetime.
-    let utc = get_utc_tzinfo(py)?;
-    let dt = meta.written_at;
-    let py_dt = PyDateTime::new(
-        py,
-        dt.year(),
-        dt.month() as u8,
-        dt.day() as u8,
-        dt.hour() as u8,
-        dt.minute() as u8,
-        dt.second() as u8,
-        dt.timestamp_subsec_micros(),
-        Some(&utc),
-    )?;
-    dict.set_item("written_at", py_dt)?;
-
-    let user_meta = json_to_py(py, &meta.user_metadata)?;
-    dict.set_item("user_metadata", user_meta)?;
-
-    let is_deleted = matches!(meta.content_type, ContentType::Deleted);
-    dict.set_item("is_deleted", is_deleted)?;
-
-    // Absolute versioned URI for this item.
+    write_metadata_fields(py, &dict, &meta)?;
     let uri = LdsUri::absolute(layer, &meta.name, &meta.version);
     dict.set_item("uri", uri.to_string())?;
-
     Ok(dict.into_any().unbind())
 }
 
@@ -197,12 +164,70 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
     Ok(dict.into_any().unbind())
 }
 
-/// Convert a directory name to a `{"type": "directory", "name": ...}` dict.
-fn dir_to_dict(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-    let dict = PyDict::new(py);
-    dict.set_item("type", "directory")?;
-    dict.set_item("name", name)?;
-    Ok(dict.into_any().unbind())
+/// Serialize metadata fields onto an existing dict (shared by
+/// `metadata_to_dict` and `prefix_metadata_to_dict`).
+fn write_metadata_fields(py: Python<'_>, dict: &Bound<'_, PyDict>, meta: &SystemMetadata) -> PyResult<()> {
+    dict.set_item("metadata_version", meta.metadata_version)?;
+    dict.set_item("id", meta.id.to_string())?;
+    dict.set_item("name", &meta.name)?;
+    dict.set_item("version", meta.version.to_string())?;
+    dict.set_item("size", meta.size)?;
+    let ct_dict = content_type_to_py(py, &meta.content_type)?;
+    dict.set_item("content_type", ct_dict)?;
+    let utc = get_utc_tzinfo(py)?;
+    let dt = meta.written_at;
+    let py_dt = PyDateTime::new(
+        py, dt.year(), dt.month() as u8, dt.day() as u8,
+        dt.hour() as u8, dt.minute() as u8, dt.second() as u8,
+        dt.timestamp_subsec_micros(), Some(&utc),
+    )?;
+    dict.set_item("written_at", py_dt)?;
+    let user_meta = json_to_py(py, &meta.user_metadata)?;
+    dict.set_item("user_metadata", user_meta)?;
+    let is_deleted = matches!(meta.content_type, ContentType::Deleted);
+    dict.set_item("is_deleted", is_deleted)?;
+    Ok(())
+}
+
+/// Convert a `PrefixEntry<(ListEntry, usize)>` to a Python dict.
+fn prefix_entry_to_dict(
+    py: Python<'_>,
+    entry: PrefixEntry<(ListEntry, usize)>,
+    inner: &LiminalDS,
+) -> PyResult<Py<PyAny>> {
+    match entry {
+        PrefixEntry::Directory(name) => {
+            let dict = PyDict::new(py);
+            dict.set_item("type", "directory")?;
+            dict.set_item("name", &name)?;
+            Ok(dict.into_any().unbind())
+        }
+        PrefixEntry::Leaf((le, layer_idx)) => {
+            let layer = get_layer(inner, layer_idx)?;
+            list_entry_to_dict(py, le, layer)
+        }
+    }
+}
+
+/// Convert a `PrefixEntry<SystemMetadata>` to a Python dict.
+fn prefix_metadata_entry_to_dict(
+    py: Python<'_>,
+    entry: PrefixEntry<SystemMetadata>,
+) -> PyResult<Py<PyAny>> {
+    match entry {
+        PrefixEntry::Directory(name) => {
+            let dict = PyDict::new(py);
+            dict.set_item("type", "directory")?;
+            dict.set_item("name", &name)?;
+            Ok(dict.into_any().unbind())
+        }
+        PrefixEntry::Leaf(meta) => {
+            let dict = PyDict::new(py);
+            dict.set_item("type", "leaf")?;
+            write_metadata_fields(py, &dict, &meta)?;
+            Ok(dict.into_any().unbind())
+        }
+    }
 }
 
 /// Return the write layer (last layer), or error if no layers configured.
@@ -632,6 +657,34 @@ macro_rules! drain_stream {
                                         $convert(py, val, layer)
                                     })
                                 }
+                            };
+                            if $tx.send(py_result).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = $tx.closed() => break,
+            }
+        }
+    }};
+}
+
+/// Like [`drain_stream!`] but for streams whose items don't carry a
+/// `layer_idx`. The converter takes `(Python, T) -> PyResult<Py<PyAny>>`.
+macro_rules! drain_prefix_stream {
+    ($stream:expr, $tx:expr, $convert:expr) => {{
+        let stream = $stream;
+        futures_util::pin_mut!(stream);
+        loop {
+            tokio::select! {
+                item = stream.next() => {
+                    match item {
+                        None => break,
+                        Some(result) => {
+                            let py_result = match result {
+                                Err(e) => Err(map_err(e)),
+                                Ok(val) => Python::attach(|py| $convert(py, val)),
                             };
                             if $tx.send(py_result).await.is_err() {
                                 break;
@@ -1558,85 +1611,15 @@ impl PyLiminalDS {
                 if fetch_metadata {
                     let stream =
                         inner.list_prefixes_with_metadata(prefix.as_deref(), include_deleted);
-                    futures_util::pin_mut!(stream);
-                    loop {
-                        tokio::select! {
-                            item = stream.next() => {
-                                match item {
-                                    None => break,
-                                    Some(result) => {
-                                        let py_result = match result {
-                                            Err(e) => Err(map_err(e)),
-                                            Ok(entry) => Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                                match entry {
-                                                    PrefixEntry::Directory(name) => dir_to_dict(py, &name),
-                                                    PrefixEntry::Leaf(meta) => {
-                                                        let dict = PyDict::new(py);
-                                                        dict.set_item("type", "leaf")?;
-                                                        dict.set_item("metadata_version", meta.metadata_version)?;
-                                                        dict.set_item("id", meta.id.to_string())?;
-                                                        dict.set_item("name", &meta.name)?;
-                                                        dict.set_item("version", meta.version.to_string())?;
-                                                        dict.set_item("size", meta.size)?;
-                                                        let ct_dict = content_type_to_py(py, &meta.content_type)?;
-                                                        dict.set_item("content_type", ct_dict)?;
-                                                        let utc = get_utc_tzinfo(py)?;
-                                                        let dt = meta.written_at;
-                                                        let py_dt = PyDateTime::new(
-                                                            py, dt.year(), dt.month() as u8, dt.day() as u8,
-                                                            dt.hour() as u8, dt.minute() as u8, dt.second() as u8,
-                                                            dt.timestamp_subsec_micros(), Some(&utc),
-                                                        )?;
-                                                        dict.set_item("written_at", py_dt)?;
-                                                        let user_meta = json_to_py(py, &meta.user_metadata)?;
-                                                        dict.set_item("user_metadata", user_meta)?;
-                                                        let is_deleted = matches!(meta.content_type, ContentType::Deleted);
-                                                        dict.set_item("is_deleted", is_deleted)?;
-                                                        Ok(dict.into_any().unbind())
-                                                    }
-                                                }
-                                            }),
-                                        };
-                                        if tx.send(py_result).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            _ = tx.closed() => break,
-                        }
-                    }
+                    drain_prefix_stream!(stream, tx, |py, entry| {
+                        prefix_metadata_entry_to_dict(py, entry)
+                    });
                 } else {
                     let stream =
                         inner.list_prefixes(prefix.as_deref(), include_deleted);
-                    futures_util::pin_mut!(stream);
-                    loop {
-                        tokio::select! {
-                            item = stream.next() => {
-                                match item {
-                                    None => break,
-                                    Some(result) => {
-                                        let py_result = match result {
-                                            Err(e) => Err(map_err(e)),
-                                            Ok(entry) => Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                                match entry {
-                                                    PrefixEntry::Directory(name) => dir_to_dict(py, &name),
-                                                    PrefixEntry::Leaf((le, layer_idx)) => {
-                                                        let layer = get_layer(&inner, layer_idx)?;
-                                                        list_entry_to_dict(py, le, layer)
-                                                    }
-                                                }
-                                            }),
-                                        };
-                                        if tx.send(py_result).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            _ = tx.closed() => break,
-                        }
-                    }
+                    drain_prefix_stream!(stream, tx, |py, entry| {
+                        prefix_entry_to_dict(py, entry, &inner)
+                    });
                 }
             } else if fetch_metadata {
                 let stream = inner.list_with_metadata(prefix.as_deref(), include_deleted);
