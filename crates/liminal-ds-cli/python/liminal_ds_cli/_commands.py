@@ -13,6 +13,7 @@ from liminal_ds_cli._output import (
     emit_hard_delete_result,
     emit_json,
     emit_metadata,
+    emit_table,
     warn_binary_tty,
 )
 
@@ -515,7 +516,9 @@ def _feather_head_rows(data: Any, n: int = _FEATHER_HEAD_N) -> list[dict[str, An
         for col in column_names:
             val = col_dict[col][i]
             # Coerce to a JSON-safe type; fall back to str for anything exotic.
-            if not isinstance(val, (bool, int, float, str, type(None))):
+            if isinstance(val, bytes):
+                val = f"<{len(val)} bytes>"
+            elif not isinstance(val, (bool, int, float, str, list, dict, type(None))):
                 val = str(val)
             row[col] = val
         rows.append(row)
@@ -553,26 +556,14 @@ def _print_feather(data: Any) -> None:
         click.echo()
         head_rows = _feather_head_rows(data, _FEATHER_HEAD_N)
         column_names = [field.name for field in data.schema]
-
-        def _cell(val: Any) -> str:
-            s = "" if val is None else str(val)
-            if len(s) > _FEATHER_MAX_CELL_WIDTH:
-                s = s[: _FEATHER_MAX_CELL_WIDTH - 3] + "..."
-            return s
-
-        # Compute column widths from headers and cell values.
-        col_widths: dict[str, int] = {col: len(col) for col in column_names}
-        for row in head_rows:
-            for col in column_names:
-                col_widths[col] = max(col_widths[col], len(_cell(row[col])))
-
-        header = "  " + "  ".join(col.ljust(col_widths[col]) for col in column_names)
-        separator = "  " + "  ".join("-" * col_widths[col] for col in column_names)
-        click.echo(header)
-        click.echo(separator)
-        for row in head_rows:
-            line = "  " + "  ".join(_cell(row[col]).ljust(col_widths[col]) for col in column_names)
-            click.echo(line)
+        emit_table(
+            head_rows,
+            column_names,
+            uppercase_headers=False,
+            separator=True,
+            indent="  ",
+            max_cell_width=_FEATHER_MAX_CELL_WIDTH,
+        )
 
         click.echo()
         click.echo(f"({data.num_rows} rows × {data.num_columns} columns)")

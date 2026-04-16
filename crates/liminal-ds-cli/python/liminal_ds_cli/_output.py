@@ -22,8 +22,35 @@ def emit_json(data: Any) -> None:
     click.echo(json.dumps(data, indent=2, default=_serialize))
 
 
-def emit_table(rows: list[dict[str, Any]], columns: list[str]) -> None:
-    """Print a simple aligned table to stdout."""
+def _truncate(s: str, max_width: int) -> str:
+    """Truncate *s* to *max_width* chars, appending '...' if trimmed."""
+    if max_width and len(s) > max_width:
+        return s[: max_width - 3] + "..."
+    return s
+
+
+def emit_table(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    *,
+    uppercase_headers: bool = True,
+    separator: bool = False,
+    indent: str = "",
+    max_cell_width: int = 0,
+) -> None:
+    """Print a simple aligned table to stdout.
+
+    Parameters
+    ----------
+    uppercase_headers:
+        If True (default), header labels are uppercased.
+    separator:
+        If True, print a dashed separator line below the header.
+    indent:
+        String prepended to every output line.
+    max_cell_width:
+        If > 0, cell values are truncated to this many characters.
+    """
     if not rows:
         return
 
@@ -35,18 +62,26 @@ def emit_table(rows: list[dict[str, Any]], columns: list[str]) -> None:
         for col in columns:
             val = row.get(col, "")
             s = str(val) if val is not None else ""
+            if max_cell_width:
+                s = _truncate(s, max_cell_width)
             str_row[col] = s
             widths[col] = max(widths[col], len(s))
         str_rows.append(str_row)
 
     # Header.
-    header = "  ".join(col.upper().ljust(widths[col]) for col in columns)
-    click.echo(header)
+    labels = [
+        (col.upper() if uppercase_headers else col).ljust(widths[col])
+        for col in columns
+    ]
+    click.echo(indent + "  ".join(labels))
+
+    if separator:
+        click.echo(indent + "  ".join("-" * widths[col] for col in columns))
 
     # Rows.
     for str_row in str_rows:
         line = "  ".join(str_row[col].ljust(widths[col]) for col in columns)
-        click.echo(line)
+        click.echo(indent + line)
 
 
 class StreamingTable:
