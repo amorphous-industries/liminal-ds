@@ -577,10 +577,12 @@ impl LiminalDS {
         let mut dir_entries: BTreeSet<String> = BTreeSet::new();
 
         // For leaf items, track the highest layer index where each name
-        // appears, and whether that layer has a live (non-deleted) version.
-        // Key: item name, Value: (highest_layer_idx, has_live_in_that_layer).
-        let mut leaf_state: std::collections::BTreeMap<String, (usize, bool)> =
-            std::collections::BTreeMap::new();
+        // appears, and whether the latest version in that layer is live.
+        // Key: item name, Value: (highest_layer_idx, latest_version, is_latest_live).
+        let mut leaf_state: std::collections::BTreeMap<
+            String,
+            (usize, crate::timestamp::LdsTimestamp, bool),
+        > = std::collections::BTreeMap::new();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
@@ -638,16 +640,23 @@ impl LiminalDS {
                         };
                         if let Some(parsed) = ParsedObjectKey::parse(&rel) {
                             let name = parsed.name().to_string();
-                            let is_live = !parsed.is_deleted();
+                            let version = *parsed.version();
+                            let is_deleted = parsed.is_deleted();
                             let entry = leaf_state
                                 .entry(name)
-                                .or_insert((layer_idx, is_live));
+                                .or_insert((layer_idx, version, is_deleted));
                             if layer_idx > entry.0 {
                                 // Higher layer supersedes — reset state.
-                                *entry = (layer_idx, is_live);
-                            } else if layer_idx == entry.0 && is_live {
-                                // Same layer, found a live version.
-                                entry.1 = true;
+                                *entry = (layer_idx, version, is_deleted);
+                            } else if layer_idx == entry.0 {
+                                if version > entry.1 {
+                                    // Same layer, newer version supersedes.
+                                    entry.1 = version;
+                                    entry.2 = is_deleted;
+                                } else if version == entry.1 && is_deleted {
+                                    // Same version — deletion marker wins.
+                                    entry.2 = true;
+                                }
                             }
                         }
                     }
@@ -667,7 +676,7 @@ impl LiminalDS {
         result.extend(
             leaf_state
                 .into_iter()
-                .filter(|(_, (_, has_live))| *has_live)
+                .filter(|(_, (_, _, is_deleted))| !is_deleted)
                 .map(|(name, _)| name),
         );
         result.sort();
