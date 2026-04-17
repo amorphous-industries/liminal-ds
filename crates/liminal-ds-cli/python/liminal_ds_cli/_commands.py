@@ -13,6 +13,7 @@ from liminal_ds_cli._output import (
     emit_hard_delete_result,
     emit_json,
     emit_metadata,
+    emit_table,
     warn_binary_tty,
 )
 
@@ -497,16 +498,48 @@ def lineage(
 # ---------------------------------------------------------------------------
 
 
+_FEATHER_HEAD_N = 20
+_FEATHER_MAX_CELL_WIDTH = 40
+
+
+def _feather_head_rows(data: Any, n: int = _FEATHER_HEAD_N) -> list[dict[str, Any]]:
+    """Return the first *n* rows of a RecordBatch as a row-oriented list of dicts.
+
+    PyArrow values are coerced to native Python types; non-serialisable types
+    fall back to their str() representation.
+    """
+    col_dict = data.slice(0, n).to_pydict()
+    column_names = [field.name for field in data.schema]
+    rows = []
+    for i in range(min(n, data.num_rows)):
+        row: dict[str, Any] = {}
+        for col in column_names:
+            val = col_dict[col][i]
+            # Coerce to a JSON-safe type; fall back to str for anything exotic.
+            if isinstance(val, bytes):
+                val = f"<{len(val)} bytes>"
+            elif not isinstance(val, (bool, int, float, str, list, dict, type(None))):
+                val = str(val)
+            row[col] = val
+        rows.append(row)
+    return rows
+
+
 def _feather_summary(data: Any) -> dict[str, Any]:
     """Build a JSON-friendly summary of a feather RecordBatch."""
     try:
-        return {
+        summary: dict[str, Any] = {
             "num_rows": data.num_rows,
             "num_columns": data.num_columns,
             "schema": [{"name": field.name, "type": str(field.type)} for field in data.schema],
         }
     except Exception:
         return {"repr": repr(data)}
+    try:
+        summary["head"] = _feather_head_rows(data, _FEATHER_HEAD_N)
+    except Exception:
+        summary["head"] = []
+    return summary
 
 
 def _print_feather(data: Any) -> None:
@@ -516,5 +549,23 @@ def _print_feather(data: Any) -> None:
         click.echo()
         for field in data.schema:
             click.echo(f"  {field.name}: {field.type}")
+
+        if data.num_rows == 0:
+            return
+
+        click.echo()
+        head_rows = _feather_head_rows(data, _FEATHER_HEAD_N)
+        column_names = [field.name for field in data.schema]
+        emit_table(
+            head_rows,
+            column_names,
+            uppercase_headers=False,
+            separator=True,
+            indent="  ",
+            max_cell_width=_FEATHER_MAX_CELL_WIDTH,
+        )
+
+        click.echo()
+        click.echo(f"({data.num_rows} rows × {data.num_columns} columns)")
     except Exception:
         click.echo(repr(data))
