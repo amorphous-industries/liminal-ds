@@ -50,7 +50,6 @@ def _run(coro_or_fn: Any) -> Any:
 @click.option("-l", "long", is_flag=True, help="Long format (fetch full metadata).")
 @click.option("-a", "--include-deleted", "all_", is_flag=True, help="Include deleted items.")
 @click.option("-R", "--recursive", is_flag=True, help="List all items recursively.")
-@click.option("--versions", "versions_name", default=None, help="List all versions of NAME.")
 @click.option("--limit", type=int, default=None, help="Max items to show.")
 @click.pass_context
 def ls(
@@ -59,7 +58,6 @@ def ls(
     long: bool,
     all_: bool,
     recursive: bool,
-    versions_name: str | None,
     limit: int | None,
 ) -> None:
     """List items in the store.
@@ -69,21 +67,13 @@ def ls(
     """
     json_output = ctx.obj["json_output"]
 
-    if versions_name is not None:
-        store = _store_for(ctx, versions_name)
-    elif prefix is not None:
+    if prefix is not None:
         store = _store_for(ctx, prefix)
     else:
         store = _default_store(ctx)
 
     # Choose the async source iterator.
-    if versions_name is not None:
-
-        def _source() -> Any:
-            return store.get_history(versions_name, fetch_metadata=long, include_deleted=all_)
-
-        hierarchical = False
-    elif recursive:
+    if recursive:
 
         def _source() -> Any:
             return store.list(prefix=prefix, include_deleted=all_, fetch_metadata=long)
@@ -119,7 +109,7 @@ def ls(
         return
 
     # Text output: stream to stdout as entries arrive.
-    names_only = not recursive and not long and not all_ and versions_name is None
+    names_only = not recursive and not long and not all_
 
     async def _stream() -> None:
         count = 0
@@ -149,6 +139,53 @@ def ls(
             table.flush()
 
     _run(_stream())
+
+
+# ---------------------------------------------------------------------------
+# history
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.argument("name")
+@click.option("-l", "long", is_flag=True, help="Long format (fetch full metadata).")
+@click.option("-a", "--include-deleted", "all_", is_flag=True, help="Include deletion markers.")
+@click.option("--limit", type=int, default=None, help="Max versions to show.")
+@click.pass_context
+def history(ctx: click.Context, name: str, long: bool, all_: bool, limit: int | None) -> None:
+    """Show version history of an item (newest first)."""
+    json_output = ctx.obj["json_output"]
+    store = _store_for(ctx, name)
+
+    def _source() -> Any:
+        return store.get_history(name, fetch_metadata=long, include_deleted=all_)
+
+    # get_history yields oldest-first; buffer and reverse for newest-first.
+    async def _collect_all() -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        async for entry in _source():
+            items.append(entry)
+        items.reverse()
+        if limit is not None:
+            items = items[:limit]
+        return items
+
+    if json_output:
+        emit_json(_run(_collect_all()))
+        return
+
+    if long:
+        columns = ["name", "version", "size", "content_type", "written_at"]
+    else:
+        columns = ["name", "version"]
+    if all_:
+        columns.append("is_deleted")
+
+    items = _run(_collect_all())
+    table = StreamingTable(columns)
+    for entry in items:
+        table.add(entry)
+    table.flush()
 
 
 # ---------------------------------------------------------------------------
