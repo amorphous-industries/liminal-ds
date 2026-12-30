@@ -429,24 +429,28 @@ class LiminalDS:
     async def delete(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: VersionArg,
     ) -> None:
-        """Write a deletion marker for *name*.
+        """Write a deletion marker for exactly one version of *name*.
 
-        *name* may be a bare item name, a relative URI, or an ``lds://`` URI
-        matching the store's write layer. Relative and ``lds://`` URIs may
-        include ``?version=...`` to target a specific version.
+        *name* may be a bare name, a relative URI, or an ``lds://`` URI
+        matching the write layer. *version* is required and accepts an LDS
+        timestamp string or timezone-aware datetime. A URI containing
+        ``?version=...`` raises ``ValueError`` because it also specifies a
+        version alongside the required ``version`` argument.
+        """
+        ...
 
-        When *version* is provided, the marker targets that specific version
-        instead of the latest. If both *name* and *version* specify a
-        version, a ``ConflictingVersion`` error is raised — provide the
-        version in one place only.
+    async def delete_by_id(self, id: str) -> None:
+        """Logically delete one version by its hex UUID string.
+
+        Raises KeyError if its metadata is missing or the UUID is not the
+        winning entry for its version.
         """
         ...
 
     async def batch_delete(
         self,
-        names: list[str] = ...,
         versions: list[tuple[str, str] | tuple[str, str, str | None]] = ...,
         all_versions: list[str] = ...,
         prefixes: list[str] = ...,
@@ -454,7 +458,6 @@ class LiminalDS:
     ) -> dict[str, list]:
         """Logically delete multiple items according to a spec.
 
-        - **names** — latest version of each is resolved and deleted.
         - **versions** — each ``(name, version)`` or
           ``(name, version, id)`` tuple is targeted directly. When *id*
           (hex UUID string) is provided, the deletion marker is written

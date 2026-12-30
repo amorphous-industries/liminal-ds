@@ -1706,39 +1706,50 @@ impl PyLiminalDS {
         })
     }
 
-    /// Write a deletion marker for `name`.
+    /// Write a deletion marker for exactly one version of `name`.
     ///
-    /// `name` may be a bare item name, a relative URI, or an `lds://` URI
-    /// matching the store's write layer. Relative and `lds://` URIs may
-    /// include ``?version=...`` to target a specific version.
-    ///
-    /// When `version` is provided, the marker targets that specific version
-    /// instead of the latest. If both `name` and `version` specify a
-    /// version, a `ConflictingVersion` error is raised — provide the
-    /// version in one place only.
-    #[pyo3(signature = (name, version=None))]
+    /// `name` may be a bare name, a relative URI, or an `lds://` URI matching
+    /// the write layer. `version` is required and accepts an LDS timestamp
+    /// string or timezone-aware datetime. A URI containing `?version=...`
+    /// raises `ValueError` because it also specifies a version alongside
+    /// the required `version` argument.
+    #[pyo3(signature = (name, version))]
     fn delete<'py>(
         &self,
         py: Python<'py>,
         name: String,
-        version: Option<&Bound<'py, PyAny>>,
+        version: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-
-        let version_ts: Option<LdsTimestamp> = match version {
-            None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
-        };
+        let version_ts = py_any_to_lds_timestamp(py, version)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.delete(&name, version_ts.as_ref()).await.map_err(map_err)?;
+            inner.delete(&name, &version_ts).await.map_err(map_err)?;
             Ok(())
+        })
+    }
+
+    /// Logically delete one version by its hex UUID string, returning None.
+    ///
+    /// Raises KeyError if its metadata is missing or the UUID is not the
+    /// winning entry for its version.
+    fn delete_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let id = Uuid::parse_str(&id)
+            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete_by_id(id).await.map_err(map_err)?;
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
     /// Logically delete multiple items by keyword arguments.
     ///
-    /// - **names** — latest version of each is resolved and deleted.
     /// - **versions** — each ``(name, version)`` or ``(name, version, id)``
     ///   tuple is targeted directly. When the *id* (hex UUID) is provided,
     ///   the deletion marker is written immediately without an S3 LIST call.
@@ -1751,11 +1762,10 @@ impl PyLiminalDS {
     ///
     /// Returns a dict with ``deleted`` (list of names) and ``errors``
     /// (list of ``(name, message)`` pairs).
-    #[pyo3(signature = (names=vec![], versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
+    #[pyo3(signature = (versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
         py: Python<'py>,
-        names: Vec<String>,
         versions: Vec<Bound<'py, PyTuple>>,
         all_versions: Vec<String>,
         prefixes: Vec<String>,
@@ -1800,7 +1810,6 @@ impl PyLiminalDS {
             .collect::<PyResult<Vec<_>>>()?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
             let versioned_refs: Vec<(&str, &LdsTimestamp, Option<Uuid>)> = versioned_ts
                 .iter()
                 .map(|(n, ts, id)| (n.as_str(), ts, *id))
@@ -1809,7 +1818,6 @@ impl PyLiminalDS {
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
 
             let spec = liminal_ds::BatchDeleteSpec {
-                names: name_refs,
                 versions: versioned_refs,
                 all_versions: all_version_refs,
                 prefixes: prefix_refs,

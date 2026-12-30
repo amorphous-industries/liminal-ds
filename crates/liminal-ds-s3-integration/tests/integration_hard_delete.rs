@@ -28,7 +28,7 @@ async fn hard_delete_removes_all_versions_and_markers() {
             .unwrap();
         written.push(metadata);
     }
-    store.delete(&second, None).await.unwrap();
+    store.delete(&second, &written[2].version).await.unwrap();
     let layer = &store.layers()[0];
     let Location::S3 {
         bucket,

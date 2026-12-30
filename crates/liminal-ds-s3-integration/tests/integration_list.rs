@@ -250,12 +250,12 @@ async fn test_list_excludes_deleted_by_default() {
         .put("keep/this", Bytes::from_static(b"alive"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put keep/this");
-    store
+    let deleted_metadata = store
         .put("delete/this", Bytes::from_static(b"gone"), ContentType::Json { compression: JsonCompression::None }, serde_json::Value::Null)
         .await
         .expect("put delete/this");
 
-    store.delete("delete/this", None).await.expect("delete should succeed");
+    store.delete("delete/this", &deleted_metadata.version).await.expect("delete should succeed");
 
     // Default: deletion markers excluded
     let results = store.list(None, false).try_collect::<Vec<_>>().await.expect("list should succeed");
@@ -366,8 +366,8 @@ async fn test_list_prefixes_deletion_markers_excluded() {
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
     store.put("alive", Bytes::from_static(b"1"), json_ct(), serde_json::Value::Null).await.expect("put alive");
-    store.put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put dead");
-    store.delete("dead", None).await.expect("delete dead");
+    let deleted_metadata = store.put("dead", Bytes::from_static(b"2"), json_ct(), serde_json::Value::Null).await.expect("put dead");
+    store.delete("dead", &deleted_metadata.version).await.expect("delete dead");
 
     let (leaf_names, _dirs) = collect_prefix_entries(store.list_prefixes(None, false)).await;
     assert_eq!(leaf_names, HashSet::from(["alive".to_string()]), "deleted items should not appear");
@@ -430,8 +430,8 @@ async fn test_list_prefixes_cross_layer_deletion() {
     // suppresses layer 1's version, but layer 0's older alive version
     // is a different (name, version) and still passes through.
     let store1 = LiminalDS::new(vec![root1.clone()]).await.expect("new layer1");
-    store1.put("doomed", Bytes::from_static(b"temp"), json_ct(), serde_json::Value::Null).await.expect("put doomed l1");
-    store1.delete("doomed", None).await.expect("delete doomed l1");
+    let deleted_metadata = store1.put("doomed", Bytes::from_static(b"temp"), json_ct(), serde_json::Value::Null).await.expect("put doomed l1");
+    store1.delete("doomed", &deleted_metadata.version).await.expect("delete doomed l1");
 
     // Open combined store.
     let store = LiminalDS::new(vec![root0, root1]).await.expect("new combined");
@@ -482,8 +482,8 @@ async fn test_list_prefixes_cross_layer_version_ordering() {
 
     // Layer 0 (lower): write V1 alive, then delete it.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.expect("new layer0");
-    store0.put("item", Bytes::from_static(b"v1"), json_ct(), serde_json::Value::Null).await.expect("put item v1 l0");
-    store0.delete("item", None).await.expect("delete item l0");
+    let deleted_metadata = store0.put("item", Bytes::from_static(b"v1"), json_ct(), serde_json::Value::Null).await.expect("put item v1 l0");
+    store0.delete("item", &deleted_metadata.version).await.expect("delete item l0");
 
     tokio::time::sleep(Duration::from_millis(10)).await;
 
@@ -605,8 +605,8 @@ async fn test_list_prefixes_with_metadata_deleted_excluded() {
     let store = LiminalDS::new(vec![root]).await.expect("new");
 
     store.put("alive", Bytes::from_static(b"keep"), json_ct(), serde_json::Value::Null).await.expect("put alive");
-    store.put("gone", Bytes::from_static(b"delete me"), json_ct(), serde_json::Value::Null).await.expect("put gone");
-    store.delete("gone", None).await.expect("delete gone");
+    let deleted_metadata = store.put("gone", Bytes::from_static(b"delete me"), json_ct(), serde_json::Value::Null).await.expect("put gone");
+    store.delete("gone", &deleted_metadata.version).await.expect("delete gone");
 
     let entries: Vec<PrefixEntry<liminal_ds::SystemMetadata>> = store
         .list_prefixes_with_metadata(None, false)

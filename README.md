@@ -59,7 +59,7 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 - `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
 - `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
 - The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
-- `.DELETED` sorts lexicographically after the UUID hex suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
+- `.DELETED` sorts lexicographically after the UUID hex suffix. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
 
@@ -229,8 +229,8 @@ JSON items may optionally include a `compression` field. When absent (or `"none"
 A store can consist of multiple **layers**, each an independent store root. Layers may mix S3 and local roots, for example `s3://mybucket/myapp/base` with `file:///abs/path/overlay` as the writable layer. All-local stores do not load AWS configuration or require AWS credentials; stores with S3 layers use the environment's AWS configuration.
 
 - **Writes** always go to the last layer.
-- **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest LDS timestamp across all layers takes precedence.
-- A deletion marker in any layer hides the item in merged views, even if live versions exist in earlier layers.
+- **Reads and listings** merge each name/version across layers: the highest layer index wins for the same name and version.
+- **Latest means newest live version:** unversioned reads choose the highest LDS timestamp whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
 > **Note on clock skew:** Last-writer-wins is determined by LDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
@@ -264,7 +264,7 @@ let (batch, meta, _) = store.get_feather("models/embeddings/v1", None).await?;
 // -- Raw API ---------------------------------------------------------------
 
 // Raw bytes with content type.
-let meta = store.put(
+let sensor_meta = store.put(
     "sensors/temperature/station42",
     Bytes::from(b"{\"temp\": 23.5}".to_vec()),
     ContentType::Json { compression: JsonCompression::None },
@@ -294,11 +294,12 @@ let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).awa
 let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
 
-store.delete("sensors/temperature/station42", None).await?;        // delete latest version
-// Assuming `v1` is an `LdsTimestamp` from a prior `put()` call:
-store.delete("sensors/temperature/station42", Some(&v1)).await?;   // delete a specific version
+// Choose either deletion form for the sensor write above:
+store.delete("sensors/temperature/station42", &sensor_meta.version).await?;
+// Or delete by the UUID returned in that write's metadata:
+let (name, version) = store.delete_by_id(sensor_meta.id).await?;
 let result = store.batch_delete(&BatchDeleteSpec {
-    names: vec!["item1", "item2"],
+    all_versions: vec!["item1", "item2"],
     prefixes: vec!["prefix/"],
     ..Default::default()
 }).await;
@@ -350,7 +351,7 @@ async def main():
 
     # -- Generic API ---------------------------------------------------------
 
-    meta = await store.put(
+    sensor_meta = await store.put(
         "sensors/temperature/station42",
         {"temp": 23.5},
         content_type="json",
@@ -380,10 +381,11 @@ async def main():
     results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://s3:mybucket/myapp/store/item1"])
 
-    await store.delete("sensors/temperature/station42")                   # delete latest version
-    # Assuming `v1` is a version string/datetime from a prior `put()` call:
-    await store.delete("sensors/temperature/station42", version=v1)      # delete a specific version
-    result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
+    # Choose either deletion form for the sensor write above:
+    await store.delete("sensors/temperature/station42", version=sensor_meta["version"])
+    # Or delete by the hex UUID returned in that write's metadata:
+    await store.delete_by_id(sensor_meta["id"])
+    result = await store.batch_delete(all_versions=["item1", "item2"], prefixes=["sensors/"])
 
     # Lineage — trace data provenance across stores via user_metadata references.
     from liminal_ds import get_lineage
@@ -445,9 +447,27 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
-| **Delete** | `delete` | Write a deletion marker for latest or a specific version |
-| | `batch_delete` | Batch delete by names, specific versions, all versions, and/or prefixes |
+| **Delete** | `delete` | Write a deletion marker for a required, specific version |
+| | `delete_by_id` | Delete one version by UUID (Rust returns its name and version; Python returns `None`) |
+| | `batch_delete` | Batch delete specific versions, all versions of named items, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
+
+### CLI deletion
+
+Logical deletion always targets explicit versions. The valid `rm` forms are:
+
+```bash
+lds rm NAME --version LDS20260307.191028.123456Z
+lds rm --id 550e8400e29b41d4a716446655440000
+lds rm NAME --all-versions
+lds rm -R PREFIX
+lds rm --hard -R PREFIX
+```
+
+`--id` uses the default store and resolves the UUID through stored metadata.
+`--all-versions` and `-R` explicitly select bulk deletion. Bare `lds rm NAME`
+and combinations of `--version`, `--id`, `--all-versions`, or `-R` are usage
+errors. `--hard` requires `-R`; `--dry-run` previews hard deletion.
 
 ### Hard Deletion (`liminal-ds-deleter`)
 

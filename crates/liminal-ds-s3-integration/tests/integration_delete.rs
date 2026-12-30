@@ -23,7 +23,7 @@ async fn test_delete_makes_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "item/to/delete",
             Bytes::from_static(b"hello"),
@@ -34,7 +34,7 @@ async fn test_delete_makes_item_not_found() {
         .expect("put should succeed");
 
     store
-        .delete("item/to/delete", None)
+        .delete("item/to/delete", &deleted_metadata.version)
         .await
         .expect("delete should succeed");
 
@@ -52,7 +52,7 @@ async fn test_delete_appears_in_get_history() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "sensor",
             Bytes::from_static(b"data"),
@@ -62,7 +62,7 @@ async fn test_delete_appears_in_get_history() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor", None).await.expect("delete should succeed");
+    store.delete("sensor", &deleted_metadata.version).await.expect("delete should succeed");
 
     let versions: Vec<_> = store
         .get_history("sensor", true)
@@ -86,7 +86,7 @@ async fn test_delete_nonexistent_returns_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("ghost/item", None).await;
+    let result = store.delete("ghost/item", &"LDS20200101.000000.000000Z".parse().unwrap()).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound for nonexistent item, got: {:?}",
@@ -128,7 +128,7 @@ async fn test_delete_specific_version() {
 
     // Delete only v1.
     store
-        .delete("versioned/item", Some(&v1))
+        .delete("versioned/item", &v1)
         .await
         .expect("delete v1 should succeed");
 
@@ -167,7 +167,7 @@ async fn test_delete_specific_version_nonexistent() {
 
     // Try to delete a version that doesn't exist.
     let fake_version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
-    let result = store.delete("versioned/ghost", Some(&fake_version)).await;
+    let result = store.delete("versioned/ghost", &fake_version).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound for nonexistent version, got: {:?}",
@@ -181,7 +181,7 @@ async fn test_delete_invalid_name_rejected() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("bad.LDS.name", None).await;
+    let result = store.delete("bad.LDS.name", &"LDS20200101.000000.000000Z".parse().unwrap()).await;
     assert!(
         matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
@@ -202,13 +202,13 @@ async fn test_delete_feather_item() {
     )
     .unwrap();
 
-    store
+    let deleted_metadata = store
         .put_feather("feather/to/delete", &batch, FeatherCompression::Lz4, serde_json::Value::Null)
         .await
         .expect("put_feather should succeed");
 
     store
-        .delete("feather/to/delete", None)
+        .delete("feather/to/delete", &deleted_metadata.version)
         .await
         .expect("delete should succeed");
 
@@ -226,33 +226,6 @@ fn binary_ct() -> ContentType {
     ContentType::Binary {
         mime_type: "application/octet-stream".to_string(),
     }
-}
-
-#[tokio::test]
-#[ignore]
-async fn test_batch_delete_by_names() {
-    let root = test_root();
-    let store = LiminalDS::new(vec![root]).await.unwrap();
-
-    for name in ["bd/a", "bd/b", "bd/c"] {
-        store
-            .put(name, Bytes::from_static(b"x"), binary_ct(), serde_json::Value::Null)
-            .await
-            .unwrap();
-    }
-
-    let result = store.batch_delete(&BatchDeleteSpec {
-        names: vec!["bd/a", "bd/b"],
-        ..Default::default()
-    }).await;
-    assert_eq!(result.deleted.len(), 2);
-    assert!(result.errors.is_empty());
-
-    // Deleted items should not be retrievable via get.
-    assert!(matches!(store.get("bd/a", None).await, Err(LiminalDsError::ItemNotFound { .. })));
-    assert!(matches!(store.get("bd/b", None).await, Err(LiminalDsError::ItemNotFound { .. })));
-    // Undeleted item still accessible.
-    store.get("bd/c", None).await.unwrap();
 }
 
 #[tokio::test]
@@ -299,8 +272,9 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
+    let version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
     let mut result = store.batch_delete(&BatchDeleteSpec {
-        names: vec!["good", "bad.LDS.name"],
+        versions: vec![("good", &version, None), ("bad.LDS.name", &version, None)],
         ..Default::default()
     }).await;
     // Neither item exists — both are errors now.
@@ -316,18 +290,18 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
 
 #[tokio::test]
 #[ignore]
-async fn test_batch_delete_deduplicates_names_and_prefixes() {
+async fn test_batch_delete_deduplicates_versions_and_prefixes() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    store
+    let metadata = store
         .put("dup/item", Bytes::from_static(b"d"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
 
-    // Pass the same item both as an explicit name and via prefix expansion.
+    // Pass the same item both as an explicit version and via prefix expansion.
     let result = store.batch_delete(&BatchDeleteSpec {
-        names: vec!["dup/item"],
+        versions: vec![("dup/item", &metadata.version, None)],
         prefixes: vec!["dup/"],
         ..Default::default()
     }).await;
@@ -343,7 +317,7 @@ async fn test_delete_removes_from_list() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "vanish",
             Bytes::from_static(b"data"),
@@ -353,7 +327,7 @@ async fn test_delete_removes_from_list() {
         .await
         .expect("put should succeed");
 
-    store.delete("vanish", None).await.expect("delete should succeed");
+    store.delete("vanish", &deleted_metadata.version).await.expect("delete should succeed");
 
     // Default list should NOT show the deleted item.
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
@@ -375,7 +349,7 @@ async fn test_delete_already_deleted_is_idempotent() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "idem",
             Bytes::from_static(b"data"),
@@ -385,8 +359,8 @@ async fn test_delete_already_deleted_is_idempotent() {
         .await
         .expect("put should succeed");
 
-    store.delete("idem", None).await.expect("first delete should succeed");
-    store.delete("idem", None).await.expect("second delete should succeed");
+    store.delete("idem", &deleted_metadata.version).await.expect("first delete should succeed");
+    store.delete("idem", &deleted_metadata.version).await.expect("second delete should succeed");
 
     let results: Vec<_> = store.list(None, false).try_collect().await.expect("list should succeed");
     assert!(
@@ -401,15 +375,17 @@ async fn test_batch_delete_removes_from_list() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
+    let mut versions = Vec::new();
     for name in ["bl/a", "bl/b", "bl/keep"] {
-        store
+        let metadata = store
             .put(name, Bytes::from_static(b"v"), binary_ct(), serde_json::Value::Null)
             .await
             .unwrap();
+        versions.push(metadata.version);
     }
 
     let result = store.batch_delete(&BatchDeleteSpec {
-        names: vec!["bl/a"],
+        versions: vec![("bl/a", &versions[0], None)],
         prefixes: vec!["bl/b"],
         ..Default::default()
     }).await;
@@ -428,7 +404,7 @@ async fn test_batch_delete_with_absolute_uri() {
     let root = test_root();
     let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
 
-    store
+    let metadata = store
         .put("uri/item", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
@@ -437,7 +413,7 @@ async fn test_batch_delete_with_absolute_uri() {
     let abs_uri = LdsUri::absolute_unversioned(store.write_layer().unwrap(), "uri/item").to_string();
 
     let result = store.batch_delete(&BatchDeleteSpec {
-        names: vec![abs_uri.as_str()],
+        versions: vec![(abs_uri.as_str(), &metadata.version, None)],
         ..Default::default()
     }).await;
     assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
@@ -577,7 +553,7 @@ async fn test_batch_delete_all_versions_skips_already_deleted() {
         .put("skip/item", Bytes::from_static(b"v2"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
-    store.delete("skip/item", Some(&v1.version)).await.unwrap();
+    store.delete("skip/item", &v1.version).await.unwrap();
 
     // all_versions should only delete the live version (v2), not re-mark v1.
     let result = store.batch_delete(&BatchDeleteSpec {

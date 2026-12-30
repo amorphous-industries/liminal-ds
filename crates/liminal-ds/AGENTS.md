@@ -69,6 +69,8 @@ Physical deletion belongs to the hard-delete crate.
   one item's full history, oldest first, with lightweight entries / metadata
   and layer indices. Listing/history methods take `include_deleted`.
 - `delete`: logical deletion of exactly one version, named explicitly. Deleting "the latest" or a whole name is not supported (see "Deletion markers" in the [root instructions](../../AGENTS.md#key-concepts)).
+- `delete_by_id`: logical deletion by UUID after checking metadata and the
+  merged winning version entry; returns its name and version.
 - `batch_delete`: accepts `BatchDeleteSpec`; returns `BatchDeleteResult` with
   `deleted` names and per-item `errors`. Spec fields are additive: `versions` contains `(name, version, Option<Uuid>)`
   triples (a supplied ID avoids lookup); `all_versions` targets every live

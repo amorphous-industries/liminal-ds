@@ -49,6 +49,7 @@ and the async iterators returned by listing/history.
   per-item exception objects on failure.
 - `delete(name, version)` logically deletes exactly one version, named
   explicitly; deleting "the latest" or a whole name is not supported. Use
+  `delete_by_id(id)` deletes one version by its hex UUID string. Use
   `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
   for batches: explicit `(name, version)` or `(name, version, id)` tuples, all
   live versions by name, or live items by prefix. Returns `deleted` and `errors` lists.

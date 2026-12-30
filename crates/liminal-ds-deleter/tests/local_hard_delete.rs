@@ -65,7 +65,7 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
         .await
         .unwrap();
     store
-        .delete("nested/item", Some(&versions[1].version))
+        .delete("nested/item", &versions[1].version)
         .await
         .unwrap();
 

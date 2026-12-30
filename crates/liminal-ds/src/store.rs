@@ -1,4 +1,4 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,8 +22,8 @@ use crate::json_codec;
 use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
-    PrefixEntry,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
+    ParsedObjectKey, PrefixEntry,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{
@@ -63,8 +63,6 @@ pub struct LineageNode {
 /// An empty spec is a no-op.
 #[derive(Debug, Default)]
 pub struct BatchDeleteSpec<'a> {
-    /// Bare item names — the latest version of each is resolved and deleted.
-    pub names: Vec<&'a str>,
     /// Explicit `(name, version, id)` tuples — each version is targeted
     /// directly, with no latest-version scan. Multiple versions of the same
     /// item are supported. When the `id` is provided, the deletion marker is
@@ -285,7 +283,7 @@ impl LiminalDS {
     /// Scans all layers with last-writer-wins semantics (identical to `get()`).
     /// Returns `(SystemMetadata, layer_idx)`. Saves exactly one S3 GET vs
     /// `get()` by skipping the data-blob fetch. When `version` is `None` the
-    /// same `ListObjectsV2` calls are still required to find the latest version.
+    /// same `ListObjectsV2` calls are still required to find the newest live version.
     ///
     /// `get()` delegates to this method and then fetches the data blob.
     #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
@@ -299,7 +297,7 @@ impl LiminalDS {
         // Build the S3 prefix: narrow to a single version if specified,
         // or all versions for latest-version resolution.
         let s3_prefix = match &effective_version {
-            Some(v) => format!("objects/{name}.{v}."),
+            Some(v) => version_prefix(&name, v),
             None => objects_prefix(&name),
         };
 
@@ -309,15 +307,18 @@ impl LiminalDS {
 
         // For specific version: the stream should yield exactly one entry
         // (or its deletion marker). For latest: consume to the end and
-        // take the last entry (highest version wins via sorted merge).
+        // take the last live entry (highest live version wins via sorted merge).
         let winning = if effective_version.is_some() {
             // Specific version: take the first (and only) deduped entry.
             stream.next().await
         } else {
-            // Latest version: consume the entire stream, keep the last entry.
+            // Latest version: consume the entire stream, keep the last live entry.
             let mut last = None;
             while let Some(result) = stream.next().await {
-                last = Some(result);
+                let (entry, layer_idx) = result?;
+                if !entry.is_deleted {
+                    last = Some(Ok((entry, layer_idx)));
+                }
             }
             last
         };
@@ -795,24 +796,6 @@ impl LiminalDS {
         Ok((batch, meta, layer_idx))
     }
 
-    /// Resolve the latest version key for an item across all layers using LWW.
-    ///
-    /// Returns `Some((version, id))` for the winning entry (whether live or
-    /// deleted), or `None` if no entries exist at all.
-    async fn resolve_latest_version_key(
-        &self,
-        name: &str,
-    ) -> Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError> {
-        let prefix = objects_prefix(name);
-        let stream = self.version_entry_stream(name, &prefix, true);
-        futures_util::pin_mut!(stream);
-        let mut last: Option<(ListEntry, usize)> = None;
-        while let Some(result) = stream.next().await {
-            last = Some(result?);
-        }
-        Ok(last.map(|(entry, _)| (entry.version, entry.id)))
-    }
-
     /// Write a deletion marker to a pre-resolved layer index.
     ///
     /// This avoids redundant write-layer resolution when called in a loop
@@ -830,59 +813,79 @@ impl LiminalDS {
         Ok(())
     }
 
-    /// Writes a deletion marker for `name` to the last layer.
+    /// Writes a deletion marker for one explicit version to the last layer.
     ///
-    /// `name` may be either a plain item name or an `lds://` URI. A version
-    /// may be provided either via the URI query (`?version=`) or via the
-    /// `version` parameter.
-    ///
-    /// When both the URI query and `version` provide a version,
-    /// `ConflictingVersion` is returned — provide the version in one
-    /// place only. When neither provides a
-    /// version, the latest version is resolved and deleted.
-    ///
-    /// Returns [`LiminalDsError::ItemNotFound`] if the item (or specific
-    /// version) does not exist.
-    #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
+    /// `name` may be a bare name, relative URI or absolute `lds://` URI.
+    /// A URI carrying `?version=` returns `ConflictingVersion`: the version
+    /// must be supplied through the parameter. Missing versions return
+    /// [`LiminalDsError::ItemNotFound`].
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn delete(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: &LdsTimestamp,
     ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
         let (layer_idx, layer) = self.write_target()?;
-
-        let (name, effective_version) = resolve_delete_target(name, version, layer)?;
-
-        let (version, id) = match effective_version {
-            Some(v) => {
-                // Specific version: narrow the S3 prefix and take the first entry.
-                let s3_prefix = format!("objects/{name}.{v}.");
-                let stream = self.version_entry_stream(&name, &s3_prefix, true);
-                futures_util::pin_mut!(stream);
-                match stream.next().await {
-                    Some(result) => {
-                        let (entry, _) = result?;
-                        (entry.version, entry.id)
-                    }
-                    None => return Err(LiminalDsError::ItemNotFound { name }),
-                }
-            }
-            None => match self.resolve_latest_version_key(&name).await? {
-                Some(vk) => vk,
-                None => return Err(LiminalDsError::ItemNotFound { name }),
-            },
+        let (name, _) = resolve_delete_target(name, Some(version), layer)?;
+        let prefix = version_prefix(&name, version);
+        let stream = self.version_entry_stream(&name, &prefix, true);
+        futures_util::pin_mut!(stream);
+        let (entry, _) = match stream.next().await {
+            Some(result) => result?,
+            None => return Err(LiminalDsError::ItemNotFound { name }),
         };
-
-        self.write_deletion_marker_to(&name, &version, &id, layer_idx).await?;
-
+        self.write_deletion_marker_to(&name, version, &entry.id, layer_idx).await?;
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
     }
 
+    /// Deletes the version identified by a UUID, returning its name and version.
+    ///
+    /// Reads metadata from the highest layer containing it and verifies the
+    /// UUID against the merged version winner. An already-deleted version is
+    /// marked again. Missing metadata or a different winning UUID returns
+    /// [`LiminalDsError::ItemNotFound`] naming the UUID.
+    #[instrument(level = "debug", skip(self))]
+    pub async fn delete_by_id(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, LdsTimestamp), LiminalDsError> {
+        let (write_layer_idx, _) = self.write_target()?;
+        let id_name = id.to_string();
+        let key = metadata_key(&id);
+        let mut metadata = None;
+        for layer_idx in (0..self.layers.len()).rev() {
+            match self.get_object_bytes(layer_idx, &key, &id_name).await {
+                Ok(bytes) => {
+                    metadata = Some(serde_json::from_slice::<SystemMetadata>(&bytes)?);
+                    break;
+                }
+                Err(LiminalDsError::ItemNotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let metadata = metadata.ok_or_else(|| LiminalDsError::ItemNotFound {
+            name: id_name.clone(),
+        })?;
+        let prefix = version_prefix(&metadata.name, &metadata.version);
+        let stream = self.version_entry_stream(&metadata.name, &prefix, true);
+        futures_util::pin_mut!(stream);
+        let matches = match stream.next().await {
+            Some(result) => result?.0.id == id,
+            None => false,
+        };
+        if !matches {
+            return Err(LiminalDsError::ItemNotFound { name: id_name });
+        }
+        self.write_deletion_marker_to(
+            &metadata.name, &metadata.version, &id, write_layer_idx,
+        ).await?;
+        Ok((metadata.name, metadata.version))
+    }
+
     /// Logically delete multiple items according to a [`BatchDeleteSpec`].
     ///
-    /// - **`names`** — latest version of each name is resolved and deleted.
     /// - **`versions`** — each `(name, version)` pair is targeted directly
     ///   (no latest-version scan). Multiple versions of the same item are
     ///   supported.
@@ -897,7 +900,6 @@ impl LiminalDS {
     /// **Note:** prefix and `all_versions` expansion are not atomic — items
     /// written after expansion begins may not be deleted.
     #[instrument(level = "debug", skip(self, spec), fields(
-        name_count = spec.names.len(),
         version_count = spec.versions.len(),
         all_versions_count = spec.all_versions.len(),
         prefix_count = spec.prefixes.len(),
@@ -913,8 +915,7 @@ impl LiminalDS {
             errors: Vec::new(),
         };
 
-        if spec.names.is_empty()
-            && spec.versions.is_empty()
+        if spec.versions.is_empty()
             && spec.all_versions.is_empty()
             && spec.prefixes.is_empty()
         {
@@ -1011,7 +1012,7 @@ impl LiminalDS {
                     .map(|(canonical, version)| {
                         let store = store.clone();
                         async move {
-                            let s3_prefix = format!("objects/{canonical}.{version}.");
+                            let s3_prefix = version_prefix(&canonical, &version);
                             let stream = store.version_entry_stream(&canonical, &s3_prefix, true);
                             futures_util::pin_mut!(stream);
                             let res = match stream.next().await {
@@ -1038,50 +1039,6 @@ impl LiminalDS {
                     Err(e) => {
                         result.errors.push((canonical, e));
                     }
-                }
-            }
-        }
-
-        // -- names (latest version of each) ---------------------------------
-        let mut name_set: HashSet<String> = HashSet::with_capacity(spec.names.len());
-        for name_str in &spec.names {
-            let raw = name_str.to_string();
-            match validate_write_target(&raw, layer) {
-                Ok(canonical) => {
-                    name_set.insert(canonical);
-                }
-                Err(e) => {
-                    result.errors.push((raw, e));
-                }
-            }
-        }
-        let name_lookups: Vec<String> = name_set.into_iter().collect();
-
-        let store = self.clone();
-        let lookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
-            stream::iter(name_lookups)
-                .map(|canonical| {
-                    let store = store.clone();
-                    async move {
-                        let res = store.resolve_latest_version_key(&canonical).await;
-                        (canonical, res)
-                    }
-                })
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
-
-        for (canonical, res) in lookup_results {
-            match res {
-                Ok(Some((version, id))) => {
-                    targets.insert((canonical, version), id);
-                }
-                Ok(None) => {
-                    let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
-                    result.errors.push((canonical, err));
-                }
-                Err(e) => {
-                    result.errors.push((canonical, e));
                 }
             }
         }

@@ -115,6 +115,12 @@ pub struct RemoveOptions {
     /// LDS timestamp.
     #[arg(long)]
     version: Option<String>,
+    /// UUID of the version to delete from the default store.
+    #[arg(long)]
+    id: Option<String>,
+    /// Delete every version of NAME.
+    #[arg(long)]
+    all_versions: bool,
     /// Delete all items under NAME as a prefix.
     #[arg(short = 'R', long)]
     recursive: bool,
@@ -421,31 +427,42 @@ async fn put(choice: &mut StoreChoice, options: PutOptions, json: bool) -> Resul
 }
 
 async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Result<ExitCode> {
-    let error = if options.name.is_none() {
-        Some("NAME is required.")
-    } else if options.dry_run && !options.hard {
-        Some("--dry-run can only be used with --hard.")
-    } else if options.hard && !options.recursive {
-        Some("--hard requires -R/--recursive (hard delete operates as a prefix match).")
-    } else if options
-        .version
-        .as_ref()
-        .is_some_and(|version| !version.is_empty())
-        && (options.recursive || options.hard)
+    let selectors = usize::from(options.version.is_some())
+        + usize::from(options.id.is_some())
+        + usize::from(options.all_versions)
+        + usize::from(options.recursive);
+    if selectors != 1
+        || options.name.is_some() == options.id.is_some()
+        || (options.dry_run && !options.hard)
+        || (options.hard && !options.recursive)
+        || (options.concurrency.is_some() && !options.recursive)
     {
-        Some("--version cannot be combined with -R/--recursive or --hard.")
-    } else {
-        None
-    };
-    if let Some(message) = error {
-        output::error(message)?;
+        output::error(
+            "Valid forms: lds rm NAME --version V; lds rm --id UUID; \
+             lds rm NAME --all-versions; lds rm -R PREFIX; \
+             lds rm --hard -R PREFIX [--dry-run].",
+        )?;
         return Ok(ExitCode::from(2));
+    }
+    if let Some(id) = options.id {
+        let store = choice.default().await?;
+        let (name, version) = store.delete_by_id(id.parse()?).await?;
+        output::deleted(&name, Some(&version.to_string()), json)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let name = options.name.as_deref().expect("NAME was validated");
     let store = choice.for_name(name).await?;
     if options.hard {
         let result = liminal_ds_deleter::hard_delete(store, name, options.dry_run).await?;
         output::hard_delete(&result, json)?;
+    } else if options.all_versions {
+        let result = store
+            .batch_delete(&BatchDeleteSpec {
+                all_versions: vec![name],
+                ..Default::default()
+            })
+            .await;
+        output::batch_delete(&result, json)?;
     } else if options.recursive {
         let concurrency = options
             .concurrency
@@ -467,9 +484,9 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
         let version = options
             .version
             .as_deref()
-            .map(str::parse::<LdsTimestamp>)
-            .transpose()?;
-        store.delete(name, version.as_ref()).await?;
+            .expect("--version was validated")
+            .parse::<LdsTimestamp>()?;
+        store.delete(name, &version).await?;
         output::deleted(name, options.version.as_deref(), json)?;
     }
     Ok(ExitCode::SUCCESS)

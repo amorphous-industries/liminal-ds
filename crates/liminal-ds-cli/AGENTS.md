@@ -28,10 +28,23 @@ With `--json`, `ls` and `history` emit JSONL: one JSON object per line, with
 no array wrapper and no output for empty results. Other commands retain their
 existing JSON shapes; `cat` retains its content output.
 
+`rm` requires an explicit target form:
+
+- `lds rm NAME --version V` deletes one version.
+- `lds rm --id UUID` deletes one version by UUID on the default store.
+- `lds rm NAME --all-versions` deletes every version of that name.
+- `lds rm -R PREFIX` deletes all versions under a prefix.
+- `lds rm --hard -R PREFIX [--dry-run]` physically deletes a prefix.
+
+The version, ID, all-versions and recursive selectors are mutually exclusive;
+`--id` takes no NAME. Invalid combinations return exit code 2.
+
 ## Checks
 
 Run `cargo test -p liminal-ds-cli --bin lds` for rendering and store-choice
-unit tests (`make rust-test` includes them). The S3 end-to-end test is
+unit tests (`make rust-test` includes them). Run
+`cargo test -p liminal-ds-cli --test end_to_end` for rejected `rm` forms.
+The S3 end-to-end test is
 `cargo test -p liminal-ds-cli --test end_to_end -- --ignored`, also included in
 `make integration-test`; it requires AWS credentials and `test-liminal-ds`.
 Do not run it without authorized S3 access.

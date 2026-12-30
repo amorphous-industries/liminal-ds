@@ -158,15 +158,15 @@ class TestList:
         assert "logs/app" not in names
 
     async def test_list_excludes_deletion_markers_by_default(self, store):
-        await store.put("item", b"data", "binary")
-        await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        await store.delete("item", meta["version"])
 
         results = [item async for item in store.list()]
         assert all(not m["is_deleted"] for m in results)
 
     async def test_list_include_deleted(self, store):
-        await store.put("item", b"data", "binary")
-        await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        await store.delete("item", meta["version"])
 
         results = [item async for item in store.list(include_deleted=True)]
         assert any(m["is_deleted"] for m in results)
@@ -194,8 +194,8 @@ class TestGetHistory:
         assert cds_versions == sorted(cds_versions)
 
     async def test_get_history_includes_deletion_marker(self, store):
-        await store.put("item", b"data", "binary")
-        await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        await store.delete("item", meta["version"])
 
         # Deletion marker reuses the same (version, uuid) as the live version,
         # so dedup collapses them into one entry — the deletion marker wins.
@@ -205,8 +205,8 @@ class TestGetHistory:
 
     async def test_get_history_excludes_deleted_by_default(self, store):
         """Default include_deleted=False should omit deletion markers."""
-        await store.put("item", b"data", "binary")
-        await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        await store.delete("item", meta["version"])
 
         # Without include_deleted (defaults to False), history should be empty
         # because the only entry is a deletion marker.
@@ -226,21 +226,21 @@ class TestGetHistory:
 
 class TestDelete:
     async def test_delete_makes_get_raise_key_error(self, store):
-        await store.put("item", b"data", "binary")
-        await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        await store.delete("item", meta["version"])
 
         with pytest.raises(KeyError):
             await store.get("item")
 
     async def test_delete_returns_none(self, store):
-        await store.put("item", b"data", "binary")
-        result = await store.delete("item")
+        meta = await store.put("item", b"data", "binary")
+        result = await store.delete("item", meta["version"])
         # PyO3 maps Rust () -> Python empty tuple
         assert result == () or result is None
 
     async def test_delete_nonexistent_raises_key_error(self, store):
         with pytest.raises(KeyError):
-            await store.delete("ghost/item")
+            await store.delete("ghost/item", "LDS20260308.143022.518734Z")
 
 
 # ---------------------------------------------------------------------------
@@ -398,8 +398,8 @@ class TestJsonMethods:
         assert v_strs == sorted(v_strs)
 
     async def test_delete(self, store):
-        await store.put_json("config/deletable", {"v": 1})
-        await store.delete("config/deletable")
+        meta = await store.put_json("config/deletable", {"v": 1})
+        await store.delete("config/deletable", meta["version"])
 
         with pytest.raises(KeyError):
             await store.get_json("config/deletable")
@@ -441,15 +441,16 @@ class TestFeatherMethods:
 
     async def test_get_history_and_delete(self, store):
         batch = pa.record_batch({"x": [1]})
-        await store.put_feather("typed/arrow_versions", batch)
-        await store.put_feather("typed/arrow_versions", batch)
+        meta_v1 = await store.put_feather("typed/arrow_versions", batch)
+        meta_v2 = await store.put_feather("typed/arrow_versions", batch)
 
         versions = [v async for v in store.get_history("typed/arrow_versions")]
         assert len(versions) == 2
 
-        await store.delete("typed/arrow_versions")
-        with pytest.raises(KeyError):
-            await store.get_feather("typed/arrow_versions")
+        await store.delete("typed/arrow_versions", meta_v2["version"])
+        result, metadata = await store.get_feather("typed/arrow_versions")
+        assert result.equals(batch)
+        assert metadata["version"] == meta_v1["version"]
 
 
 @pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
@@ -502,15 +503,16 @@ class TestBinaryMethods:
         assert meta["content_type"]["mime_type"] == "application/pdf"
 
     async def test_get_history_and_delete(self, store):
-        await store.put("typed/bin_versions", b"v1", "binary")
-        await store.put("typed/bin_versions", b"v2", "binary")
+        meta_v1 = await store.put("typed/bin_versions", b"v1", "binary")
+        meta_v2 = await store.put("typed/bin_versions", b"v2", "binary")
 
         versions = [v async for v in store.get_history("typed/bin_versions")]
         assert len(versions) == 2
 
-        await store.delete("typed/bin_versions")
-        with pytest.raises(KeyError):
-            await store.get("typed/bin_versions")
+        await store.delete("typed/bin_versions", meta_v2["version"])
+        data, metadata = await store.get("typed/bin_versions")
+        assert data == b"v1"
+        assert metadata["version"] == meta_v1["version"]
 
     async def test_user_metadata(self, store):
         meta = await store.put(
@@ -718,12 +720,6 @@ class TestUriValidation:
         """get_json with an absolute URI that doesn't match any layer should raise ValueError."""
         with pytest.raises(ValueError, match="does not match"):
             await store.get_json("lds://s3:nonexistent-bucket/prefix/name")
-
-    async def test_delete_versioned_uri_targets_version(self, store):
-        """delete with a versioned URI should target that specific version."""
-        # The item doesn't exist, so we expect ItemNotFound (KeyError), not ValueError.
-        with pytest.raises(KeyError):
-            await store.delete("uri_test/x?version=LDS20260308.143022.518734Z")
 
 
 # ---------------------------------------------------------------------------

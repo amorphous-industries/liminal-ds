@@ -98,7 +98,7 @@ async fn test_delete_on_write_layer_hides_lower_layer_item() {
 
     // Write item to layer 0.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.unwrap();
-    store0
+    let deleted_metadata = store0
         .put("sensor", Bytes::from_static(b"from-layer0"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
@@ -111,7 +111,7 @@ async fn test_delete_on_write_layer_hides_lower_layer_item() {
     assert_eq!(data.as_ref(), b"from-layer0");
 
     // Delete writes a marker to the write layer (layer 1).
-    store.delete("sensor", None).await.unwrap();
+    store.delete("sensor", &deleted_metadata.version).await.unwrap();
 
     // get() should return ItemNotFound.
     let result = store.get("sensor", None).await;
@@ -130,7 +130,7 @@ async fn test_delete_marker_hides_item_from_list() {
 
     // Write items to layer 0.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.unwrap();
-    store0
+    let deleted_metadata = store0
         .put("item/a", Bytes::from_static(b"a"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
@@ -141,7 +141,7 @@ async fn test_delete_marker_hides_item_from_list() {
 
     // Open two-layer store, delete only item/a.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("item/a", None).await.unwrap();
+    store.delete("item/a", &deleted_metadata.version).await.unwrap();
 
     // Default list (include_deleted=false) should only show item/b.
     let results: Vec<_> = store.list(Some("item/"), false).try_collect().await.unwrap();
@@ -232,14 +232,14 @@ async fn test_get_metadata_multi_layer_respects_deletion() {
 
     // Write item to layer 0.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.unwrap();
-    store0
+    let deleted_metadata = store0
         .put("sensor", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
 
     // Delete via two-layer store.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("sensor", None).await.unwrap();
+    store.delete("sensor", &deleted_metadata.version).await.unwrap();
 
     let result = store.get_metadata("sensor", None).await;
     assert!(
@@ -261,14 +261,14 @@ async fn test_delete_multi_layer_item_not_found_after_delete() {
 
     // Write to layer 0.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.unwrap();
-    store0
+    let deleted_metadata = store0
         .put("item/deep", Bytes::from_static(b"deep-data"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
 
     // Two-layer store: delete, then get.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("item/deep", None).await.unwrap();
+    store.delete("item/deep", &deleted_metadata.version).await.unwrap();
 
     let result = store.get("item/deep", None).await;
     assert!(
@@ -290,14 +290,14 @@ async fn test_delete_multi_layer_only_affects_targeted_item() {
         .put("keep/this", Bytes::from_static(b"keep"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
-    store0
+    let deleted_metadata = store0
         .put("delete/this", Bytes::from_static(b"gone"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
 
     // Two-layer store: delete one, verify the other is untouched.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("delete/this", None).await.unwrap();
+    store.delete("delete/this", &deleted_metadata.version).await.unwrap();
 
     let result = store.get("delete/this", None).await;
     assert!(matches!(result, Err(LiminalDsError::ItemNotFound { .. })));
@@ -314,14 +314,14 @@ async fn test_write_after_delete_multi_layer() {
 
     // Write to layer 0.
     let store0 = LiminalDS::new(vec![root0.clone()]).await.unwrap();
-    store0
+    let deleted_metadata = store0
         .put("sensor", Bytes::from_static(b"original"), binary_ct(), serde_json::Value::Null)
         .await
         .unwrap();
 
     // Two-layer store: delete, then re-write.
     let store = LiminalDS::new(vec![root0, root1]).await.unwrap();
-    store.delete("sensor", None).await.unwrap();
+    store.delete("sensor", &deleted_metadata.version).await.unwrap();
 
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
@@ -407,7 +407,7 @@ async fn test_delete_specific_version_on_layer_restores_when_layer_popped() {
 
     // Open a two-layer store and delete the middle version (v2) on layer 1.
     let store = LiminalDS::new(vec![root0.clone(), root1.clone()]).await.unwrap();
-    store.delete("sensor", Some(&v2)).await.unwrap();
+    store.delete("sensor", &v2).await.unwrap();
 
     // v2 should be hidden.
     let result = store.get("sensor", Some(&v2)).await;

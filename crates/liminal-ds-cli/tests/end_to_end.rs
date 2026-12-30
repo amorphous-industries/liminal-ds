@@ -20,6 +20,44 @@ fn json_lines(output: &str) -> serde_json::Result<Vec<Value>> {
     output.lines().map(serde_json::from_str).collect()
 }
 
+#[test]
+fn rm_requires_an_explicit_target() {
+    let version = "LDS20260307.191028.123456Z";
+    let id = "00000000000000000000000000000001";
+    let rejected = [
+        vec![],
+        vec!["item"],
+        vec!["item", "--id", id],
+        vec!["--version", version],
+        vec!["--all-versions"],
+        vec!["item", "--all-versions", "--concurrency", "1"],
+        vec!["-R"],
+        vec!["item", "--version", version, "--id", id],
+        vec!["item", "--version", version, "--all-versions"],
+        vec!["item", "--version", version, "-R"],
+        vec!["--id", id, "--all-versions"],
+        vec!["--id", id, "-R"],
+        vec!["item", "--all-versions", "-R"],
+        vec!["item", "--version", version, "--hard"],
+        vec!["item", "--all-versions", "--hard"],
+        vec!["item", "-R", "--dry-run"],
+    ];
+    for args in rejected {
+        let result = Command::new(env!("CARGO_BIN_EXE_lds"))
+            .arg("rm")
+            .args(&args)
+            .output()
+            .expect("run the built lds binary");
+        assert_eq!(result.status.code(), Some(2), "rm {args:?}: {result:?}");
+        let error = String::from_utf8(result.stderr).expect("text error is UTF-8");
+        for form in [
+            "NAME --version V", "--id UUID", "NAME --all-versions", "-R PREFIX",
+        ] {
+            assert!(error.contains(form), "rm {args:?}: {error}");
+        }
+    }
+}
+
 /// Requires AWS credentials with read/write access to test-liminal-ds.
 #[tokio::test]
 #[ignore]
@@ -202,7 +240,27 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     let downloaded = feather::decode(&std::fs::read(&download_file)?)?;
     assert_eq!(downloaded, batch);
 
-    assert_eq!(run(&["rm", json_name]), format!("deleted: {json_name}\n"));
+    assert_eq!(
+        run(&["rm", json_name, "--version", third_version]),
+        format!("deleted: {json_name} (version {third_version})\n")
+    );
+    let latest: Value = serde_json::from_str(&run(&["--json", "info", json_name]))?;
+    assert_eq!(latest["version"], second_version);
+    let deleted: Value = serde_json::from_str(&run(&[
+        "--json",
+        "rm",
+        "--id",
+        second["id"].as_str().expect("second UUID"),
+    ]))?;
+    assert_eq!(deleted, json!({"deleted": json_name, "version": second_version}));
+    let deleted: Value = serde_json::from_str(&run(&[
+        "--json", "rm", json_name, "--all-versions",
+    ]))?;
+    assert_eq!(deleted["deleted"], json!([json_name]));
+    assert_eq!(deleted["errors"], json!([]));
+    let remaining = json_lines(&run(&["--json", "ls", "-R"]))?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["name"], feather_name);
     let listing_args = ["ls", "-R", "-a", "--json", "items/"];
     let before = json_lines(&run(&listing_args))?;
     let versions = &before;

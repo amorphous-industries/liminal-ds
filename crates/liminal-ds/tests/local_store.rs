@@ -166,8 +166,10 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
     assert!(graph[&parent_uri].parents.is_empty());
     assert_eq!(graph[&parent_uri].metadata.id, first.id);
 
+    let delete_uri =
+        LdsUri::absolute_unversioned(store.write_layer().unwrap(), &raw.name).to_string();
     store
-        .delete(&child_uri, None)
+        .delete(&delete_uri, &raw.version)
         .await
         .expect("delete absolute local URI");
     assert!(matches!(
@@ -221,7 +223,8 @@ async fn upper_deletion_wins_with_an_intervening_lower_key() {
     let store = LiminalDS::new(vec![lower_root, file_root(&upper_dir)])
         .await
         .unwrap();
-    store.delete("a", None).await.unwrap();
+    let (metadata, _) = lower.get_metadata("a", None).await.unwrap();
+    store.delete("a", &metadata.version).await.unwrap();
     let entries = store.list(None, false).try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(
         entries.iter().map(|(entry, _)| entry.name.as_str()).collect::<Vec<_>>(),
@@ -309,7 +312,7 @@ async fn relative_parent_lineage_is_scoped_to_each_local_store() {
         .await
         .unwrap();
     assert!(newest.version > left_base.version);
-    left.delete("base", Some(&newest.version)).await.unwrap();
+    left.delete("base", &newest.version).await.unwrap();
 
     for (index, (store, base, source)) in
         [(&left, &left_base, "left"), (&right, &right_base, "right")]
@@ -437,4 +440,55 @@ async fn two_local_layers_newer_upper_wins() {
     let upper = LiminalDS::new(vec![upper_root]).await.unwrap();
     assert_eq!(upper.get("shared", None).await.unwrap().1.id, second.id);
     assert_eq!(lower.get("shared", None).await.unwrap().1.id, first.id);
+}
+
+#[tokio::test]
+async fn latest_is_newest_live_version_across_local_layers() {
+    let lower_dir = tempfile::tempdir().unwrap();
+    let upper_dir = tempfile::tempdir().unwrap();
+    let lower_root = file_root(&lower_dir);
+    let lower = LiminalDS::new(vec![lower_root.clone()]).await.unwrap();
+    let first = lower
+        .put("item", Bytes::from_static(b"v1"), binary_type(), json!({}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let store = LiminalDS::new(vec![lower_root, file_root(&upper_dir)])
+        .await
+        .unwrap();
+    let second = store
+        .put("item", Bytes::from_static(b"v2"), binary_type(), json!({}))
+        .await
+        .unwrap();
+    assert!(second.version > first.version);
+    store.delete("item", &second.version).await.unwrap();
+    let (metadata, layer) = store.get_metadata("item", None).await.unwrap();
+    assert_eq!(metadata.id, first.id);
+    assert_eq!(layer, 0);
+    store.delete("item", &first.version).await.unwrap();
+    assert!(matches!(
+        store.get_metadata("item", None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn delete_by_id_targets_the_stored_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let metadata = store
+        .put("item", Bytes::from_static(b"data"), binary_type(), json!({}))
+        .await
+        .unwrap();
+    let deleted = store.delete_by_id(metadata.id).await.unwrap();
+    assert_eq!(deleted, (metadata.name.clone(), metadata.version));
+    assert!(matches!(
+        store.get_metadata("item", Some(&metadata.version)).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+    let missing = uuid::Uuid::new_v4();
+    assert!(matches!(
+        store.delete_by_id(missing).await,
+        Err(LiminalDsError::ItemNotFound { name }) if name == missing.to_string()
+    ));
 }

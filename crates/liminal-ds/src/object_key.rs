@@ -36,6 +36,11 @@ pub fn objects_prefix(name: &str) -> String {
     format!("objects/{name}.")
 }
 
+/// Returns the key prefix for listing one version across layers.
+pub(crate) fn version_prefix(name: &str, version: &LdsTimestamp) -> String {
+    format!("objects/{name}.{version}.")
+}
+
 /// Returns the S3 object key for a versioned item.
 /// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000`
 pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
