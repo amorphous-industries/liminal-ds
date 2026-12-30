@@ -62,6 +62,13 @@ class ListEntryDict(TypedDict):
     id: str
     uri: str
 
+class DeleteOutcomeDict(TypedDict):
+    """Per-version deletion outcome; error is None on success."""
+
+    name: str
+    version: str | None
+    error: str | None
+
 class PrefixEntryDict(TypedDict):
     """Entry yielded by ``list(hierarchical=True)``.
 
@@ -449,28 +456,36 @@ class LiminalDS:
         """
         ...
 
-    async def batch_delete(
+    def batch_delete(
         self,
         versions: list[tuple[str, str] | tuple[str, str, str | None]] = ...,
         all_versions: list[str] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
-    ) -> dict[str, list]:
+    ) -> AsyncIterator[DeleteOutcomeDict]:
         """Logically delete multiple items according to a spec.
 
         - **versions** — each ``(name, version)`` or
           ``(name, version, id)`` tuple is targeted directly. When *id*
           (hex UUID string) is provided, the deletion marker is written
-          immediately without an S3 LIST call. Multiple versions of the
+          without a lookup. Multiple versions of the
           same item are supported.
         - **all_versions** — every live (non-deleted) version of each name
           is enumerated and deleted.
         - **prefixes** — live items matching each prefix are discovered and
           deleted.
-        - **concurrency** — max in-flight S3 writes (default 16).
+        - **concurrency** — max in-flight lookups and marker writes (default 16).
 
-        Returns a dict with ``deleted`` (list of names) and ``errors``
-        (list of ``(name, message)`` pairs).
+        Returns an async iterator yielding ``name``, ``version`` (an LDS
+        timestamp string or ``None``), and ``error`` (a message or ``None``).
+        ``version`` is ``None`` for invalid names or listing failures that
+        cannot be tied to a particular version.
+        Outcomes arrive as writes finish, in any order. Each explicit ``versions``
+        tuple and each live version actually yielded by ``all_versions`` or
+        ``prefixes`` gets an outcome; repeated targets are not deduplicated.
+        Expansion and writes overlap, so later listings may skip versions already
+        deleted by this batch. Overlapping listings have no fixed outcome count.
+        Expansion and results use bounded memory.
         """
         ...
 

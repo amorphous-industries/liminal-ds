@@ -12,6 +12,6 @@ pub use error::LiminalDsError;
 pub use layer::{Layer, Location};
 pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 pub use object_key::{ListEntry, PrefixEntry};
-pub use store::{get_lineage, BatchDeleteResult, BatchDeleteSpec, LineageNode, LiminalDS};
+pub use store::{get_lineage, BatchDeleteSpec, DeleteOutcome, LineageNode, LiminalDS};
 pub use timestamp::LdsTimestamp;
 pub use uri::LdsUri;

@@ -1752,25 +1752,32 @@ impl PyLiminalDS {
     ///
     /// - **versions** — each ``(name, version)`` or ``(name, version, id)``
     ///   tuple is targeted directly. When the *id* (hex UUID) is provided,
-    ///   the deletion marker is written immediately without an S3 LIST call.
+    ///   the deletion marker is written without a lookup.
     ///   Multiple versions of the same item are supported.
     /// - **all_versions** — every live (non-deleted) version of each name
     ///   is enumerated and deleted.
     /// - **prefixes** — live items matching each prefix are discovered and
     ///   deleted.
-    /// - **concurrency** — max in-flight S3 writes (default 16).
+    /// - **concurrency** — max in-flight lookups and marker writes (default 16).
     ///
-    /// Returns a dict with ``deleted`` (list of names) and ``errors``
-    /// (list of ``(name, message)`` pairs).
+    /// Returns an async iterator of dicts with ``name``, ``version`` (an LDS
+    /// timestamp string or ``None``), and ``error`` (a message or ``None``).
+    /// ``version`` is ``None`` for invalid names or listing failures that
+    /// cannot be tied to a particular version.
+    /// Outcomes arrive as writes finish, in any order. Each explicit ``versions``
+    /// tuple and each live version actually yielded by ``all_versions`` or
+    /// ``prefixes`` gets an outcome; repeated targets are not deduplicated.
+    /// Expansion and writes overlap, so later listings may skip versions already
+    /// deleted by this batch. Overlapping listings have no fixed outcome count.
+    /// Expansion and results use bounded memory.
     #[pyo3(signature = (versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
-        py: Python<'py>,
         versions: Vec<Bound<'py, PyTuple>>,
         all_versions: Vec<String>,
         prefixes: Vec<String>,
         concurrency: Option<usize>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<PyListIter> {
         if let Some(c) = concurrency {
             if c == 0 {
                 return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
@@ -1809,7 +1816,8 @@ impl PyLiminalDS {
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
+        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
             let versioned_refs: Vec<(&str, &LdsTimestamp, Option<Uuid>)> = versioned_ts
                 .iter()
                 .map(|(n, ts, id)| (n.as_str(), ts, *id))
@@ -1824,27 +1832,19 @@ impl PyLiminalDS {
                 concurrency,
             };
 
-            let result = inner.batch_delete(&spec).await;
-
-            Python::attach(|py| {
+            let stream = inner.batch_delete(spec).map(Ok::<_, LiminalDsError>);
+            drain_prefix_stream!(stream, tx, |py, outcome: liminal_ds::DeleteOutcome| {
                 let dict = PyDict::new(py);
-
-                let deleted = PyList::new(py, &result.deleted)?;
-                dict.set_item("deleted", deleted)?;
-
-                let errors: Vec<_> = result
-                    .errors
-                    .iter()
-                    .map(|(name, err)| {
-                        let pair = PyTuple::new(py, &[name.as_str(), &err.to_string()])?;
-                        Ok(pair)
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                let errors_list = PyList::new(py, &errors)?;
-                dict.set_item("errors", errors_list)?;
-
+                dict.set_item("name", outcome.name)?;
+                dict.set_item("version", outcome.version.map(|version| version.to_string()))?;
+                dict.set_item("error", outcome.result.err().map(|error| error.to_string()))?;
                 Ok(dict.into_any().unbind())
-            })
+            });
+        });
+
+        Ok(PyListIter {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _handle: handle,
         })
     }
 

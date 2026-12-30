@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use liminal_ds::object_key::{data_key, deletion_key, metadata_key, object_key};
 use liminal_ds::{BatchDeleteSpec, LdsUri, LiminalDS, ListEntry, Location};
 use thiserror::Error;
@@ -131,19 +131,21 @@ pub async fn hard_delete(
             .map(|entry| (entry.name.as_str(), &entry.version, Some(entry.id)))
             .collect();
         if !versions.is_empty() {
-            let deleted = store
-                .batch_delete(&BatchDeleteSpec {
-                    versions,
-                    ..Default::default()
-                })
-                .await;
-            logically_deleted.extend(deleted.deleted);
-            result.errors.extend(
-                deleted
-                    .errors
-                    .into_iter()
-                    .map(|(name, message)| format!("Logical delete of '{name}' failed: {message}")),
-            );
+            let outcomes = store.batch_delete(BatchDeleteSpec {
+                versions,
+                ..Default::default()
+            });
+            futures_util::pin_mut!(outcomes);
+            while let Some(outcome) = outcomes.next().await {
+                match outcome.result {
+                    Ok(()) => {
+                        logically_deleted.insert(outcome.name);
+                    }
+                    Err(message) => result.errors.push(format!(
+                        "Logical delete of '{}' failed: {message}", outcome.name,
+                    )),
+                }
+            }
         }
     }
 

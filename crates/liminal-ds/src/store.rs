@@ -75,18 +75,20 @@ pub struct BatchDeleteSpec<'a> {
     /// Prefix strings — live items matching each prefix are discovered via
     /// [`LiminalDS::list`] and then deleted.
     pub prefixes: Vec<&'a str>,
-    /// Maximum number of in-flight S3 PutObject calls.
+    /// Maximum number of in-flight lookups and marker writes.
     /// Defaults to 16 — a conservative limit for write operations.
     pub concurrency: Option<usize>,
 }
 
-/// Result of a [`LiminalDS::batch_delete`] operation.
+/// One outcome from a [`LiminalDS::batch_delete`] stream.
 #[derive(Debug)]
-pub struct BatchDeleteResult {
-    /// Names for which deletion markers were successfully written.
-    pub deleted: Vec<String>,
-    /// `(name, error)` pairs for items that failed.
-    pub errors: Vec<(String, LiminalDsError)>,
+pub struct DeleteOutcome {
+    /// Canonical item name, or the input name/prefix when expansion fails.
+    pub name: String,
+    /// Target version; absent for invalid names or failed source listings.
+    pub version: Option<LdsTimestamp>,
+    /// Whether the deletion marker was successfully written.
+    pub result: Result<(), LiminalDsError>,
 }
 
 /// Guard that logs item count and elapsed time when a list stream is dropped.
@@ -894,8 +896,13 @@ impl LiminalDS {
     /// - **`prefixes`** — live items matching each prefix are discovered via
     ///   [`list`] and deleted.
     ///
-    /// All fields are additive. Duplicate targets (same name + version) are
-    /// coalesced so each version is deleted at most once.
+    /// All fields are additive. Each explicit `versions` tuple and each live
+    /// version actually yielded by `all_versions` or `prefixes` gets an outcome;
+    /// repeated targets are not deduplicated. Expansion and writes overlap, so
+    /// later listings may skip versions already deleted by this batch. Overlapping
+    /// listings therefore have no fixed outcome count.
+    /// Expansion streams into at most `concurrency` lookups and marker writes;
+    /// outcomes arrive as they finish, in any order.
     ///
     /// **Note:** prefix and `all_versions` expansion are not atomic — items
     /// written after expansion begins may not be deleted.
@@ -905,194 +912,103 @@ impl LiminalDS {
         prefix_count = spec.prefixes.len(),
         concurrency = spec.concurrency.unwrap_or(16),
     ))]
-    pub async fn batch_delete(&self, spec: &BatchDeleteSpec<'_>) -> BatchDeleteResult {
-        let t = Instant::now();
+    pub fn batch_delete<'a>(
+        &'a self,
+        spec: BatchDeleteSpec<'a>,
+    ) -> impl Stream<Item = DeleteOutcome> + Send + 'a {
         let concurrency = spec.concurrency.unwrap_or(16);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
-        let mut result = BatchDeleteResult {
-            deleted: Vec::new(),
-            errors: Vec::new(),
+        // A source yields either a target (with an optional known UUID) or an
+        // expansion failure. Only the bounded write buffer retains targets.
+        let targets = async_stream::stream! {
+            for (raw, version, id) in spec.versions {
+                let target = self.write_target()
+                    .and_then(|(_, layer)| validate_write_target(raw, layer));
+                match target {
+                    Ok(name) => yield Ok((name, version.clone(), id)),
+                    Err(error) => yield Err(DeleteOutcome {
+                        name: raw.to_string(), version: None, result: Err(error),
+                    }),
+                }
+            }
+            for raw in spec.all_versions {
+                let target = self.write_target()
+                    .and_then(|(_, layer)| validate_write_target(raw, layer));
+                let name = match target {
+                    Ok(name) => name,
+                    Err(error) => {
+                        yield Err(DeleteOutcome {
+                            name: raw.to_string(), version: None, result: Err(error),
+                        });
+                        continue;
+                    }
+                };
+                let history = match self.get_history(&name, false) {
+                    Ok(history) => history,
+                    Err(error) => {
+                        yield Err(DeleteOutcome { name, version: None, result: Err(error) });
+                        continue;
+                    }
+                };
+                futures_util::pin_mut!(history);
+                while let Some(entry) = history.next().await {
+                    match entry {
+                        Ok((entry, _)) => yield Ok((entry.name, entry.version, Some(entry.id))),
+                        Err(error) => {
+                            yield Err(DeleteOutcome {
+                                name: name.clone(), version: None, result: Err(error),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            for prefix in spec.prefixes {
+                if let Err(error) = self.write_target() {
+                    yield Err(DeleteOutcome {
+                        name: prefix.to_string(), version: None, result: Err(error),
+                    });
+                    continue;
+                }
+                let entries = self.list(Some(prefix), false);
+                futures_util::pin_mut!(entries);
+                while let Some(entry) = entries.next().await {
+                    match entry {
+                        Ok((entry, _)) => yield Ok((entry.name, entry.version, Some(entry.id))),
+                        Err(error) => {
+                            yield Err(DeleteOutcome {
+                                name: prefix.to_string(), version: None, result: Err(error),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
         };
-
-        if spec.versions.is_empty()
-            && spec.all_versions.is_empty()
-            && spec.prefixes.is_empty()
-        {
-            return result;
-        }
-
-        // Resolve write layer once for the whole batch.
-        let (layer_idx, layer) = match self.write_target() {
-            Ok(target) => target,
-            Err(error) => {
-                result.errors.push(("batch_delete".into(), error));
-                return result;
-            }
-        };
-
-        // Collect all targets keyed by (canonical_name, version) to
-        // deduplicate across fields while allowing multiple versions of
-        // the same item.
-        let mut targets: HashMap<(String, LdsTimestamp), Uuid> = HashMap::new();
-
-        // -- prefixes -------------------------------------------------------
-        for prefix in &spec.prefixes {
-            match self
-                .list(Some(prefix), false)
-                .try_collect::<Vec<_>>()
-                .await
-            {
-                Ok(entries) => {
-                    for (entry, _layer_idx) in entries {
-                        targets
-                            .entry((entry.name, entry.version))
-                            .or_insert(entry.id);
-                    }
-                }
-                Err(e) => {
-                    result.errors.push((format!("prefix:{prefix}"), e));
-                }
-            }
-        }
-
-        // -- all_versions ---------------------------------------------------
-        for name_str in &spec.all_versions {
-            let raw = name_str.to_string();
-            let canonical = match validate_write_target(&raw, layer) {
-                Ok(c) => c,
-                Err(e) => { result.errors.push((raw, e)); continue; }
+        targets.map(move |target| async move {
+            let (name, version, id) = match target {
+                Ok(target) => target,
+                Err(outcome) => return outcome,
             };
-            let stream = match self.get_history(&canonical, true) {
-                Ok(s) => s,
-                Err(e) => { result.errors.push((canonical, e)); continue; }
-            };
-            match stream.try_collect::<Vec<_>>().await {
-                Ok(entries) => {
-                    for (entry, _layer_idx) in entries {
-                        if !entry.is_deleted {
-                            targets
-                                .entry((entry.name, entry.version))
-                                .or_insert(entry.id);
+            let result = async {
+                let (layer_idx, _) = self.write_target()?;
+                let id = match id {
+                    Some(id) => id,
+                    None => {
+                        let prefix = version_prefix(&name, &version);
+                        let entries = self.version_entry_stream(&name, &prefix, true);
+                        futures_util::pin_mut!(entries);
+                        match entries.next().await {
+                            Some(entry) => entry?.0.id,
+                            None => return Err(LiminalDsError::ItemNotFound { name: name.clone() }),
                         }
                     }
-                }
-                Err(e) => {
-                    result.errors.push((canonical, e));
-                }
-            }
-        }
-
-        // -- versions (explicit (name, version, optional id) tuples) ---------
-        let mut versioned_lookups: Vec<(String, LdsTimestamp)> = Vec::new();
-        for (name_str, version, maybe_id) in &spec.versions {
-            let raw = name_str.to_string();
-            match validate_write_target(&raw, layer) {
-                Ok(canonical) => {
-                    let key = (canonical.clone(), (*version).clone());
-                    if !targets.contains_key(&key) {
-                        if let Some(id) = maybe_id {
-                            // Caller already knows the id — skip LIST.
-                            targets.insert(key, *id);
-                        } else {
-                            versioned_lookups.push((canonical, (*version).clone()));
-                        }
-                    }
-                }
-                Err(e) => {
-                    result.errors.push((raw, e));
-                }
-            }
-        }
-
-        if !versioned_lookups.is_empty() {
-            let store = self.clone();
-            let vlookup_results: Vec<(String, LdsTimestamp, Result<Option<Uuid>, LiminalDsError>)> =
-                stream::iter(versioned_lookups)
-                    .map(|(canonical, version)| {
-                        let store = store.clone();
-                        async move {
-                            let s3_prefix = version_prefix(&canonical, &version);
-                            let stream = store.version_entry_stream(&canonical, &s3_prefix, true);
-                            futures_util::pin_mut!(stream);
-                            let res = match stream.next().await {
-                                Some(Ok((entry, _))) => Ok(Some(entry.id)),
-                                Some(Err(e)) => Err(e),
-                                None => Ok(None),
-                            };
-                            (canonical, version, res)
-                        }
-                    })
-                    .buffer_unordered(concurrency)
-                    .collect()
-                    .await;
-
-            for (canonical, version, res) in vlookup_results {
-                match res {
-                    Ok(Some(id)) => {
-                        targets.insert((canonical, version), id);
-                    }
-                    Ok(None) => {
-                        let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
-                        result.errors.push((canonical, err));
-                    }
-                    Err(e) => {
-                        result.errors.push((canonical, e));
-                    }
-                }
-            }
-        }
-
-        if targets.is_empty() {
-            return result;
-        }
-
-        // All targets are already validated/canonical — collect them directly.
-        let valid_targets: Vec<(String, LdsTimestamp, Uuid)> = targets
-            .into_iter()
-            .map(|((name, version), id)| (name, version, id))
-            .collect();
-
-        // Write deletion markers concurrently, reusing the pre-resolved
-        // layer index to avoid redundant resolution per iteration.
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let store = self.clone();
-
-        let mut handles = Vec::with_capacity(valid_targets.len());
-        for (name, version, id) in valid_targets {
-            let sem = semaphore.clone();
-            let store = store.clone();
-
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .expect("batch_delete semaphore closed unexpectedly");
-
-                match store.write_deletion_marker_to(&name, &version, &id, layer_idx).await {
-                    Ok(()) => Ok(name),
-                    Err(e) => Err((name, e)),
-                }
-            }));
-        }
-
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(name)) => result.deleted.push(name),
-                Ok(Err((name, err))) => result.errors.push((name, err)),
-                Err(e) => result.errors.push(("(unknown)".to_string(), LiminalDsError::Storage(format!("batch task panicked: {e}")))),
-            }
-        }
-
-        result.deleted.sort();
-        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
-        info!(
-            deleted = result.deleted.len(),
-            errors = result.errors.len(),
-            total_ms = t.elapsed().as_millis() as u64,
-            "batch_delete completed",
-        );
-        result
+                };
+                self.write_deletion_marker_to(&name, &version, &id, layer_idx).await
+            }.await;
+            DeleteOutcome { name, version: Some(version), result }
+        }).buffer_unordered(concurrency)
     }
 
     // -- Batch API ------------------------------------------------------------

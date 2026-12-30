@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use liminal_ds::{
-    get_lineage, ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError,
+    get_lineage, BatchDeleteSpec, ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError,
     PrefixEntry,
 };
 use serde_json::json;
@@ -468,6 +468,44 @@ async fn latest_is_newest_live_version_across_local_layers() {
     store.delete("item", &first.version).await.unwrap();
     assert!(matches!(
         store.get_metadata("item", None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn batch_delete_streams_prefix_and_all_version_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    for index in 0..40 {
+        store
+            .put(&format!("bulk/{index}"), Bytes::from_static(b"data"), binary_type(), json!({}))
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        store
+            .put("multi", Bytes::from_static(b"data"), binary_type(), json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let outcomes = store.batch_delete(BatchDeleteSpec {
+        prefixes: vec!["bulk/"],
+        all_versions: vec!["multi"],
+        concurrency: Some(4),
+        ..Default::default()
+    });
+    futures_util::pin_mut!(outcomes);
+    let mut deleted = 0;
+    while let Some(outcome) = outcomes.next().await {
+        outcome.result.unwrap();
+        assert!(outcome.version.is_some());
+        deleted += 1;
+    }
+    assert_eq!(deleted, 43);
+    assert!(store.list(Some("bulk/"), false).try_next().await.unwrap().is_none());
+    assert!(matches!(
+        store.get("multi", None).await,
         Err(LiminalDsError::ItemNotFound { .. })
     ));
 }

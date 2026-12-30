@@ -24,9 +24,9 @@ Feather get/put and compression handling.
 `--last N` selects the newest N, still displayed oldest first. Both accept
 positive unsigned integers and are mutually exclusive.
 
-With `--json`, `ls` and `history` emit JSONL: one JSON object per line, with
-no array wrapper and no output for empty results. Other commands retain their
-existing JSON shapes; `cat` retains its content output.
+With `--json`, `ls`, `history`, `rm -R` and `rm --all-versions` emit JSONL:
+one JSON object per line, with no array wrapper and no output for empty results.
+Other commands retain their existing JSON shapes; `cat` retains its content output.
 
 `rm` requires an explicit target form:
 
@@ -35,6 +35,13 @@ existing JSON shapes; `cat` retains its content output.
 - `lds rm NAME --all-versions` deletes every version of that name.
 - `lds rm -R PREFIX` deletes all versions under a prefix.
 - `lds rm --hard -R PREFIX [--dry-run]` physically deletes a prefix.
+
+Logical `rm -R` and `rm --all-versions` consume the store's `DeleteOutcome`
+stream without collecting it. Text output prints `deleted: NAME VERSION` on
+stdout or `error: NAME[ VERSION]: message` on stderr. JSONL records have `name`,
+`version` (or null), `deleted` (boolean), and `error` (message or null). Both modes
+finish with `deleted: N; failed: N` on stderr; per-item failures do not change
+the exit code. The output module owns rendering and the bounded counters.
 
 The version, ID, all-versions and recursive selectors are mutually exclusive;
 `--id` takes no NAME. Invalid combinations return exit code 2.

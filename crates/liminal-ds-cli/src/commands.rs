@@ -33,7 +33,7 @@ pub enum Command {
     Get(GetOptions),
     /// Store data from FILE or stdin.
     Put(PutOptions),
-    /// Delete items from the store.
+    /// Delete items. With --json, -R and --all-versions print one JSON object per line.
     Rm(RemoveOptions),
     /// Show configured store layers.
     Layers,
@@ -118,10 +118,10 @@ pub struct RemoveOptions {
     /// UUID of the version to delete from the default store.
     #[arg(long)]
     id: Option<String>,
-    /// Delete every version of NAME.
+    /// Delete every version of NAME. With --json, print one JSON object per line.
     #[arg(long)]
     all_versions: bool,
-    /// Delete all items under NAME as a prefix.
+    /// Delete all items under NAME as a prefix. With --json, print one JSON object per line.
     #[arg(short = 'R', long)]
     recursive: bool,
     /// Hard delete (physical S3 or local file removal).
@@ -456,13 +456,11 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
         let result = liminal_ds_deleter::hard_delete(store, name, options.dry_run).await?;
         output::hard_delete(&result, json)?;
     } else if options.all_versions {
-        let result = store
-            .batch_delete(&BatchDeleteSpec {
-                all_versions: vec![name],
-                ..Default::default()
-            })
-            .await;
-        output::batch_delete(&result, json)?;
+        let spec = BatchDeleteSpec {
+            all_versions: vec![name],
+            ..Default::default()
+        };
+        output::batch_delete(store.batch_delete(spec), json).await?;
     } else if options.recursive {
         let concurrency = options
             .concurrency
@@ -472,14 +470,12 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
         if concurrency == Some(0) {
             return Err("`concurrency` must be >= 1; got 0".into());
         }
-        let result = store
-            .batch_delete(&BatchDeleteSpec {
-                prefixes: vec![name],
-                concurrency,
-                ..Default::default()
-            })
-            .await;
-        output::batch_delete(&result, json)?;
+        let spec = BatchDeleteSpec {
+            prefixes: vec![name],
+            concurrency,
+            ..Default::default()
+        };
+        output::batch_delete(store.batch_delete(spec), json).await?;
     } else {
         let version = options
             .version

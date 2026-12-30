@@ -6,8 +6,9 @@ use arrow::datatypes::*;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
+use futures_util::{Stream, StreamExt};
 use icu_properties::{props::GeneralCategory, CodePointMapData};
-use liminal_ds::{BatchDeleteResult, ContentType, ListEntry, SystemMetadata};
+use liminal_ds::{ContentType, DeleteOutcome, ListEntry, SystemMetadata};
 use liminal_ds_deleter::HardDeleteResult;
 use serde_json::{json, Map, Value};
 
@@ -359,25 +360,26 @@ pub fn deleted(name: &str, version: Option<&str>, json_output: bool) -> io::Resu
     }
 }
 
-fn batch_delete_record(result: &BatchDeleteResult) -> Value {
+fn batch_delete_record(outcome: &DeleteOutcome) -> Value {
     json!({
-        "deleted": result.deleted,
-        "errors": result.errors.iter().map(|(name, error)| (name, error.to_string())).collect::<Vec<_>>(),
+        "name": outcome.name,
+        "version": outcome.version.as_ref().map(ToString::to_string),
+        "deleted": outcome.result.is_ok(),
+        "error": outcome.result.as_ref().err().map(ToString::to_string),
     })
 }
 
-fn batch_delete_text(result: &BatchDeleteResult) -> (String, String) {
-    let stdout = result
-        .deleted
-        .iter()
-        .map(|name| format!("deleted: {name}\n"))
-        .collect();
-    let stderr = result
-        .errors
-        .iter()
-        .map(|(name, error)| format!("error: {name}: {error}\n"))
-        .collect();
-    (stdout, stderr)
+fn batch_delete_text(outcome: &DeleteOutcome) -> (String, String) {
+    let version = outcome.version.as_ref()
+        .map(|version| format!(" {version}"))
+        .unwrap_or_default();
+    match &outcome.result {
+        Ok(()) => (format!("deleted: {}{version}\n", outcome.name), String::new()),
+        Err(error) => (
+            String::new(),
+            format!("error: {}{version}: {error}\n", outcome.name),
+        ),
+    }
 }
 
 fn emit_streams((stdout, stderr): (String, String)) -> io::Result<()> {
@@ -387,12 +389,26 @@ fn emit_streams((stdout, stderr): (String, String)) -> io::Result<()> {
     io::stderr().lock().write_all(stderr.as_bytes())
 }
 
-pub fn batch_delete(result: &BatchDeleteResult, json_output: bool) -> io::Result<()> {
-    if json_output {
-        emit_json(&batch_delete_record(result))
-    } else {
-        emit_streams(batch_delete_text(result))
+pub async fn batch_delete(outcomes: impl Stream<Item = DeleteOutcome>, json: bool) -> io::Result<()> {
+    futures_util::pin_mut!(outcomes);
+    let mut deleted = 0u64;
+    let mut failed = 0u64;
+    while let Some(outcome) = outcomes.next().await {
+        if outcome.result.is_ok() {
+            deleted += 1;
+        } else {
+            failed += 1;
+        }
+        if json {
+            line(&json_text(&batch_delete_record(&outcome), false, 0))?;
+        } else {
+            emit_streams(batch_delete_text(&outcome))?;
+        }
     }
+    writeln!(
+        io::stderr().lock(),
+        "deleted: {}; failed: {}", deleted, failed,
+    )
 }
 
 fn hard_delete_record(result: &HardDeleteResult) -> Value {
@@ -1008,9 +1024,10 @@ mod tests {
             summary["head"],
             json!([{"list": [1, 2], "struct": {"value": null, "literal": "[1,2]"}, "binary": "<3 bytes>"}])
         );
-        let deleted = BatchDeleteResult {
-            deleted: vec!["example".into()],
-            errors: Vec::new(),
+        let deleted = DeleteOutcome {
+            name: "example".into(),
+            version: Some("LDS20260415.232034.000000Z".parse().unwrap()),
+            result: Ok(()),
         };
         let hard = HardDeleteResult {
             target: "example".into(),
@@ -1029,9 +1046,7 @@ mod tests {
         let (batch_stdout, batch_stderr) = batch_delete_text(&deleted);
         let (hard_stdout, hard_stderr) = hard_delete_text(&hard);
         let cases = vec![
-            ("batch delete JSON", json_text(&batch_delete_record(&deleted), true, 0),
-                "{\n  \"deleted\": [\n    \"example\"\n  ],\n  \"errors\": []\n}".to_owned()),
-            ("batch delete text", batch_stdout, "deleted: example\n".into()),
+            ("batch delete text", batch_stdout, "deleted: example LDS20260415.232034.000000Z\n".into()),
             ("batch delete stderr", batch_stderr, "".into()),
             ("hard delete JSON", json_text(&hard_delete_record(&hard), true, 0), concat!(
                 "{\n  \"target\": \"example\",\n  \"dry_run\": true,\n  \"items\": [\n    {\n",

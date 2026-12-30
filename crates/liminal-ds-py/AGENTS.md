@@ -18,7 +18,7 @@ with native extension `liminal_ds._liminal_ds`.
 ## Python API
 
 Operations are awaitable except constructors, properties, URI/time helpers,
-and the async iterators returned by listing/history.
+and the async iterators returned by listing/history and batch deletion.
 
 - Construct synchronously with `LiminalDS(layers)`, or prefer
   `await LiminalDS.create(layers)` in async code. The `layers` property returns
@@ -52,7 +52,11 @@ and the async iterators returned by listing/history.
   `delete_by_id(id)` deletes one version by its hex UUID string. Use
   `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
   for batches: explicit `(name, version)` or `(name, version, id)` tuples, all
-  live versions by name, or live items by prefix. Returns `deleted` and `errors` lists.
+  live versions by name, or live items by prefix. Returns an async iterator of
+  per-item outcome dicts with `name`, `version` (timestamp string or `None`),
+  and `error` (message or `None` on success). Outcomes stream as writes finish,
+  in any order, with memory bounded by concurrency (default 16); duplicate
+  targets each produce an outcome.
 - Module-level `get_lineage(stores, name, *, version=None, depth=None,
   check_fresh=False, concurrency=None)` returns a URI-keyed ancestry graph.
   `lds_to_datetime` and `datetime_to_lds` convert timestamps.

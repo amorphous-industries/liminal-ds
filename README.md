@@ -275,7 +275,7 @@ let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 
 // Lightweight listing — returns a Stream of (ListEntry, layer_idx).
 // No per-item S3 GetObject calls beyond ListObjectsV2 pagination.
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 let items: Vec<_> = store.list(Some("sensors"), false).try_collect().await?;
 // Or iterate lazily:
 let mut stream = store.get_history("config/settings", false)?;
@@ -298,11 +298,15 @@ let results = store.batch_get_metadata(&[("item1", None)], None).await;
 store.delete("sensors/temperature/station42", &sensor_meta.version).await?;
 // Or delete by the UUID returned in that write's metadata:
 let (name, version) = store.delete_by_id(sensor_meta.id).await?;
-let result = store.batch_delete(&BatchDeleteSpec {
+let outcomes = store.batch_delete(BatchDeleteSpec {
     all_versions: vec!["item1", "item2"],
     prefixes: vec!["prefix/"],
     ..Default::default()
-}).await;
+});
+futures_util::pin_mut!(outcomes);
+while let Some(outcome) = outcomes.next().await {
+    println!("{} {:?}: {:?}", outcome.name, outcome.version, outcome.result);
+}
 
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
@@ -310,6 +314,15 @@ let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None
 // All methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
+
+`batch_delete` streams `DeleteOutcome { name, version, result }` as lookups and
+marker writes finish, with concurrency bounded to 16 by default. It expands
+sources without collecting them. Each explicit `versions` tuple and each live
+version actually yielded by `all_versions` or `prefixes` gets an outcome;
+repeated targets are not deduplicated. Expansion and writes overlap, so later
+listings may skip versions already deleted by this batch. Overlapping listings
+therefore have no fixed outcome count.
+`version` is absent only for invalid names or source-listing failures.
 
 ### Python
 
@@ -385,7 +398,8 @@ async def main():
     await store.delete("sensors/temperature/station42", version=sensor_meta["version"])
     # Or delete by the hex UUID returned in that write's metadata:
     await store.delete_by_id(sensor_meta["id"])
-    result = await store.batch_delete(all_versions=["item1", "item2"], prefixes=["sensors/"])
+    async for outcome in store.batch_delete(all_versions=["item1", "item2"], prefixes=["sensors/"]):
+        print(outcome)  # name, version (or None), error (message or None)
 
     # Lineage — trace data provenance across stores via user_metadata references.
     from liminal_ds import get_lineage
@@ -449,7 +463,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
 | | `delete_by_id` | Delete one version by UUID (Rust returns its name and version; Python returns `None`) |
-| | `batch_delete` | Batch delete specific versions, all versions of named items, and/or prefixes |
+| | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
 ### CLI deletion
@@ -468,6 +482,12 @@ lds rm --hard -R PREFIX
 `--all-versions` and `-R` explicitly select bulk deletion. Bare `lds rm NAME`
 and combinations of `--version`, `--id`, `--all-versions`, or `-R` are usage
 errors. `--hard` requires `-R`; `--dry-run` previews hard deletion.
+
+Bulk logical deletion prints each outcome immediately: `deleted: NAME VERSION`
+on stdout or `error: NAME[ VERSION]: message` on stderr. With `--json`, `-R`
+and `--all-versions` emit one JSON object per line with `name`, `version`
+(or `null`), `deleted` and `error` (message or `null`). Both modes finish with
+deleted and failed counts on stderr.
 
 ### Hard Deletion (`liminal-ds-deleter`)
 

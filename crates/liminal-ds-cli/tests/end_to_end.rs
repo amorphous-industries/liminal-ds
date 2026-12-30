@@ -88,7 +88,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(StringArray::from(vec!["first", "second"])),
         ],
     )?;
-    let run = |args: &[&str]| -> String {
+    let run_with_stderr = |args: &[&str]| -> (String, String) {
         let result = Command::new(env!("CARGO_BIN_EXE_lds"))
             .args(["--store", root.as_str()])
             .args(args)
@@ -99,8 +99,15 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
             "lds {args:?} failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(result.stderr.is_empty(), "unexpected stderr: {:?}", result);
-        String::from_utf8(result.stdout).expect("text output is UTF-8")
+        (
+            String::from_utf8(result.stdout).expect("text output is UTF-8"),
+            String::from_utf8(result.stderr).expect("text error is UTF-8"),
+        )
+    };
+    let run = |args: &[&str]| -> String {
+        let (stdout, stderr) = run_with_stderr(args);
+        assert!(stderr.is_empty(), "lds {args:?}: unexpected stderr: {stderr:?}");
+        stdout
     };
 
     std::fs::write(&json_file, br#"{"revision": 1}"#)?;
@@ -253,11 +260,14 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         second["id"].as_str().expect("second UUID"),
     ]))?;
     assert_eq!(deleted, json!({"deleted": json_name, "version": second_version}));
-    let deleted: Value = serde_json::from_str(&run(&[
+    let (stdout, stderr) = run_with_stderr(&[
         "--json", "rm", json_name, "--all-versions",
-    ]))?;
-    assert_eq!(deleted["deleted"], json!([json_name]));
-    assert_eq!(deleted["errors"], json!([]));
+    ]);
+    assert_eq!(stderr, "deleted: 1; failed: 0\n");
+    let deleted = json_lines(&stdout)?;
+    assert_eq!(deleted, vec![json!({
+        "name": json_name, "version": first_version, "deleted": true, "error": null,
+    })]);
     let remaining = json_lines(&run(&["--json", "ls", "-R"]))?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["name"], feather_name);
@@ -290,6 +300,13 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(preview_names, vec![json_name, feather_name]);
     let after = json_lines(&run(&listing_args))?;
     assert_eq!(after, before, "dry run must not change any listed version");
+    let (stdout, stderr) = run_with_stderr(&["--json", "rm", "-R", "items/"]);
+    assert_eq!(stderr, "deleted: 1; failed: 0\n");
+    let deleted = json_lines(&stdout)?;
+    assert_eq!(deleted, vec![json!({
+        "name": feather_name, "version": versions[3]["version"],
+        "deleted": true, "error": null,
+    })]);
     run(&["rm", "--hard", "-R", "items/"]);
     let empty_listing = run(&listing_args);
     assert_eq!(empty_listing, "");

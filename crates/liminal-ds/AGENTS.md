@@ -71,11 +71,16 @@ Physical deletion belongs to the hard-delete crate.
 - `delete`: logical deletion of exactly one version, named explicitly. Deleting "the latest" or a whole name is not supported (see "Deletion markers" in the [root instructions](../../AGENTS.md#key-concepts)).
 - `delete_by_id`: logical deletion by UUID after checking metadata and the
   merged winning version entry; returns its name and version.
-- `batch_delete`: accepts `BatchDeleteSpec`; returns `BatchDeleteResult` with
-  `deleted` names and per-item `errors`. Spec fields are additive: `versions` contains `(name, version, Option<Uuid>)`
+- `batch_delete`: takes `BatchDeleteSpec` by value; returns a Send stream of
+  `DeleteOutcome { name, version, result }`. Version is absent for invalid names
+  or failed source listings. Each explicit `versions` tuple and each live version
+  actually yielded by `all_versions` or `prefixes` gets an outcome; repeated targets
+  are not deduplicated. Expansion and writes overlap, so later listings may skip
+  versions already deleted by this batch. Overlapping listings have no fixed
+  outcome count. Spec fields are additive: `versions` contains `(name, version, Option<Uuid>)`
   triples (a supplied ID avoids lookup); `all_versions` targets every live
   version of each name; `prefixes` discovers live versions by prefix;
-  `concurrency` caps writes (default 16). Expansion is not atomic.
+  `concurrency` caps in-flight lookups and marker writes (default 16). Expansion is not atomic.
 - `batch_get_metadata`, `batch_get_raw`, `batch_get_feather`: accept
   `(name, Option<LdsTimestamp>)` items, preserve input order and return per-item
   results, including serving layer indices. Concurrency defaults to 64.
