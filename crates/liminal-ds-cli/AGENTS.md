@@ -24,7 +24,7 @@ Feather get/put and compression handling.
 `--last N` selects the newest N, still displayed oldest first. Both accept
 positive unsigned integers and are mutually exclusive.
 
-With `--json`, `ls`, `history`, `rm -R` and `rm --all-versions` emit JSONL:
+With `--json`, `ls`, `history`, `rm -R`, `rm --all-versions` and `rm --hard -R` emit JSONL:
 one JSON object per line, with no array wrapper and no output for empty results.
 Other commands retain their existing JSON shapes; `cat` retains its content output.
 
@@ -42,6 +42,17 @@ stdout or `error: NAME[ VERSION]: message` on stderr. JSONL records have `name`,
 `version` (or null), `deleted` (boolean), and `error` (message or null). Both modes
 finish with `deleted: N; failed: N` on stderr; per-item failures do not change
 the exit code. The output module owns rendering and the bounded counters.
+
+Hard `rm --hard -R` consumes the deleter's per-version outcome stream without
+collecting it. The deleter first marks every live version and finishes that
+phase, then lists again and never removes a still-live version. Deleted
+versions are removed in batches of at most 250: index keys first, then marker,
+metadata and data only after successful index removal. Dry runs write nothing
+and plan each version's keys, including a live version's prospective marker.
+Text mode prints one line per outcome, with failures and skips on stderr;
+`--json` prints one JSON line per outcome. Both modes finish with totals on
+stderr: removed, planned, skipped, failed, keys deleted and keys failed.
+Per-version failures keep the existing exit status; terminal errors propagate.
 
 The version, ID, all-versions and recursive selectors are mutually exclusive;
 `--id` takes no NAME. Invalid combinations return exit code 2.

@@ -282,22 +282,18 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(versions[2]["name"], json_name);
     assert_eq!(versions[2]["version"], third_version);
     assert_eq!(versions[3]["name"], feather_name);
-    let preview: Value = serde_json::from_str(&run(&[
-        "--json",
-        "rm",
-        "--hard",
-        "-R",
-        "--dry-run",
-        "items/",
-    ]))?;
-    let mut preview_names: Vec<_> = preview["items"]
-        .as_array()
-        .expect("preview items is an array")
-        .iter()
-        .map(|item| item["name"].as_str().expect("preview item name"))
-        .collect();
-    preview_names.sort_unstable();
-    assert_eq!(preview_names, vec![json_name, feather_name]);
+    let (stdout, stderr) = run_with_stderr(&[
+        "--json", "rm", "--hard", "-R", "--dry-run", "items/",
+    ]);
+    let preview = json_lines(&stdout)?;
+    assert_eq!(preview.len(), 4);
+    for (outcome, version) in preview.iter().zip(versions) {
+        assert_eq!(outcome["name"], version["name"]);
+        assert_eq!(outcome["version"], version["version"]);
+        assert_eq!(outcome["status"], "planned");
+        assert_eq!(outcome["key_count"], 4);
+    }
+    assert_eq!(stderr, "removed: 0; planned: 4; skipped: 0; failed: 0; keys deleted: 0; keys failed: 0\n");
     let after = json_lines(&run(&listing_args))?;
     assert_eq!(after, before, "dry run must not change any listed version");
     let (stdout, stderr) = run_with_stderr(&["--json", "rm", "-R", "items/"]);
@@ -307,7 +303,17 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         "name": feather_name, "version": versions[3]["version"],
         "deleted": true, "error": null,
     })]);
-    run(&["rm", "--hard", "-R", "items/"]);
+    let (stdout, stderr) = run_with_stderr(&["--json", "rm", "--hard", "-R", "items/"]);
+    let removed = json_lines(&stdout)?;
+    assert_eq!(removed.len(), 4);
+    for (outcome, version) in removed.iter().zip(versions) {
+        assert_eq!(outcome["name"], version["name"]);
+        assert_eq!(outcome["version"], version["version"]);
+        assert_eq!(outcome["status"], "removed");
+        assert_eq!(outcome["keys_deleted"].as_array().unwrap().len(), 4);
+        assert_eq!(outcome["failed_keys"], json!([]));
+    }
+    assert_eq!(stderr, "removed: 4; planned: 0; skipped: 0; failed: 0; keys deleted: 16; keys failed: 0\n");
     let empty_listing = run(&listing_args);
     assert_eq!(empty_listing, "");
     Ok(())

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use icu_properties::{props::GeneralCategory, CodePointMapData};
 use liminal_ds::{ContentType, DeleteOutcome, ListEntry, SystemMetadata};
-use liminal_ds_deleter::HardDeleteResult;
+use liminal_ds_deleter::{HardDeleteError, HardDeleteOutcome, HardDeleteStatus};
 use serde_json::{json, Map, Value};
 
 fn content_type(content: &ContentType) -> Value {
@@ -411,64 +411,101 @@ pub async fn batch_delete(outcomes: impl Stream<Item = DeleteOutcome>, json: boo
     )
 }
 
-fn hard_delete_record(result: &HardDeleteResult) -> Value {
-    json!({
-        "target": result.target,
-        "dry_run": result.dry_run,
-        "items": result.items.iter().map(|item| json!({
-            "name": item.name,
-            "versions_found": item.versions_found,
-            "keys_targeted": item.keys_targeted,
-            "logical_delete_performed": item.logical_delete_performed,
-        })).collect::<Vec<_>>(),
-        "total_keys_deleted": result.total_keys_deleted,
-        "total_keys_failed": result.total_keys_failed,
-        "failed_keys": result.failed_keys,
-        "errors": result.errors,
-    })
+fn hard_delete_record(outcome: &HardDeleteOutcome) -> Value {
+    let mut record = json!({
+        "name": outcome.name,
+        "version": outcome.version,
+    });
+    match &outcome.result {
+        HardDeleteStatus::Removed { keys_deleted, failed_keys } => {
+            record["status"] = "removed".into();
+            record["keys_deleted"] = json!(keys_deleted);
+            record["failed_keys"] = json!(failed_keys);
+        }
+        HardDeleteStatus::Planned { key_count } => {
+            record["status"] = "planned".into();
+            record["key_count"] = json!(key_count);
+        }
+        HardDeleteStatus::SkippedLive => record["status"] = "skipped_live".into(),
+        HardDeleteStatus::MarkerWriteFailed { message } => {
+            record["status"] = "marker_write_failed".into();
+            record["message"] = message.clone().into();
+        }
+    }
+    record
 }
 
-fn hard_delete_text(result: &HardDeleteResult) -> (String, String) {
-    let prefix = if result.dry_run { "[DRY RUN] " } else { "" };
-    let mut stdout = format!("{prefix}target: {}\n\n", result.target);
-    if !result.items.is_empty() {
-        let rows: Vec<_> = result
-            .items
-            .iter()
-            .map(|item| json!({
-                "name": item.name,
-                "versions": item.versions_found,
-                "keys": item.keys_targeted,
-                "logical_delete": item.logical_delete_performed,
-            }))
-            .collect();
-        stdout.push_str(&table_text(
-            &rows,
-            &["name", "versions", "keys", "logical_delete"],
-            true,
-            false,
-            "",
-            0,
-        ));
-        stdout.push_str("\n\n");
+fn hard_delete_text(outcome: &HardDeleteOutcome) -> (String, String) {
+    let item = format!("{} {}", outcome.name.escape_debug(), outcome.version);
+    match &outcome.result {
+        HardDeleteStatus::Removed { keys_deleted, failed_keys } => {
+            let text = format!(
+                "{}: {item}; keys deleted: {}; keys failed: {}\n",
+                if failed_keys.is_empty() { "removed" } else { "failed" },
+                keys_deleted.len(), failed_keys.len(),
+            );
+            if failed_keys.is_empty() {
+                (text, String::new())
+            } else {
+                (String::new(), text)
+            }
+        }
+        HardDeleteStatus::Planned { key_count } => (
+            format!("planned: {item}; keys: {key_count}\n"), String::new(),
+        ),
+        HardDeleteStatus::SkippedLive => (
+            String::new(), format!("skipped: {item}; still live\n"),
+        ),
+        HardDeleteStatus::MarkerWriteFailed { message } => (
+            String::new(), format!("failed: {item}; marker write failed: {}\n", message.escape_debug()),
+        ),
     }
-    stdout.push_str(&format!("keys deleted: {}\n", result.total_keys_deleted));
-    let mut stderr = String::new();
-    if result.total_keys_failed != 0 {
-        stderr.push_str(&format!("keys failed: {}\n", result.total_keys_failed));
-    }
-    for error in &result.errors {
-        stderr.push_str(&format!("error: {error}\n"));
-    }
-    (stdout, stderr)
 }
 
-pub fn hard_delete(result: &HardDeleteResult, json_output: bool) -> io::Result<()> {
-    if json_output {
-        emit_json(&hard_delete_record(result))
-    } else {
-        emit_streams(hard_delete_text(result))
+pub async fn hard_delete(
+    outcomes: impl Stream<Item = Result<HardDeleteOutcome, HardDeleteError>>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    futures_util::pin_mut!(outcomes);
+    let (mut removed, mut planned, mut skipped, mut failed) = (0u64, 0u64, 0u64, 0u64);
+    let (mut keys_deleted, mut keys_failed) = (0u64, 0u64);
+    let mut failure = None;
+    while let Some(outcome) = outcomes.next().await {
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
+        match &outcome.result {
+            HardDeleteStatus::Removed { keys_deleted: deleted, failed_keys } => {
+                keys_deleted += deleted.len() as u64;
+                keys_failed += failed_keys.len() as u64;
+                if failed_keys.is_empty() {
+                    removed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            HardDeleteStatus::Planned { .. } => planned += 1,
+            HardDeleteStatus::SkippedLive => skipped += 1,
+            HardDeleteStatus::MarkerWriteFailed { .. } => failed += 1,
+        }
+        if json {
+            line(&json_text(&hard_delete_record(&outcome), false, 0))?;
+        } else {
+            emit_streams(hard_delete_text(&outcome))?;
+        }
     }
+    writeln!(
+        io::stderr().lock(),
+        "removed: {removed}; planned: {planned}; skipped: {skipped}; failed: {failed}; keys deleted: {keys_deleted}; keys failed: {keys_failed}",
+    )?;
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 fn padded(value: &str, width: usize) -> String {
@@ -1029,40 +1066,19 @@ mod tests {
             version: Some("LDS20260415.232034.000000Z".parse().unwrap()),
             result: Ok(()),
         };
-        let hard = HardDeleteResult {
-            target: "example".into(),
-            dry_run: true,
-            items: vec![liminal_ds_deleter::ItemDeleteDetail {
-                name: "example".into(),
-                versions_found: 2,
-                keys_targeted: 7,
-                logical_delete_performed: true,
-            }],
-            total_keys_deleted: 6,
-            total_keys_failed: 1,
-            failed_keys: vec!["s3://bucket/data/key".into()],
-            errors: vec!["could not mark item".into()],
+        let hard = HardDeleteOutcome {
+            name: "example\nitem".into(),
+            version: "LDS20260415.232034.000000Z".into(),
+            result: HardDeleteStatus::Planned { key_count: 4 },
         };
         let (batch_stdout, batch_stderr) = batch_delete_text(&deleted);
         let (hard_stdout, hard_stderr) = hard_delete_text(&hard);
         let cases = vec![
             ("batch delete text", batch_stdout, "deleted: example LDS20260415.232034.000000Z\n".into()),
             ("batch delete stderr", batch_stderr, "".into()),
-            ("hard delete JSON", json_text(&hard_delete_record(&hard), true, 0), concat!(
-                "{\n  \"target\": \"example\",\n  \"dry_run\": true,\n  \"items\": [\n    {\n",
-                "      \"name\": \"example\",\n      \"versions_found\": 2,\n      \"keys_targeted\": 7,\n",
-                "      \"logical_delete_performed\": true\n    }\n  ],\n  \"total_keys_deleted\": 6,\n",
-                "  \"total_keys_failed\": 1,\n  \"failed_keys\": [\n    \"s3://bucket/data/key\"\n  ],\n",
-                "  \"errors\": [\n    \"could not mark item\"\n  ]\n}"
-            ).to_owned()),
-            ("hard delete text", hard_stdout, concat!(
-                "[DRY RUN] target: example\n\n",
-                "NAME     VERSIONS  KEYS  LOGICAL_DELETE\n",
-                "example  2         7     True          \n\n",
-                "keys deleted: 6\n"
-            ).into()),
-            ("hard delete stderr", hard_stderr,
-                "keys failed: 1\nerror: could not mark item\n".into()),
+            ("hard delete text", hard_stdout,
+                "planned: example\\nitem LDS20260415.232034.000000Z; keys: 4\n".into()),
+            ("hard delete stderr", hard_stderr, "".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),
             ("dict repr", python_repr(&json!({"value": "\u{2028}\u{200b}"})),

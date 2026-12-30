@@ -35,12 +35,16 @@ all-local stores require neither AWS configuration nor credentials.
 
 The `hard-delete` feature is off by default and enabled only by
 `liminal-ds-deleter`. It exposes
-`delete_objects(bucket: &str, prefix: &str, keys: &[String])` as an async free
-function returning `Result<Vec<String>, StorageError>`. Keys are root-relative
-and use the same prefix joining as `S3Storage`. The helper loads environment AWS
-configuration, sends quiet batches of at most 1,000 keys with concurrency 16,
-and returns the relative keys S3 reported as failed. It drains every batch
-before returning the first observed request-level error as `StorageError::Other`.
+`delete_objects(bucket: &str, prefix: &str)` as a factory returning an opaque
+`Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<String>, StorageError>>` that
+is `Send + Sync + 'static`. Create one callable per deletion operation and invoke
+it for each batch of owned root-relative keys. It owns the root strings and
+lazily loads environment AWS configuration on the first nonempty invocation,
+sharing one `S3Storage` for its lifetime; empty calls do not initialize it.
+Keys use the same prefix joining as `S3Storage`. The remover sends quiet batches
+of at most 1,000 keys with concurrency 16 and returns the relative keys S3
+reported as failed. It drains every batch before returning the first observed
+request-level error as `StorageError::Other`.
 
 ## Tests
 

@@ -238,10 +238,22 @@ layers.
 and `liminal-ds` cannot physically remove anything. That removes a whole class
 of accidents from the library that every application links. Hard deletion lives
 in `liminal-ds-deleter`:
-- **The deleter decides what goes:** it uses the store's public API to list and
-  logically delete, then decides which keys to remove and in what order. Each
-  version's index goes first, so a failure never leaves an index pointing at
-  removed data.
+- **The deleter decides what goes in two phases:** first it consumes the store's
+  `batch_delete` prefix stream to completion, marking every live version with
+  64 writes in flight. Only then does it start a second listing, including
+  deleted winners. It never removes a still-live version: failed marker writes
+  and concurrent writes can leave versions live, which are reported as skipped.
+- **Index keys go first:** deleted versions are removed in batches of at most
+  250 versions. All index keys in a batch are removed and the request completes
+  before any marker, metadata or data is removed. Only versions whose index
+  removal succeeded enter that second step, so a failure never leaves an index
+  pointing at removed data. Nil-UUID markers have no index and enter the second
+  step directly. Local empty-directory pruning stays within the layout roots.
+- **Outcomes stream too:** validation errors are returned up front; per-version
+  outcomes report removal and failed keys, plans, live skips or marker failures.
+  A terminal listing or request error ends the stream. Memory stays bounded by
+  one batch plus listing state. Dry runs skip marker writes and stream plans,
+  including the marker that would be written for each live version.
 - **The backends do the removal:** each backend crate has free functions for it,
   behind a `hard-delete` feature that only the deleter turns on. Builds of
   `liminal-ds` alone, including the Python wheel, contain no physical-deletion

@@ -501,9 +501,14 @@ lds --store s3://mybucket/myapp/store rm --hard -R --dry-run sensors/temperature
 lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 ```
 
-The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It first writes a logical deletion marker for any live items, then physically removes all associated keys (`objects/`, `metadata/`, `data/`). On local storage, it also prunes empty directories beneath those layout roots, preserving the store root and the `objects/`, `metadata/`, and `data/` roots. Passing `true` for `dry_run` reports what would be deleted without making changes.
+The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It runs in two streaming phases:
 
-The returned `HardDeleteResult` contains backend-neutral counters `total_keys_deleted` and `total_keys_failed`, plus per-item details in `items`, including `keys_targeted`. In a dry run, `total_keys_deleted` reports the planned key count rather than actual removals. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
+1. Logically delete every live version under the prefix through `batch_delete`, with 64 marker writes in flight. This phase finishes before any physical removal begins.
+2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then removing marker, metadata and data keys only for versions whose index removal succeeded. Nil-UUID markers have no index key and go directly into the second step.
+
+Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
+
+After up-front validation, the API returns a stream of `Result<HardDeleteOutcome, HardDeleteError>`. Each outcome identifies a name and version and reports removal (deleted and failed keys for that version), a dry-run plan, a live-version skip, or a marker-write failure. A terminal listing or request failure is yielded as an error and ends the stream. The CLI prints outcomes as they arrive: one text line per version, or one JSON object per line with `--json`. Failures and skips go to stderr in text mode; both modes finish with totals on stderr for removed, planned, skipped and failed versions and deleted and failed keys.
 
 ---
 

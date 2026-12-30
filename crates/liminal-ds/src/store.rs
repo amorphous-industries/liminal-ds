@@ -975,7 +975,10 @@ impl LiminalDS {
                 futures_util::pin_mut!(entries);
                 while let Some(entry) = entries.next().await {
                     match entry {
-                        Ok((entry, _)) => yield Ok((entry.name, entry.version, Some(entry.id))),
+                        Ok((entry, _)) if entry.name.starts_with(prefix) => {
+                            yield Ok((entry.name, entry.version, Some(entry.id)));
+                        }
+                        Ok(_) => {}
                         Err(error) => {
                             yield Err(DeleteOutcome {
                                 name: prefix.to_string(), version: None, result: Err(error),

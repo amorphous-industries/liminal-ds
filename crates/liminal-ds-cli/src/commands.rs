@@ -453,8 +453,8 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
     let name = options.name.as_deref().expect("NAME was validated");
     let store = choice.for_name(name).await?;
     if options.hard {
-        let result = liminal_ds_deleter::hard_delete(store, name, options.dry_run).await?;
-        output::hard_delete(&result, json)?;
+        let outcomes = liminal_ds_deleter::hard_delete(store, name, options.dry_run).await?;
+        output::hard_delete(outcomes, json).await?;
     } else if options.all_versions {
         let spec = BatchDeleteSpec {
             all_versions: vec![name],

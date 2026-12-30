@@ -14,15 +14,15 @@ Disable default features for local-only deletion without the AWS SDK. Without
 
 ## API and boundaries
 
-Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteResult`,
-`ItemDeleteDetail` and `HardDeleteError`. It accepts a prefix, item name or
+Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteOutcome`,
+`HardDeleteStatus` and `HardDeleteError`. It accepts a prefix, item name or
 unversioned absolute `lds://s3:{bucket}/{path}` or `lds://file:/abs/path/item`
-URI for a store with exactly one S3 or `file://` layer. A dry run plans
-what would be removed without mutating anything. Backend-neutral counters
-`total_keys_deleted` and `total_keys_failed` summarize the result; each
-`ItemDeleteDetail` reports `keys_targeted`. In a dry run,
-`total_keys_deleted` is the planned key count. Partial failures are
-reported in the result, including `failed_keys`.
+URI for a store with exactly one S3 or `file://` layer. Validation errors are
+returned up front. Success returns a stream of per-version outcomes: removed
+(with deleted and failed keys), planned (with key count), skipped because live,
+or marker write failed (with message). A terminal listing or request failure
+is yielded as an error and ends the stream. A dry run writes nothing and plans
+each version's keys, including the marker that would be written for a live one.
 
 Physical deletion stays separate from `liminal-ds`, which owns listing,
 logical deletion and key formats. The deleter uses those public APIs to
@@ -37,10 +37,19 @@ It is not exposed to Python.
 
 Hard deletion streams (see "Scale" in the
 [root instructions](../../AGENTS.md#key-concepts)):
-- It walks the store's listing once, grouping each item's adjacent versions.
-- It logically deletes and physically removes in bounded batches as it goes,
-  never planning the whole prefix first.
-- Its result must not grow with the number of items or keys deleted.
+- Phase 1 consumes `store.batch_delete` with `prefixes: [prefix]` and
+  `concurrency: Some(64)` to completion before any physical removal. Every live
+  version is marked; only failed marker writes produce outcomes in this phase.
+- Phase 2 starts a fresh listing including deleted winners. A still-live version
+  is never removed, including one whose marker failed or a concurrent new write;
+  it produces a skipped outcome.
+- Deleted versions form batches of at most 250. Remove all index keys first and
+  wait, then remove marker, metadata and data keys only for versions whose index
+  removal succeeded. Nil-UUID markers have no index and enter the second step.
+  Prune empty local directories for each batch's removed keys.
+- Dry runs skip phase 1 and stream plans instead of removing keys.
+- Memory stays bounded by one batch plus listing state; outcomes are streamed,
+  never accumulated with the target.
 
 ## Tests
 
