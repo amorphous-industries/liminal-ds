@@ -8,14 +8,16 @@ name = "liminal_ds_deleter"
 
 [dependencies]
 liminal-ds = { path = "../liminal-ds" }
-aws-config = "1"
-aws-sdk-s3 = "1"
+liminal-ds-s3-backend = { path = "../s3-backend", features = ["hard-delete"] }
+liminal-ds-local-backend = { path = "../local-backend", features = ["hard-delete"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 thiserror = "1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+aws-config = "1"
+aws-sdk-s3 = "1"
 bytes = "1"
 serde_json = "1"
 tempfile = "3"

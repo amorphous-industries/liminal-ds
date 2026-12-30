@@ -18,13 +18,14 @@ reported in the result, including `failed_keys`.
 
 Physical deletion stays separate from `liminal-ds`, which owns listing,
 logical deletion and key formats. The deleter uses those public APIs to
-enumerate versions and write logical deletion markers, then removes the
-associated keys (S3 objects or local files). Local deletion prunes empty
-directories beneath `objects/`, `metadata/`, and `data/`, preserving those
-layout roots and the store root. It owns key planning, local file removal,
-its own AWS client and `DeleteObjects`; besides `liminal-ds`, it is the only
-production code that reaches S3, and only to remove objects. All-local
-deletion does not require AWS credentials. It is not exposed to Python.
+enumerate versions and write logical deletion markers. It decides which keys
+to remove and in what order, then calls the backend crates' `hard-delete`
+functions to remove S3 objects and local files. It never reaches S3 or the
+filesystem itself and has no AWS client of its own. The local backend prunes
+empty directories beneath `objects/`, `metadata/`, and `data/`, preserving
+those layout roots and the store root. Only the deleter enables the backend
+`hard-delete` features. All-local deletion does not require AWS credentials.
+It is not exposed to Python.
 
 ## Tests
 

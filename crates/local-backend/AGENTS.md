@@ -10,7 +10,8 @@ imported as `liminal_ds_local_backend`. See the
 its root. Reject keys with empty, `.` or `..` segments or NUL. Missing files
 map to `StorageError::NotFound`; other I/O failures include path context.
 The core store owns LDS semantics and data → metadata → index commit ordering;
-physical deletion belongs to `liminal-ds-deleter`.
+physical deletion is orchestrated by `liminal-ds-deleter` through this backend's
+feature-gated free functions.
 
 ## Durability and listings
 
@@ -32,6 +33,20 @@ filesystems, and Windows, are not supported. Use a case-sensitive filesystem
 or avoid names (including directory components) that differ only by case.
 Paths are literal; root URL parsing and validation belong to the core layer
 module, not this backend.
+
+## Hard deletion
+
+The `hard-delete` feature is off by default and enabled only by
+`liminal-ds-deleter`. It exposes synchronous free functions, called by the
+deleter inside `spawn_blocking`:
+
+- `remove_file(root: &str, key: &str) -> Result<(), StorageError>` validates
+  keys exactly as `LocalStorage::key_path` does; missing files are success.
+- `prune_empty_directories<'a>(root: &str, keys: impl IntoIterator<Item = &'a str>)` best-effort removes
+  empty parent directories for valid keys.
+  It preserves the first key segment (for example, `objects/`) and the root,
+  ignores already missing directories, and stops ascending on any other removal
+  error. It never recursively removes a directory.
 
 ## Tests
 

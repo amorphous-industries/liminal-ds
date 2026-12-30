@@ -1956,6 +1956,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "liminal-ds",
+ "liminal-ds-local-backend",
+ "liminal-ds-s3-backend",
  "serde_json",
  "tempfile",
  "thiserror",

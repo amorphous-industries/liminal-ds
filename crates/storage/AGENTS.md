@@ -21,8 +21,9 @@ pages. `StorageEntry` distinguishes `Key` from `Prefix`; `StorageError` carries
 `NotFound` or an `Other` message. Keep this crate independent of the AWS SDK,
 filesystem implementations and core LDS types.
 
-There is deliberately no delete method: physical deletion belongs to
-`liminal-ds-deleter`. The core store owns LDS key formats, metadata, version and
+There is deliberately no delete method: physical deletion is provided by the
+backend crates' `hard-delete` feature, enabled only by `liminal-ds-deleter`.
+The core store owns LDS key formats, metadata, version and
 layer merging, logical deletion and data → metadata → index commit ordering.
 Backends implement storage, not LDS semantics.
 

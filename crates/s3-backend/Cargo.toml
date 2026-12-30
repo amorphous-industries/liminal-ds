@@ -3,6 +3,9 @@ name = "liminal-ds-s3-backend"
 version = "0.0.0"
 edition = "2021"
 
+[features]
+hard-delete = []
+
 [dependencies]
 liminal-ds-storage = { path = "../storage" }
 aws-config = "1"

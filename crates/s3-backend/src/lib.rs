@@ -232,6 +232,74 @@ impl Storage for S3Storage {
     }
 }
 
+/// Physically delete root-relative keys, returning relative keys that failed.
+///
+/// Loads AWS configuration from the environment. All batches are drained before
+/// returning the first request-level error, if any.
+#[cfg(feature = "hard-delete")]
+pub async fn delete_objects(
+    bucket: &str,
+    prefix: &str,
+    keys: &[String],
+) -> Result<Vec<String>, StorageError> {
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stores = S3Storage::new(&[(bucket, prefix)]).await;
+    let storage = stores.pop().expect("one S3 root");
+    let mut requests = futures_util::stream::iter(keys.chunks(1000))
+        .map(|batch| {
+            let storage = &storage;
+            async move {
+                let objects = batch
+                    .iter()
+                    .map(|key| {
+                        ObjectIdentifier::builder()
+                            .key(storage.join_key(key))
+                            .build()
+                            .map_err(|error| StorageError::Other(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let delete = Delete::builder()
+                    .set_objects(Some(objects))
+                    .quiet(true)
+                    .build()
+                    .map_err(|error| StorageError::Other(error.to_string()))?;
+                storage
+                    .client
+                    .delete_objects()
+                    .bucket(&storage.bucket)
+                    .delete(delete)
+                    .send()
+                    .await
+                    .map_err(|error| StorageError::Other(error.to_string()))
+            }
+        })
+        .buffer_unordered(16);
+    let mut failures = Vec::new();
+    let mut first_error = None;
+    while let Some(result) = requests.next().await {
+        match result {
+            Ok(response) => {
+                failures.extend(response.errors().iter().map(|error| {
+                    storage.relative_key(error.key().unwrap_or_default())
+                }));
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(failures),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

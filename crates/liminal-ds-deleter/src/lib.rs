@@ -8,12 +8,8 @@
 //! for either backend.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::ErrorKind;
-use std::path::Path;
 
-use aws_config::BehaviorVersion;
-use aws_sdk_s3::types::{Delete, ObjectIdentifier};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::TryStreamExt;
 use liminal_ds::object_key::{data_key, deletion_key, metadata_key, object_key};
 use liminal_ds::{BatchDeleteSpec, LdsUri, LiminalDS, ListEntry, Location};
 use thiserror::Error;
@@ -170,121 +166,55 @@ pub async fn hard_delete(
                     group.rotate_right(1);
                 }
             }
-            let keys = keys
-                .into_iter()
-                .flatten()
-                .map(|key| join_key(prefix, &key))
+            let keys: Vec<_> = keys.into_iter().flatten().collect();
+            let failed = liminal_ds_s3_backend::delete_objects(bucket, prefix, &keys)
+                .await
+                .map_err(|error| HardDeleteError::DeleteObjects(error.to_string()))?;
+            result.total_keys_deleted = keys.len() - failed.len();
+            result.failed_keys = failed
+                .iter()
+                .map(|key| format!("{}/{key}", layer.root()))
                 .collect();
-            delete_s3(bucket, keys, result).await
+            result.total_keys_failed = result.failed_keys.len();
+            Ok(result)
         }
         Location::Local { path } => {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || delete_local(&path, &keys, result))
+            let root = layer.root().to_string();
+            tokio::task::spawn_blocking(move || delete_local(&path, &root, &keys, result))
                 .await
                 .map_err(|error| HardDeleteError::LocalTask(error.to_string()))
         }
     }
 }
 
-async fn delete_s3(
-    bucket: &str,
-    keys: Vec<String>,
+fn delete_local(
+    path: &str,
+    root: &str,
+    groups: &[Vec<String>],
     mut result: HardDeleteResult,
-) -> Result<HardDeleteResult, HardDeleteError> {
-    let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let client = aws_sdk_s3::Client::new(&config);
-    let requests = stream::iter(keys.chunks(1000).map(|chunk| {
-        let client = &client;
-        async move {
-            let objects = chunk
-                .iter()
-                .map(|key| ObjectIdentifier::builder().key(key).build())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| HardDeleteError::DeleteObjects(e.to_string()))?;
-            let delete = Delete::builder()
-                .set_objects(Some(objects))
-                .quiet(true)
-                .build()
-                .map_err(|e| HardDeleteError::DeleteObjects(e.to_string()))?;
-            let response = client
-                .delete_objects()
-                .bucket(bucket)
-                .delete(delete)
-                .send()
-                .await
-                .map_err(|e| HardDeleteError::DeleteObjects(e.to_string()))?;
-            Ok::<_, HardDeleteError>((chunk.len(), response))
-        }
-    }))
-    .buffer_unordered(16);
-    futures_util::pin_mut!(requests);
-    let mut request_error = None;
-    while let Some(response) = requests.next().await {
-        match response {
-            Err(error) => {
-                request_error.get_or_insert(error);
-            }
-            Ok((sent, response)) => {
-                result.total_keys_deleted += sent - response.errors().len();
-                for error in response.errors() {
-                    result
-                        .failed_keys
-                        .push(format!("s3://{bucket}/{}", error.key().unwrap_or_default()));
-                }
-            }
-        }
-    }
-    if let Some(error) = request_error {
-        return Err(error);
-    }
-    result.total_keys_failed = result.failed_keys.len();
-    Ok(result)
-}
-
-fn delete_local(path: &str, groups: &[Vec<String>], mut result: HardDeleteResult) -> HardDeleteResult {
-    let root = Path::new(path);
+) -> HardDeleteResult {
     for group in groups {
         let Some((index, remaining)) = group.split_first() else {
             continue;
         };
-        match std::fs::remove_file(root.join(index)) {
+        match liminal_ds_local_backend::remove_file(path, index) {
             Ok(()) => result.total_keys_deleted += 1,
-            Err(error) if error.kind() == ErrorKind::NotFound => result.total_keys_deleted += 1,
             Err(_) => {
-                result.failed_keys.extend(
-                    group.iter().map(|key| format!("file://{path}/{key}")),
-                );
+                result
+                    .failed_keys
+                    .extend(group.iter().map(|key| format!("{root}/{key}")));
                 continue;
             }
         }
         for key in remaining {
-            match std::fs::remove_file(root.join(key)) {
+            match liminal_ds_local_backend::remove_file(path, key) {
                 Ok(()) => result.total_keys_deleted += 1,
-                Err(error) if error.kind() == ErrorKind::NotFound => result.total_keys_deleted += 1,
-                Err(_) => result.failed_keys.push(format!("file://{path}/{key}")),
+                Err(_) => result.failed_keys.push(format!("{root}/{key}")),
             }
         }
     }
-    for key in groups.iter().flatten() {
-        let relative = Path::new(key);
-        let Some(top) = relative.components().next() else {
-            continue;
-        };
-        let boundary = root.join(top);
-        let file = root.join(relative);
-        let mut parent = file.parent();
-        while let Some(directory) = parent {
-            if directory == boundary {
-                break;
-            }
-            match std::fs::remove_dir(directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(_) => break,
-            }
-            parent = directory.parent();
-        }
-    }
+    liminal_ds_local_backend::prune_empty_directories(path, groups.iter().flatten().map(String::as_str));
     result.total_keys_failed = result.failed_keys.len();
     result
 }
@@ -312,14 +242,6 @@ fn plan_keys(versions: &[ListEntry], latest_live: Option<&ListEntry>) -> Vec<Vec
         keys.push(deletion_key(&latest.name, &latest.version, &latest.id));
     }
     groups
-}
-
-fn join_key(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_string()
-    } else {
-        format!("{prefix}/{key}")
-    }
 }
 
 #[cfg(test)]

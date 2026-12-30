@@ -3,6 +3,9 @@ name = "liminal-ds-local-backend"
 version = "0.0.0"
 edition = "2021"
 
+[features]
+hard-delete = []
+
 [dependencies]
 liminal-ds-storage = { path = "../storage" }
 async-stream = "0.3"
