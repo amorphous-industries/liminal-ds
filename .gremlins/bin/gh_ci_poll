@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Poll CI checks on a PR until all complete, then output status.
+# Usage: gh_ci_poll <pr_url> [poll_interval]
+#
+# Outputs:
+#   stdout: "passed" or "failed"
+#   stderr: bail message on REVIEW_REQUIRED (exit 2)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/lib/logging.sh"
+
+pr_url="${1:-}"
+poll_interval="${2:-30}"
+
+if [ -z "$pr_url" ]; then
+    die "Usage: gh_ci_poll <pr_url> [poll_interval]"
+fi
+
+# --- helpers ---
+
+# Fetches metadata and checks-completed status in a single gh pr view call.
+# Outputs three lines: decision, checks_done ("true"/"false"), rollup_len.
+fetch_meta() {
+    local raw
+    raw="$(gh pr view "$pr_url" --json statusCheckRollup,reviewDecision)" || return 1
+    debug "ci-gate: raw check data: ${raw}"
+
+    # Per-check diagnostics
+    printf '%s' "$raw" | jq -r '
+        (.statusCheckRollup // [])[] |
+        "ci-gate: check typename=\(.__typename) name=\(.name // .context) status=\(.status // .state) conclusion=\(.conclusion // "N/A")"
+    ' >&2
+
+    printf '%s' "$raw" | jq -r '
+(.reviewDecision // ""),
+(
+    (.statusCheckRollup // []) as $r |
+    if ($r | length) == 0 then
+        "false"
+    else
+        ([$r[] |
+            if .__typename == "StatusContext" then
+                select(.state == "EXPECTED" or .state == "PENDING")
+            else
+                select(.status != "COMPLETED")
+            end
+        ] | length) == 0
+    end
+),
+((.statusCheckRollup // []) | length),
+(
+    (.statusCheckRollup // []) as $r |
+    if ($r | length) == 0 then
+        0
+    else
+        ([$r[] |
+            if .__typename == "StatusContext" then
+                select(.state == "EXPECTED" or .state == "PENDING")
+            else
+                select(.status != "COMPLETED")
+            end
+        ] | length)
+    end
+)
+'
+}
+
+count_failed() {
+    local raw
+    raw="$(gh pr view "$pr_url" --json statusCheckRollup)" || return 1
+    debug "ci-gate: raw failed-check data: ${raw}"
+    printf '%s' "$raw" | jq -r '
+[.statusCheckRollup // [] | .[] |
+    if .__typename == "StatusContext" then
+        select(.state == "FAILURE" or .state == "ERROR")
+    else
+        select(.conclusion == "FAILURE" or .conclusion == "ERROR" or .conclusion == "TIMED_OUT" or .conclusion == "CANCELLED")
+    end
+] | length
+'
+}
+
+bail_review_required() {
+    local decision="$1"
+    if [ "$decision" = "REVIEW_REQUIRED" ]; then
+        printf 'ci-gate: PR blocked by required human review\n' >&2
+        exit 2
+    fi
+}
+
+# --- main ---
+
+info "ci-gate: polling CI checks for ${pr_url} (interval=${poll_interval}s)"
+
+while true; do
+    meta=$(fetch_meta)
+    decision=$(printf '%s' "$meta" | sed -n '1p')
+    checks_done=$(printf '%s' "$meta" | sed -n '2p')
+    rollup_len=$(printf '%s' "$meta" | sed -n '3p')
+    in_progress=$(printf '%s' "$meta" | sed -n '4p')
+    info "ci-gate: poll iteration... checks_done=${checks_done} in_progress=${in_progress} total=${rollup_len}"
+    bail_review_required "$decision"
+
+    if [ "$checks_done" = "true" ]; then
+        break
+    fi
+
+    sleep "$poll_interval"
+done
+
+failed_count=$(count_failed)
+if [ "$failed_count" -eq 0 ]; then
+    info "ci-gate: all checks passed"
+    printf 'passed\n'
+else
+    info "ci-gate: ${failed_count} check(s) failed"
+    printf 'failed\n'
+fi

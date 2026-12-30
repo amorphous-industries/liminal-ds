@@ -1,142 +1,104 @@
 # LiminalDS
 
-Distributed, append-only data store built on S3 with versioned storage for Arrow, JSON, and binary data.
+## Project
 
-## Project Structure
+LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON and binary payloads.
 
-```
-Cargo.toml                  # Workspace root (resolver v2)
-crates/
-  liminal-ds/                # Core Rust library
-    src/
-      lib.rs                # Public API re-exports
-      store.rs              # LiminalDS store (put/get/list/delete/put_feather/get_feather)
-      # typed.rs removed — flat methods on LiminalDS replace accessor structs
-      layer.rs              # Multi-layer merge logic
-      metadata.rs           # Metadata document types & serialization
-      object_key.rs         # Object key parsing (name.version split)
-      timestamp.rs          # LDS timestamp format (LDS{YYYYMMDD}.{HHmmss}.{µs}Z)
-      error.rs              # Error types
-      feather.rs            # Feather v2 (Arrow IPC) encode+decode helpers
-    tests/
-      integration_*.rs      # Integration tests (require S3 bucket)
-  liminal-ds-py/             # Python bindings via PyO3/Maturin
-    src/lib.rs              # asyncio-compatible wrapper
-```
+## Layout
 
-## Key Concepts
+| Directory | Scope and instructions |
+| --- | --- |
+| [`crates/liminal-ds/`](crates/liminal-ds/AGENTS.md) | Core Rust library |
+| [`crates/liminal-ds-py/`](crates/liminal-ds-py/AGENTS.md) | Python bindings and typed API |
+| [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Python hard-deletion package |
+| [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | `lds` command-line interface |
+| [`notebooks/`](notebooks/AGENTS.md) | Executable demonstrations |
 
-- **S3 layout**: `objects/` (0-size index/commit point), `metadata/{uuid_hex}` (JSON metadata), `data/{uuid_hex}` (payload). Arrow schemas are embedded in the Feather v2 file footer — no `schemas/` prefix.
-- **LDS timestamps**: `LDS20260307.191028.123456Z` — fixed-width, lexicographically sortable, microsecond-precision UTC
-- **Item names** may contain `/` and `.` but must NOT contain `.LDS` (that pattern separates name from version)
-- **Deletion markers**: `objects/{name}.{version}.{uuid_hex}.DELETED` (typically all zeros) — sorts after live versions lexicographically
-- **Layering**: Multiple S3 roots merged via last-writer-wins by LDS timestamp. Writes go to last layer.
-- **Write order**: data → metadata → objects key (objects key is the atomic commit point)
+- `liminal_ds_design.md`: design spec.
+- `README.md`: S3 object schema, metadata format and user-facing API examples.
+- `Makefile`: shared build, lint and test recipes.
+- `.github/`: CI workflows and release-note configuration.
 
-## Build & Test
+## Key concepts
 
-```bash
-# Build and run unit tests
-cargo test
+- **S3 layout:** relative to each root, `objects/{name}.{version}.{uuid_hex}` is a zero-byte index; `metadata/{uuid_hex}` holds JSON metadata and `data/{uuid_hex}` holds the payload. UUID segments have 32 hexadecimal digits.
+- **Timestamps:** `LDS20260307.191028.123456Z` is fixed-width, lexicographically sortable UTC with microsecond precision.
+- **Names:** `/` and `.` are allowed; `.LDS` is forbidden because it separates the name from the timestamp in index keys.
+- **Deletion markers:** `objects/{name}.{version}.{uuid_hex}.DELETED` logically deletes a version. Store deletion uses the target item's UUID. The key helper's documented convention and tests also support `Uuid::nil()` (32 zeros); it is not a requirement of the store. Within one layer, deletion wins over a live entry for the same name/version.
+- **Layering:** merge versions across S3 roots; the latest version is chosen by LDS timestamp. For the same name/version, the higher layer index wins. Writes go to the last layer.
+- **Write order:** data → metadata → zero-byte index key, which is the atomic commit point.
 
-# Integration tests (require real S3 bucket `test-liminal-ds` + AWS creds)
-cargo test --test integration_put -- --ignored
-cargo test --test integration_get -- --ignored
-cargo test --test integration_delete -- --ignored
-cargo test --test integration_list -- --ignored
+## Build and test
 
-# Python bindings (dev mode)
-cd crates/liminal-ds-py && maturin develop
-```
+Run recipes from the root. Python tests and notebook execution need an installed extension; build it with `make dev` and rebuild after Rust changes. Install the relevant package/test dependencies in your virtual environment too. S3 integration tests and notebooks require AWS credentials and the `test-liminal-ds` bucket; unit tests do not.
 
-## Dependencies
+| Target | Runs |
+| --- | --- |
+| `make check` | Ruff lint and format checks for Python packages and notebooks, plus pyright in the bindings package |
+| `make fmt-fix` | Ruff formatting and auto-fixes over the same Python sources |
+| `make test` | Rust, bindings and deleter unit-test targets; needs the built extension |
+| `make rust-test` | Core Rust library unit tests |
+| `make python-test` | Bindings unit tests; needs the built extension |
+| `make deleter-test` | Deleter unit tests; needs the installed bindings package |
+| `make dev` | Build/install the debug Python extension with maturin |
+| `make integration-test` | Ignored Rust integration tests, parallel Python integration tests and the deleter integration target; needs extension and S3 access |
+| `make deleter-integration-test` | Deleter S3 integration tests; needs installed bindings and S3 access |
+| `make notebook-test` | Execute the notebook sources; needs extension, notebook dependencies and S3 access |
 
-- **Rust**: tokio, aws-sdk-s3, arrow (v54), serde/serde_json, chrono, uuid, sha2, thiserror, bytes
-- **Python bindings**: pyo3 0.28, pyo3-async-runtimes (tokio), maturin
+Directory instructions give test paths and package-specific commands.
 
-## Design References
+## Versioning and releases
 
-- `liminal_ds_design.md` — full design spec with rationale
-- `README.md` — S3 object schema, metadata format, API examples
-- `../plans/liminal_ds-*.md` — implementation plans (in shared plans directory)
+- Git tags are the release-version source of truth; manifests contain `0.0.0` placeholders.
+- On every push to `main`, CI's prerelease job derives the next patch from the latest tag and stamps Python package versions as `<next patch>.dev<run number>`, e.g. `0.3.2.dev42`. Cargo versions remain placeholders for prereleases.
+- Create a GitHub Release with a `v{VERSION}` tag. A `v*` tag push triggers release publication; CI verifies that the tagged commit is on `main`, then stamps the release version into the two Rust manifests and the two published Python manifests.
+- After the required checks pass, both publication jobs build `liminal-ds` wheels for Linux x86_64 and macOS arm64, plus a pure-Python `liminal-ds-deleter` wheel, and upload them to CodeArtifact. Rust crates and `liminal-ds-cli` are not published.
+- Label PRs `enhancement`, `bug` or `breaking` for categorized release notes, configured in `.github/release.yml`.
 
-## API
+## Development workflow
 
-### Flat typed methods
+**Prefer small diffs.** Keep each PR focused and reviewable. Split larger features into sequential PRs (core, bindings, then callers/docs as appropriate). Consider splitting changes over roughly 300 lines across unrelated concerns.
 
-All methods live directly on `LiminalDS`. All accept bare item names or `lds://` URIs.
-
-- `put_json(name, data, compression, user_metadata)` → metadata — in Python, `compression` is keyword-only with default `"none"`
-- `get_json(name, version?)` → (data, metadata)
-- `put_feather(name, batch, compression, user_metadata)` → metadata
-- `get_feather(name, version?)` → (RecordBatch, metadata)
-- `put_dataframe(name, df, compression, preserve_index, user_metadata)` → metadata — Python only
-- `get_dataframe(name, version?)` → (DataFrame, metadata) — Python only
-
-### Generic API
-
-- `put(name, data, content_type, user_metadata, mime_type, compression)` → metadata — auto-serializes based on content_type
-- `get(name, version?)` → (data, metadata) — auto-deserializes based on stored content_type
-- `batch_get(uris, concurrency?)` → list of (data, metadata) or Exception — batch auto-deserialize
-- `list(prefix?, include_deleted?, fetch_metadata?)` → all `(name, version)` pairs matching the prefix; pass `fetch_metadata=True` (Python) or use `list_with_metadata` (Rust) for full SystemMetadata. Callers that want only the latest version per item must reduce client-side
-- `get_history(name, include_deleted?, fetch_metadata?)` → full version history of a single item; same lightweight/full-metadata split as `list`
-- `delete(name, version?)` → writes a deletion marker for the given version, or the latest if unspecified
-- `batch_delete(spec)` (Rust) / `batch_delete(names=..., versions=..., all_versions=..., prefixes=..., concurrency=...)` (Python) → batch delete with fields: `names` (latest version), `versions` (specific `(name, version)` pairs), `all_versions` (all live versions of each name), `prefixes`, `concurrency`
-
-## Versioning
-
-- **Source of truth:** Git tags (e.g. `v0.2.0`).
-- **Cargo.toml / pyproject.toml** contain `0.0.0` placeholders — CI stamps the real version at build time from the git tag.
-- **Releases:** Create a GitHub Release via the UI with a `v{VERSION}` tag. The tag push triggers CI to build and publish the wheel to CodeArtifact.
-- **Prereleases:** On PRs, CI publishes a dev version like `0.2.0.dev42001` (PEP 440) to CodeArtifact.
-- **PR labels for release notes:** Label PRs with `enhancement`, `bug`, or `breaking` so auto-generated release notes are categorized correctly (configured in `.github/release.yml`).
-
-## Development Workflow
-
-All new work should follow this process.
-
-**Prefer small diffs.** Each PR should be a focused, reviewable unit of work. Break larger features into multiple sequential PRs — e.g. Rust core first, then Python bindings, then tests or docs. Smaller PRs are easier to review, less likely to conflict, and safer to merge. If a single PR touches more than ~300 lines across unrelated concerns, consider splitting it.
-
-1. **Create a feature branch** from `main`:
+1. Create a feature branch from `main`:
    ```bash
    git checkout main && git pull
    git checkout -b <branch-name>
    ```
-
-2. **Develop on the branch.** Make commits as you go. Run `cargo test` before pushing.
-
-3. **Push and open a PR:**
+2. Develop on the branch and commit as you go. Run `make check` and `make test` before pushing.
+3. Push and open a PR:
    ```bash
    git push -u origin <branch-name>
    gh pr create --title "<title>" --body "<description>"
    ```
-
-4. **Request a review from Copilot**, then address any comments:
+4. Request Copilot review:
    ```bash
    gh pr edit --add-reviewer @copilot
    ```
-   Wait for the review, read the comments (`gh api repos/{owner}/{repo}/pulls/{number}/comments`), and push fixes as needed.
-
-   **When addressing review comments:** After fixing each comment, reply to the comment on GitHub describing the action taken, then resolve the comment thread:
+   Wait for Copilot to finish the review, then fetch the comments:
    ```bash
-   # Reply to the review comment explaining what was done
+   gh api repos/{owner}/{repo}/pulls/{number}/comments
+   ```
+   Address the comments and push fixes. Reply to each addressed comment, then resolve its thread:
+   ```bash
    gh api repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies \
      -f body="Fixed — <description of what was changed>"
-   # Resolve the review thread
+   gh api graphql -f query='query { repository(owner: "{owner}", name: "{repo}") { pullRequest(number: {number}) { reviewThreads(first: 50) { nodes { id isResolved comments(first: 1) { nodes { body databaseId } } } } } } }'
    gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<thread_node_id>"}) { thread { isResolved } } }'
    ```
-   To get thread node IDs, use the GraphQL API:
+5. Merge when CI passes:
    ```bash
-   gh api graphql -f query='query { repository(owner: "{owner}", name: "{repo}") { pullRequest(number: {number}) { reviewThreads(first: 50) { nodes { id isResolved comments(first: 1) { nodes { body databaseId } } } } } } }'
+   gh pr merge --squash
    ```
-
-5. **Merge when CI passes:**
-   ```bash
-   gh pr merge --merge
-   ```
-
-6. **Clean up:**
+6. Clean up:
    ```bash
    git checkout main && git pull
    git branch -d <branch-name>
    ```
+
+## Design references
+
+- `liminal_ds_design.md`: design rationale.
+- `README.md`: user documentation.
+- `../plans/liminal_ds-*.md`: implementation plans in the shared plans directory.
+
+Check implementation facts against code, manifests, `Makefile` and CI rather than assuming design documents describe current behavior.

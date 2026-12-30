@@ -1,0 +1,45 @@
+# Review local branch diff
+
+Review the changes on the diff provided below.
+
+Start from the diff, then read the code around it. The working directory is a checkout with the change applied. When you suspect a defect, read what you need to confirm it or rule it out: the callers of changed code, the state it touches, and the code that runs before and after it. Don't leave a doubt open that reading the code would settle.
+
+Report only defects that this change causes, or that it set out to fix and didn't. Leave out older problems you notice along the way.
+
+**Do not run any tests, checks, linters, or build commands.** This is a code review only.
+
+The plan for this change is:
+
+<plan>
+{plan}
+</plan>
+
+The diff:
+
+<diff>
+{diff}
+</diff>
+
+## Output the review
+
+Write findings as markdown to `{filepath}` using this structure:
+
+**For each finding**, write a block:
+
+```
+### `path/to/file.py`, line <N>
+**Category**: Correctness | Security | Performance | Readability
+**Issue**: One sentence describing exactly what is wrong.
+**Evidence**: The code that shows it, as `path:line`, including any you read outside the diff.
+**Fix**: One sentence describing what to change.
+```
+
+- `line` is the line number in the **new version** of the file. Cite the changed line that causes the defect, even when the wrong result appears elsewhere
+- Every finding must cite a specific file and line — no file-level or vague findings
+- If there are no issues worth noting, say so explicitly with an empty findings list
+
+Another reviewer judges the tests, so don't report on them. If you doubt the code is correct, describe the input and the wrong result you expect. Don't ask for a test to settle the doubt.
+
+End with a 2–4 sentence overall summary.
+
+Finish reading before you write. Use `Write` to save the complete review to `{filepath}`. Once `Write` succeeds, call `Done` as your next and final action. Do not rewrite the review or run any other tools.

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Prepare this worktree's Python venv for `make test`.
+#
+# Usage: py_dev_env
+#
+# Creates $VIRTUAL_ENV (set by .gremlins/env to <worktree>/target/venv) on
+# first use, installs the test dependencies and editable installs of the
+# pure-Python packages once, then rebuilds the liminal_ds extension from the
+# current sources with `maturin develop` on every call. Run it after changing
+# Rust code before running Python tests.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/lib/logging.sh"
+
+: "${VIRTUAL_ENV:?VIRTUAL_ENV is not set; source .gremlins/env first}"
+for tool in uv maturin; do
+    command -v "$tool" &>/dev/null || die "$tool not found on PATH"
+done
+
+ROOT="$(git rev-parse --show-toplevel)"
+PY="$VIRTUAL_ENV/bin/python"
+STAMP="$VIRTUAL_ENV/.gremlins-deps"
+
+if [ ! -x "$PY" ]; then
+    info "creating venv at $VIRTUAL_ENV"
+    uv venv --quiet --python "${GREMLINS_PYTHON:-3.14}" "$VIRTUAL_ENV"
+fi
+
+# maturin installs the liminal_ds dependencies itself; these are what the
+# tests and the pure-Python packages need on top.
+if [ ! -f "$STAMP" ]; then
+    info "installing test dependencies"
+    uv pip install --quiet --python "$PY" \
+        pytest pytest-asyncio pytest-xdist boto3 'click>=8.1'
+fi
+
+info "building liminal_ds into the venv"
+(cd "$ROOT/crates/liminal-ds-py" && maturin develop --uv --quiet)
+
+if [ ! -f "$STAMP" ]; then
+    info "installing liminal-ds-deleter and liminal-ds-cli (editable)"
+    uv pip install --quiet --python "$PY" --no-deps \
+        -e "$ROOT/crates/liminal-ds-deleter" \
+        -e "$ROOT/crates/liminal-ds-cli"
+    touch "$STAMP"
+fi

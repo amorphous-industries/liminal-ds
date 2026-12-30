@@ -8,3 +8,6 @@ __pycache__/
 *uv.lock
 _build/
 *.egg-info/
+plans/
+.claude/
+notebooks/.ipynb_checkpoints/
