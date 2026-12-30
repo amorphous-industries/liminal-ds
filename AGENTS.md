@@ -10,7 +10,7 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 | --- | --- |
 | [`crates/liminal-ds/`](crates/liminal-ds/AGENTS.md) | Core Rust library |
 | [`crates/liminal-ds-py/`](crates/liminal-ds-py/AGENTS.md) | Python bindings and typed API |
-| [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Python hard-deletion package |
+| [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Rust hard-delete crate and Python hard-deletion package |
 | [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | `lds` command-line interface |
 | [`notebooks/`](notebooks/AGENTS.md) | Executable demonstrations |
 

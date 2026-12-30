@@ -1,6 +1,15 @@
 # Hard deletion
 
-Pure-Python package `liminal_ds_deleter`, built with setuptools; this directory has no Rust code despite its `crates/` location. See the [root instructions](../../AGENTS.md) for repository-wide workflow.
+Pure-Python package `liminal_ds_deleter`, built with setuptools. See the [root instructions](../../AGENTS.md) for repository-wide workflow.
+
+## Rust crate
+
+The Rust library `liminal_ds_deleter` lives alongside the independent Python package. Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteResult`, `ItemDeleteDetail` and `HardDeleteError`. It accepts a prefix, item name or unversioned absolute `lds://` URI for a single-layer store.
+
+Physical deletion stays separate from `liminal-ds`, which owns listing, logical deletion and key formats. The Rust deleter uses those public APIs and owns key planning, its own AWS client and `DeleteObjects`; it is not exposed to Python.
+
+- `cargo test -p liminal-ds-deleter --lib` runs the key-planning unit test; `make rust-test` includes it.
+- `cargo test -p liminal-ds-deleter --tests -- --ignored` runs the S3 integration test against `test-liminal-ds` with AWS credentials; `make integration-test` includes it. Do not run this without S3 access.
 
 ## API and boundaries
 
