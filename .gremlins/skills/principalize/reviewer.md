@@ -13,7 +13,7 @@ Read these first; they are the standard:
 - the top-level `AGENTS.md`, and every `AGENTS.md` between the repository root and each file in the unit
 - `.gremlins/prompts/style_guide.md`
 - `.gremlins/prompts/test-good.md` (its categories apply to every test in the unit, not only changed ones)
-- `liminal_ds_design.md`, the design spec, for what each part of the system owns
+- `DESIGN.md`, the system design, for what each part of the system owns and why
 
 Cite the rule a finding breaks by its source and its own words, for example `AGENTS.md: "Write order: data → metadata → objects key (objects key is the atomic commit point)"`.
 

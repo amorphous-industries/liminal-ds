@@ -21,6 +21,19 @@ feature-gated free functions.
   directory and every ancestor through `/`, including the store root and its
   parents. Syncing only directories created by this call is insufficient:
   concurrent creators can leave visible ancestors whose parents are not synced.
+- This backend emulates a cloud object store. It provides the full `Storage`
+  contract (see `liminal-ds-storage`), whatever that takes on a filesystem.
+  Store each key at the same relative path under the root, so that copying a
+  store to cloud storage stays a plain sync. Anything the backend keeps for
+  its own use, such as `.tmp/`, lives at a dot-prefixed path at the root. No
+  LDS key can collide with such a path, and a copy excludes it. Empty
+  directories never appear as prefixes.
+- This backend is exempt from the streaming rule's memory bound, and only
+  this backend. Filesystems return directory entries unordered, so a listing
+  may read a directory into memory and sort it. It still yields one ordered
+  stream, and recursive listings hold one directory per level, not the whole
+  tree. The backend is for development and modest stores; scale lives in
+  cloud storage. Keep no index, database or other derived state.
 - Listings use string-prefix matching and bytewise lexicographic ordering.
   Compare directories with their trailing `/`, not their bare names: `a-`
   sorts before `a/`, which sorts before `a0`. Recursive traversal and delimited

@@ -68,6 +68,7 @@ Seams to look for in this project (confirm each against the code before citing i
 | `liminal_ds` Python API | Python callers use only the public Python API (`_liminal_ds.pyi`), not the extension's internals. |
 | `liminal_ds_deleter` Rust crate | Decides what to physically remove and calls the backend crates' `hard-delete` functions. It never reaches S3 or the filesystem itself. |
 | Backend crates | Own the AWS SDK and the filesystem layout. Their `hard-delete` feature is turned on only by the deleter. |
+| Listings (`Storage::list`, `kway_merge`, `adjacency_dedup`, every operation over a prefix) | Streaming in key order, with memory bounded by layers plus one page or batch. No plan may collect a listing into a collection, sort one in memory, or return a result that grows with it. Say how each listing step stays bounded. The only exception is inside `liminal-ds-local-backend`, which may sort one directory in memory. |
 
 ### Design rules
 

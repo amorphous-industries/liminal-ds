@@ -47,11 +47,11 @@ and the async iterators returned by listing/history.
   `batch_get_json`, `batch_get_metadata`, `batch_get_raw`, and
   `batch_get_feather` select the result type. All return ordered lists with
   per-item exception objects on failure.
-- `delete(name, version=None)` logically deletes the latest or specified
-  version. Use `batch_delete(names=..., versions=..., all_versions=...,
-  prefixes=..., concurrency=...)` for batches: latest versions by name,
-  explicit `(name, version)` or `(name, version, id)` tuples, all live versions
-  by name, or live items by prefix. Returns `deleted` and `errors` lists.
+- `delete(name, version)` logically deletes exactly one version, named
+  explicitly; deleting "the latest" or a whole name is not supported. Use
+  `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
+  for batches: explicit `(name, version)` or `(name, version, id)` tuples, all
+  live versions by name, or live items by prefix. Returns `deleted` and `errors` lists.
 - Module-level `get_lineage(stores, name, *, version=None, depth=None,
   check_fresh=False, concurrency=None)` returns a URI-keyed ancestry graph.
   `lds_to_datetime` and `datetime_to_lds` convert timestamps.

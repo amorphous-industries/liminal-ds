@@ -35,6 +35,13 @@ those layout roots and the store root. Only the deleter enables the backend
 `hard-delete` features. All-local deletion does not require AWS credentials.
 It is not exposed to Python.
 
+Hard deletion streams (see "Scale" in the
+[root instructions](../../AGENTS.md#key-concepts)):
+- It walks the store's listing once, grouping each item's adjacent versions.
+- It logically deletes and physically removes in bounded batches as it goes,
+  never planning the whole prefix first.
+- Its result must not grow with the number of items or keys deleted.
+
 ## Tests
 
 - `cargo test -p liminal-ds-deleter --lib` runs the key-planning unit test; `make rust-test` includes it.

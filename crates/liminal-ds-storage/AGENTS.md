@@ -16,8 +16,24 @@ prefixes relative to a backend root:
 - `list_delimited`: stream keys and common prefixes using `/` as the delimiter;
   common prefixes end in `/`.
 
+**The contract is cloud object storage.** The store assumes the semantics of
+a cloud object store such as S3, and every backend provides them, whatever its
+medium. The local backend is in effect an emulated cloud store, and it does
+whatever it must internally to look like one. The full contract is the
+`Storage` doc comment in `src/lib.rs`:
+- flat, opaque keys, with no directories;
+- atomic, durable writes;
+- read-after-write consistency across processes;
+- ordered, streamed listings;
+- safe concurrent access by several processes.
+
+Change the contract there first. Never weaken it to suit one backend.
+
 Both listing methods must preserve bytewise lexicographic order across all
-pages. `StorageEntry` distinguishes `Key` from `Prefix`; `StorageError` carries
+pages. Listings are streams, and callers never collect them. Cloud backends
+hold at most one page of entries at a time. The local backend is the one
+exception: it may read and sort a directory in memory (see its instructions).
+The contract is about what callers observe, not how a backend works inside. `StorageEntry` distinguishes `Key` from `Prefix`; `StorageError` carries
 `NotFound` or an `Other` message. Keep this crate independent of the AWS SDK,
 filesystem implementations and core LDS types.
 
