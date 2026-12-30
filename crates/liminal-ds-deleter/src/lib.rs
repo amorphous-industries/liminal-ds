@@ -152,19 +152,29 @@ pub async fn hard_delete(
         result.items.push(ItemDeleteDetail {
             name: name.clone(),
             versions_found: versions.len(),
-            keys_targeted: planned.len(),
+            keys_targeted: planned.iter().map(Vec::len).sum(),
             logical_delete_performed: marker.is_some(),
         });
         keys.extend(planned);
     }
     if dry_run {
-        result.total_keys_deleted = keys.len();
+        result.total_keys_deleted = keys.iter().map(Vec::len).sum();
         return Ok(result);
     }
 
     match layer.location() {
         Location::S3 { bucket, prefix } => {
-            let keys = keys.into_iter().map(|key| join_key(prefix, &key)).collect();
+            for (entry, group) in groups.values().flatten().zip(keys.iter_mut()) {
+                if entry.is_deleted && entry.id != Uuid::nil() {
+                    // S3 previously sent existing markers first, but newly written markers last.
+                    group.rotate_right(1);
+                }
+            }
+            let keys = keys
+                .into_iter()
+                .flatten()
+                .map(|key| join_key(prefix, &key))
+                .collect();
             delete_s3(bucket, keys, result).await
         }
         Location::Local { path } => {
@@ -231,16 +241,31 @@ async fn delete_s3(
     Ok(result)
 }
 
-fn delete_local(path: &str, keys: &[String], mut result: HardDeleteResult) -> HardDeleteResult {
+fn delete_local(path: &str, groups: &[Vec<String>], mut result: HardDeleteResult) -> HardDeleteResult {
     let root = Path::new(path);
-    for key in keys {
-        match std::fs::remove_file(root.join(key)) {
+    for group in groups {
+        let Some((index, remaining)) = group.split_first() else {
+            continue;
+        };
+        match std::fs::remove_file(root.join(index)) {
             Ok(()) => result.total_keys_deleted += 1,
             Err(error) if error.kind() == ErrorKind::NotFound => result.total_keys_deleted += 1,
-            Err(_) => result.failed_keys.push(format!("file://{path}/{key}")),
+            Err(_) => {
+                result.failed_keys.extend(
+                    group.iter().map(|key| format!("file://{path}/{key}")),
+                );
+                continue;
+            }
+        }
+        for key in remaining {
+            match std::fs::remove_file(root.join(key)) {
+                Ok(()) => result.total_keys_deleted += 1,
+                Err(error) if error.kind() == ErrorKind::NotFound => result.total_keys_deleted += 1,
+                Err(_) => result.failed_keys.push(format!("file://{path}/{key}")),
+            }
         }
     }
-    for key in keys {
+    for key in groups.iter().flatten() {
         let relative = Path::new(key);
         let Some(top) = relative.components().next() else {
             continue;
@@ -264,26 +289,29 @@ fn delete_local(path: &str, keys: &[String], mut result: HardDeleteResult) -> Ha
     result
 }
 
-// Entries for one name, sorted by ascending version.
-fn plan_keys(versions: &[ListEntry], latest_live: Option<&ListEntry>) -> Vec<String> {
-    let mut keys = Vec::new();
+// Entries for one name, sorted by ascending version; latest_live is the last entry.
+fn plan_keys(versions: &[ListEntry], latest_live: Option<&ListEntry>) -> Vec<Vec<String>> {
+    let mut groups = Vec::new();
     for entry in versions {
-        if entry.is_deleted {
-            keys.push(deletion_key(&entry.name, &entry.version, &entry.id));
-            if entry.id == Uuid::nil() {
-                continue;
-            }
+        if entry.is_deleted && entry.id == Uuid::nil() {
+            groups.push(vec![deletion_key(&entry.name, &entry.version, &entry.id)]);
+            continue;
         }
+        let mut keys = Vec::new();
         keys.push(object_key(&entry.name, &entry.version, &entry.id));
         if entry.id != Uuid::nil() {
             keys.push(metadata_key(&entry.id));
             keys.push(data_key(&entry.id));
         }
+        if entry.is_deleted {
+            keys.push(deletion_key(&entry.name, &entry.version, &entry.id));
+        }
+        groups.push(keys);
     }
-    if let Some(latest) = latest_live {
+    if let (Some(latest), Some(keys)) = (latest_live, groups.last_mut()) {
         keys.push(deletion_key(&latest.name, &latest.version, &latest.id));
     }
-    keys
+    groups
 }
 
 fn join_key(prefix: &str, key: &str) -> String {
@@ -308,7 +336,7 @@ mod tests {
             id,
             is_deleted: false,
         };
-        let marker = ListEntry {
+        let deleted = ListEntry {
             is_deleted: true,
             ..live.clone()
         };
@@ -320,7 +348,6 @@ mod tests {
             (
                 "live version",
                 &live,
-                None,
                 vec![
                     object_key("item", &version, &id),
                     metadata_key(&id),
@@ -330,38 +357,50 @@ mod tests {
             (
                 "nil live version",
                 &nil,
-                None,
                 vec![object_key("item", &version, &Uuid::nil())],
             ),
-            (
-                "existing marker",
-                &marker,
-                None,
-                vec![
-                    object_key("item", &version, &id),
-                    metadata_key(&id),
-                    data_key(&id),
-                    deletion_key("item", &version, &id),
-                ],
-            ),
-            (
-                "latest live adds its own marker",
-                &live,
-                Some(&live),
-                vec![
-                    object_key("item", &version, &id),
-                    metadata_key(&id),
-                    data_key(&id),
-                    deletion_key("item", &version, &id),
-                ],
-            ),
         ];
-        for (label, entry, latest_live, expected) in rows {
-            let mut actual = plan_keys(std::slice::from_ref(entry), latest_live);
+        for (label, entry, expected) in rows {
+            let mut actual: Vec<_> = plan_keys(std::slice::from_ref(entry), None)
+                .into_iter()
+                .flatten()
+                .collect();
             let mut expected = expected;
             actual.sort_unstable();
             expected.sort_unstable();
             assert_eq!(actual, expected, "{label}");
         }
+
+        let nil_marker = ListEntry {
+            version: "LDS20260307.191029.123456Z".parse().unwrap(),
+            is_deleted: true,
+            ..nil
+        };
+        let latest = ListEntry {
+            version: "LDS20260307.191030.123456Z".parse().unwrap(),
+            id: Uuid::from_u128(43),
+            ..live
+        };
+        assert_eq!(
+            plan_keys(
+                &[deleted.clone(), nil_marker.clone(), latest.clone()],
+                Some(&latest),
+            ),
+            vec![
+                vec![
+                    object_key("item", &deleted.version, &deleted.id),
+                    metadata_key(&deleted.id),
+                    data_key(&deleted.id),
+                    deletion_key("item", &deleted.version, &deleted.id),
+                ],
+                vec![deletion_key("item", &nil_marker.version, &nil_marker.id)],
+                vec![
+                    object_key("item", &latest.version, &latest.id),
+                    metadata_key(&latest.id),
+                    data_key(&latest.id),
+                    deletion_key("item", &latest.version, &latest.id),
+                ],
+            ]
+        );
     }
 }

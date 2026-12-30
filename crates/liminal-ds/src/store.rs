@@ -18,8 +18,8 @@ use crate::json_codec;
 use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name, ListEntry,
-    ParsedObjectKey, PrefixEntry,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
+    PrefixEntry,
 };
 use crate::storage::local::LocalStorage;
 use crate::storage::s3::S3Storage;
@@ -960,10 +960,6 @@ impl LiminalDS {
             {
                 Ok(entries) => {
                     for (entry, _layer_idx) in entries {
-                        if let Err(error) = validate_item_name(&entry.name) {
-                            result.errors.push((entry.name, error));
-                            continue;
-                        }
                         targets
                             .entry((entry.name, entry.version))
                             .or_insert(entry.id);
@@ -1364,8 +1360,7 @@ impl LiminalDS {
     ///
     /// Serializes `data` to bytes, optionally compresses with the given
     /// `compression` codec, and stores with `ContentType::Json`.
-    /// `JsonCompression::None` stores uncompressed (backward-compatible
-    /// with the legacy `{"content_type":"json"}` metadata format).
+    /// `JsonCompression::None` stores uncompressed.
     /// Accepts bare item names or absolute `lds://` URIs.
     #[instrument(level = "debug", skip(self, data, user_metadata), fields(name))]
     pub async fn put_json(

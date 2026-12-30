@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::{
-    get_lineage, BatchDeleteSpec, ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError,
+    get_lineage, ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError,
     PrefixEntry,
 };
 use serde_json::json;
@@ -227,30 +227,6 @@ async fn upper_deletion_wins_with_an_intervening_lower_key() {
         entries.iter().map(|(entry, _)| entry.name.as_str()).collect::<Vec<_>>(),
         vec!["a-"]
     );
-}
-
-#[tokio::test]
-async fn prefix_deletion_rejects_invalid_legacy_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
-    let meta = store
-        .put("a/good", Bytes::from_static(b"data"), binary_type(), json!({}))
-        .await
-        .unwrap();
-    let key = liminal_ds::object_key::object_key("a/.", &meta.version, &meta.id);
-    std::fs::write(dir.path().join(key), b"").unwrap();
-
-    let result = store.batch_delete(&BatchDeleteSpec {
-        prefixes: vec!["a/"],
-        ..Default::default()
-    }).await;
-    assert_eq!(result.deleted, vec!["a/good"]);
-    assert_eq!(result.errors.len(), 1);
-    assert!(matches!(&result.errors[0], (name, LiminalDsError::InvalidItemName { .. }) if name == "a/."));
-    let entries = store.list(None, false).try_collect::<Vec<_>>().await.unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0.name, "a/.");
-    assert!(!entries[0].0.is_deleted);
 }
 
 #[tokio::test]
