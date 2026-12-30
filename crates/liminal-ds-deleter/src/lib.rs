@@ -49,7 +49,7 @@ pub enum HardDeleteError {
     DeleteObjects(String),
 }
 
-/// Hard-delete all versions matching a prefix, item name or absolute `lds://` URI.
+/// Hard-delete all versions matching a prefix, item name or absolute `lds://s3:{bucket}/{path}` URI.
 ///
 /// Version-pinned URIs and stores without exactly one S3 layer are rejected before
 /// listing. A dry run plans the same keys but makes no changes. Per-item logical

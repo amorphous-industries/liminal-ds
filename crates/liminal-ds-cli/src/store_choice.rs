@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-use liminal_ds::{Layer, LdsUri, LiminalDS, Location};
+use liminal_ds::{Layer, LdsUri, LiminalDS};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -111,10 +111,8 @@ fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Result<Op
         if !seen.insert(root) {
             continue;
         }
-        if let Location::S3 { bucket, prefix } = layer.location() {
-            if Some(bucket.as_str()) == uri.bucket.as_deref() && prefix == &uri.name {
-                return Ok(Some(root.clone()));
-            }
+        if uri.names_root(&layer) {
+            return Ok(Some(root.clone()));
         }
         if let Some((length, _)) = uri.resolve_best(&[layer]) {
             if best
@@ -132,6 +130,26 @@ fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Result<Op
 mod tests {
     use super::*;
 
+    #[test]
+    fn root_matching() {
+        let config = vec![
+            "s3://bucket/project".to_string(),
+            "file:///data".to_string(),
+            "file:///data/store".to_string(),
+        ];
+        for (uri, expected) in [
+            ("lds://s3:bucket/project", "s3://bucket/project"),
+            ("lds://file:/data/store", "file:///data/store"),
+            ("lds://file:/data/store/a/b", "file:///data/store"),
+        ] {
+            let uri = LdsUri::parse(uri).unwrap();
+            assert_eq!(
+                matching_root(&uri, &config, &[]).unwrap().as_deref(),
+                Some(expected),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn store_selection() {
         let mut choice = StoreChoice::new(vec![
@@ -144,12 +162,12 @@ mod tests {
         ]);
         for (name, expected) in [
             (
-                "lds://bucket/project/deep/item",
+                "lds://s3:bucket/project/deep/item",
                 vec!["s3://bucket/project/deep"],
             ),
-            ("lds://bucket/elsewhere/item", vec!["s3://bucket"]),
+            ("lds://s3:bucket/elsewhere/item", vec!["s3://bucket"]),
             (
-                "lds://other/item",
+                "lds://s3:other/item",
                 vec!["s3://bucket/project/deep", "s3://extra"],
             ),
             ("item", vec!["s3://bucket/project/deep", "s3://extra"]),

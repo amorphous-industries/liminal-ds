@@ -84,8 +84,10 @@ class PrefixEntryDict(TypedDict):
 class LdsUri:
     """A parsed liminal_ds URI identifying an item (optionally at a specific version).
 
-    Supports both absolute (``lds://{bucket}/{prefix}/{name}?version=...``)
-    and relative (``{name}?version=...``) forms.
+    Supports absolute S3 (``lds://s3:{bucket}/{prefix}/{name}?version=...``),
+    File (``lds://file:/{path}/{name}?version=...``) and relative
+    (``{name}?version=...``) forms. A File URI embeds an absolute machine path
+    and resolves only where that path holds the store.
 
     Examples::
 
@@ -101,7 +103,7 @@ class LdsUri:
             "s3://my-bucket/prefix", "features/extraction", "LDS20260308.143022.518734Z"
         )
         str(uri)
-        # "lds://my-bucket/prefix/features/extraction?version=LDS20260308.143022.518734Z"
+        # "lds://s3:my-bucket/prefix/features/extraction?version=LDS20260308.143022.518734Z"
     """
 
     @staticmethod
@@ -120,13 +122,13 @@ class LdsUri:
         ...
 
     @staticmethod
-    def absolute(s3_root: str, name: str, version: str) -> LdsUri:
-        """Create an absolute URI from an S3 root URL, item name, and version."""
+    def absolute(root: str, name: str, version: str) -> LdsUri:
+        """Create an absolute URI from a store root URL, item name, and version."""
         ...
 
     @staticmethod
-    def absolute_unversioned(s3_root: str, name: str) -> LdsUri:
-        """Create an absolute URI referring to the latest version (no version pinned)."""
+    def absolute_unversioned(root: str, name: str) -> LdsUri:
+        """Create an absolute URI from a store root, referring to the latest version."""
         ...
 
     @property
@@ -141,14 +143,14 @@ class LdsUri:
 
     @property
     def bucket(self) -> str | None:
-        """S3 bucket, or ``None`` for relative URIs."""
+        """S3 bucket, or ``None`` for relative and File URIs."""
         ...
 
     @property
     def prefix(self) -> str | None:
-        """S3 key prefix, or ``None`` for relative URIs, bucket-only URIs, or
-        absolute URIs constructed via :meth:`parse` (where the prefix/name
-        boundary is ambiguous until the URI is resolved against a store)."""
+        """S3 key prefix or File store root path without its leading ``/``.
+        ``None`` for relative URIs and absolute URIs constructed via :meth:`parse`
+        (where the prefix/name boundary is ambiguous until resolution)."""
         ...
 
     @property
@@ -158,7 +160,7 @@ class LdsUri:
 
     @property
     def is_absolute(self) -> bool:
-        """``True`` if this is an absolute URI (has a bucket)."""
+        """``True`` if this is an absolute URI (names a backend)."""
         ...
 
     def __str__(self) -> str: ...

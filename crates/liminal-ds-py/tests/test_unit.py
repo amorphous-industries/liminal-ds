@@ -37,7 +37,7 @@ class TestLdsUri:
 
     def test_parse_absolute_versioned(self):
         uri = LdsUri.parse(
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+            "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
         )
         assert uri.is_absolute is True
         assert uri.is_versioned is True
@@ -56,30 +56,41 @@ class TestLdsUri:
         assert str(uri) == "features/extraction"
         assert uri.is_versioned is False
 
-    def test_absolute_constructor(self):
+    @pytest.mark.parametrize(
+        ("root", "uri_root", "bucket", "prefix"),
+        [
+            ("s3://my-bucket/relatrix", "lds://s3:my-bucket/relatrix", "my-bucket", "relatrix"),
+            ("file:///data/store", "lds://file:/data/store", None, "data/store"),
+        ],
+    )
+    def test_absolute_constructor(self, root, uri_root, bucket, prefix):
         uri = LdsUri.absolute(
-            "s3://my-bucket/relatrix",
-            "features/extraction",
-            "LDS20260308.143022.518734Z",
+            root=root,
+            name="features/extraction",
+            version="LDS20260308.143022.518734Z",
         )
-        assert (
-            str(uri)
-            == "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-        )
+        assert str(uri) == f"{uri_root}/features/extraction?version=LDS20260308.143022.518734Z"
         assert uri.is_absolute is True
-        assert uri.bucket == "my-bucket"
-        assert uri.prefix == "relatrix"
+        assert uri.bucket == bucket
+        assert uri.prefix == prefix
 
-    def test_absolute_unversioned_constructor(self):
-        uri = LdsUri.absolute_unversioned("s3://my-bucket/relatrix", "features/extraction")
-        assert str(uri) == "lds://my-bucket/relatrix/features/extraction"
+    @pytest.mark.parametrize(
+        ("root", "expected"),
+        [
+            ("s3://my-bucket/relatrix", "lds://s3:my-bucket/relatrix/features/extraction"),
+            ("file:///data/store", "lds://file:/data/store/features/extraction"),
+        ],
+    )
+    def test_absolute_unversioned_constructor(self, root, expected):
+        uri = LdsUri.absolute_unversioned(root=root, name="features/extraction")
+        assert str(uri) == expected
         assert uri.is_versioned is False
 
-    def test_absolute_invalid_s3_root_raises(self):
+    def test_absolute_invalid_root_raises(self):
         with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
             LdsUri.absolute("not-s3://foo", "name", "LDS20260308.143022.518734Z")
 
-    def test_absolute_unversioned_invalid_s3_root_raises(self):
+    def test_absolute_unversioned_invalid_root_raises(self):
         with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
             LdsUri.absolute_unversioned("not-s3://foo", "name")
 
@@ -240,17 +251,17 @@ class TestLayers:
 class TestParentsFrom:
     def test_extracts_uris(self):
         meta1 = {
-            "uri": "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z",
+            "uri": "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z",
             "name": "item1",
         }
         meta2 = {
-            "uri": "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+            "uri": "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z",
             "name": "item2",
         }
         result = parents_from(meta1, meta2)
         assert result == [
-            "lds://bucket/prefix/item1?version=LDS20260308.140000.000000Z",
-            "lds://bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+            "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z",
+            "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z",
         ]
 
     def test_empty_input(self):
@@ -282,17 +293,24 @@ class TestResolveUri:
         assert name == "features/extraction"
         assert version == self.VERSION
 
-    def test_absolute_strips_prefix(self):
+    @pytest.mark.parametrize(
+        ("uri_root", "root"),
+        [
+            ("lds://s3:my-bucket/prefix", "s3://my-bucket/prefix"),
+            ("lds://file:/data/store", "file:///data/store"),
+        ],
+    )
+    def test_absolute_strips_prefix(self, uri_root, root):
         name, version = _resolve_uri(
-            f"lds://my-bucket/prefix/features/extraction?version={self.VERSION}",
-            ["s3://my-bucket/prefix"],
+            f"{uri_root}/features/extraction?version={self.VERSION}",
+            [root],
         )
         assert name == "features/extraction"
         assert version == self.VERSION
 
     def test_absolute_no_prefix(self):
         name, version = _resolve_uri(
-            f"lds://my-bucket/features/extraction?version={self.VERSION}",
+            f"lds://s3:my-bucket/features/extraction?version={self.VERSION}",
             ["s3://my-bucket"],
         )
         assert name == "features/extraction"
@@ -301,7 +319,7 @@ class TestResolveUri:
     def test_unmatched_layer_raises(self):
         with pytest.raises(KeyError):
             _resolve_uri(
-                f"lds://other-bucket/prefix/features/extraction?version={self.VERSION}",
+                f"lds://s3:other-bucket/prefix/features/extraction?version={self.VERSION}",
                 ["s3://my-bucket/prefix"],
             )
 

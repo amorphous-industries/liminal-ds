@@ -10,6 +10,7 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
   - [`metadata/` prefix](#metadata-prefix)
   - [`data/` prefix](#data-prefix)
 
+- [LDS URIs](#lds-uris)
 - [LDS Timestamp Format](#lds-timestamp-format)
 - [Metadata Document Format](#metadata-document-format)
 - [Layering](#layering)
@@ -97,6 +98,33 @@ The UUID's uniform distribution across the key space ensures objects are evenly 
 ```
 data/550e8400e29b41d4a716446655440000
 ```
+
+---
+
+## LDS URIs
+
+An LDS URI identifies an item, optionally pinned to a version. Every absolute
+URI includes a storage backend tag:
+
+| Form | Example |
+| --- | --- |
+| Absolute S3, versioned | `lds://s3:mybucket/myapp/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute S3, latest | `lds://s3:mybucket/myapp/store/a/b` |
+| Absolute file, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute file, latest | `lds://file:/data/store/a/b` |
+| Relative, versioned | `a/b?version=LDS20260308.143022.518734Z` |
+| Relative, latest | `a/b` |
+
+For S3, the path combines the store's key prefix with the item name. For a
+`File` URI, the store's absolute root path without its leading `/` plays the
+same prefix role. Parsing alone cannot identify the prefix/name boundary;
+resolving against a layer separates them, choosing the longest matching root.
+A `File` URI embeds an absolute machine path, so it resolves only where that
+path holds the store. Local roots and URIs can be parsed and resolved, but
+`LiminalDS` has no local storage backend yet.
+
+Paths are literal: there is no percent-encoding, escaping or decoding. A `?`
+starts the query for both backends. Omit `version` to refer to the latest item.
 
 ---
 
@@ -277,7 +305,7 @@ let result = store.batch_delete(&BatchDeleteSpec {
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
-let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
+let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
 
 ### Python
@@ -342,13 +370,13 @@ async def main():
     async for version in store.get_history("config/settings", fetch_metadata=True):
         print(version["version"], version["written_at"])
 
-    meta = await store.get_metadata("lds://mybucket/myapp/store/config/settings")
+    meta = await store.get_metadata("lds://s3:mybucket/myapp/store/config/settings")
 
     # Batch operations — returns a list of (result) or Exception per slot, in input order.
-    results = await store.batch_get(["lds://mybucket/myapp/store/item1", "lds://mybucket/myapp/store/item2"])
+    results = await store.batch_get(["lds://s3:mybucket/myapp/store/item1", "lds://s3:mybucket/myapp/store/item2"])
     results = await store.batch_get_feather(["embeddings/v1"])
     results = await store.batch_get_raw(["item1", "item2"])
-    results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
+    results = await store.batch_get_metadata(["lds://s3:mybucket/myapp/store/item1"])
 
     await store.delete("sensors/temperature/station42")                   # delete latest version
     # Assuming `v1` is a version string/datetime from a prior `put()` call:
@@ -360,7 +388,7 @@ async def main():
     lineage = await get_lineage([store], "item")
 
     # All methods accept lds:// URIs in addition to bare item names.
-    meta = await store.put_json("lds://mybucket/myapp/store/config/settings", {"key": "value"})
+    meta = await store.put_json("lds://s3:mybucket/myapp/store/config/settings", {"key": "value"})
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")

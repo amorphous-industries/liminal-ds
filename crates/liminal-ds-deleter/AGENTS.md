@@ -8,7 +8,7 @@ repository-wide workflow.
 
 Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteResult`,
 `ItemDeleteDetail` and `HardDeleteError`. It accepts a prefix, item name or
-unversioned absolute `lds://` URI for a single-layer store. A dry run plans
+unversioned absolute `lds://s3:{bucket}/{path}` URI for a single-layer store. A dry run plans
 what would be removed without mutating anything. Partial failures are
 reported in the result, including `failed_keys`.
 

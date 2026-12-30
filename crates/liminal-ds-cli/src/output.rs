@@ -956,17 +956,17 @@ mod tests {
         .unwrap();
         let record = metadata(
             &meta,
-            Some("lds://bucket/example?version=LDS20260415.232034.000000Z".into()),
+            Some("lds://s3:bucket/example?version=LDS20260415.232034.000000Z".into()),
         );
         let json_expected = concat!(
             "{\n  \"metadata_version\": 1,\n  \"id\": \"00000000-0000-0000-0000-000000000000\",\n",
             "  \"name\": \"example\",\n  \"version\": \"LDS20260415.232034.000000Z\",\n  \"size\": 12,\n",
             "  \"content_type\": {\n    \"type\": \"json\",\n    \"compression\": \"none\"\n  },\n",
             "  \"written_at\": \"2026-04-15T23:20:34+00:00\",\n  \"user_metadata\": {\n    \"a\": 0,\n    \"label\": \"\\u00e9\\ud83d\\ude00\",\n    \"z\": [\n      {\n        \"a\": 2,\n        \"z\": 1\n      }\n    ]\n  },\n",
-            "  \"is_deleted\": false,\n  \"uri\": \"lds://bucket/example?version=LDS20260415.232034.000000Z\"\n}"
+            "  \"is_deleted\": false,\n  \"uri\": \"lds://s3:bucket/example?version=LDS20260415.232034.000000Z\"\n}"
         );
         let metadata_expected = concat!(
-            "name: example\nversion: LDS20260415.232034.000000Z\nuri: lds://bucket/example?version=LDS20260415.232034.000000Z\n",
+            "name: example\nversion: LDS20260415.232034.000000Z\nuri: lds://s3:bucket/example?version=LDS20260415.232034.000000Z\n",
             "id: 00000000-0000-0000-0000-000000000000\nsize: 12\ncontent_type: {\"type\": \"json\", \"compression\": \"none\"}\n",
             "written_at: 2026-04-15T23:20:34+00:00\nuser_metadata: {\"a\": 0, \"label\": \"\\u00e9\\ud83d\\ude00\", \"z\": [{\"a\": 2, \"z\": 1}]}\nis_deleted: False"
         );
