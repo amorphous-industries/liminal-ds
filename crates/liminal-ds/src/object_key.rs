@@ -3,15 +3,26 @@ use uuid::Uuid;
 use crate::error::LiminalDsError;
 use crate::timestamp::LdsTimestamp;
 
-/// Validates that an item name does not contain `.LDS` (the separator between
-/// name and version in S3 object keys). Dots are otherwise allowed.
+/// Validates that an item name is nonempty, contains neither `.LDS` (the
+/// separator between name and version in object keys) nor NUL, and has no
+/// empty, `.` or `..` slash-separated segments. Dots within segments and
+/// leading dots (e.g. `.hidden`) are otherwise allowed.
 pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
-    if name.contains(".LDS") {
-        return Err(LiminalDsError::InvalidItemName {
-            name: name.to_string(),
-        });
-    }
-    Ok(())
+    let reason = if name.contains(".LDS") {
+        "item names must not contain '.LDS'"
+    } else if name.is_empty() {
+        "item names must not be empty"
+    } else if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) {
+        "item names must not contain empty, '.' or '..' slash-separated segments"
+    } else if name.contains('\0') {
+        "item names must not contain NUL characters"
+    } else {
+        return Ok(());
+    };
+    Err(LiminalDsError::InvalidItemName {
+        name: name.to_string(),
+        reason: reason.to_string(),
+    })
 }
 
 /// Returns the S3 key prefix for listing all versions of an item.
@@ -212,31 +223,36 @@ mod tests {
     }
 
     #[test]
-    fn validate_valid_name() {
-        assert!(validate_item_name("valid/name").is_ok());
-    }
-
-    #[test]
-    fn validate_name_with_dot_ok() {
-        assert!(validate_item_name("config.json").is_ok());
-        assert!(validate_item_name("a.b.c").is_ok());
-    }
-
-    #[test]
-    fn validate_name_with_lds_marker_errors() {
-        let result = validate_item_name("foo.LDS.bar");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            crate::error::LiminalDsError::InvalidItemName { name } => {
-                assert_eq!(name, "foo.LDS.bar");
+    fn validate_item_names() {
+        let cases = [
+            ("", false),
+            ("/a", false),
+            ("a/", false),
+            ("a//b", false),
+            ("./a", false),
+            ("a/./b", false),
+            ("a/..", false),
+            ("../a", false),
+            ("a\0b", false),
+            ("foo.LDS.bar", false),
+            ("a", true),
+            ("a/b/c", true),
+            ("config.json", true),
+            ("a.b.c", true),
+            ("a..b", true),
+            (".hidden/x", true),
+        ];
+        for (name, valid) in cases {
+            match validate_item_name(name) {
+                Ok(()) => assert!(valid, "expected rejection for {name:?}"),
+                Err(LiminalDsError::InvalidItemName { name: rejected, reason }) => {
+                    assert!(!valid, "unexpected rejection for {name:?}: {reason}");
+                    assert_eq!(rejected, name);
+                    assert!(!reason.is_empty());
+                }
+                Err(other) => panic!("expected InvalidItemName for {name:?}, got: {other:?}"),
             }
-            other => panic!("expected InvalidItemName, got: {other:?}"),
         }
-    }
-
-    #[test]
-    fn validate_empty_name_ok() {
-        assert!(validate_item_name("").is_ok());
     }
 
     #[test]
