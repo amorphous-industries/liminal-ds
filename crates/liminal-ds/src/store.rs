@@ -9,6 +9,10 @@ use async_stream::try_stream;
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
+use liminal_ds_local_backend::LocalStorage;
+#[cfg(feature = "s3")]
+use liminal_ds_s3_backend::S3Storage;
+use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
@@ -21,9 +25,6 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
     PrefixEntry,
 };
-use crate::storage::local::LocalStorage;
-use crate::storage::s3::S3Storage;
-use crate::storage::{Storage, StorageEntry, StorageError};
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{
     reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri,
@@ -163,17 +164,32 @@ impl LiminalDS {
     /// from the environment only when S3 roots are present, with a shared client.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let layers: Vec<_> = layers.iter().map(|root| Layer::parse(root)).collect::<Result<_, _>>()?;
+        let layers = layers.into_iter().map(|root| -> Result<_, LiminalDsError> {
+            let layer = Layer::parse(&root)?;
+            #[cfg(not(feature = "s3"))]
+            if matches!(layer.location(), Location::S3 { .. }) {
+                return Err(LiminalDsError::InvalidRoot {
+                    root,
+                    reason: "this build does not include the S3 backend".to_string(),
+                });
+            }
+            Ok(layer)
+        }).collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "s3")]
         let roots: Vec<_> = layers.iter().filter_map(|layer| match layer.location() {
             Location::S3 { bucket, prefix } => Some((bucket.as_str(), prefix.as_str())),
             Location::Local { .. } => None,
         }).collect();
+        #[cfg(feature = "s3")]
         let mut s3_storages = if roots.is_empty() {
             Vec::new()
         } else {
             S3Storage::new(&roots).await
         }.into_iter();
         let storages = layers.iter().map(|layer| match layer.location() {
+            #[cfg(not(feature = "s3"))]
+            Location::S3 { .. } => unreachable!("S3 roots rejected before building backends"),
+            #[cfg(feature = "s3")]
             Location::S3 { .. } => Arc::new(
                 s3_storages.next().expect("S3 storage for each S3 root")
             ) as Arc<dyn Storage>,
@@ -2010,11 +2026,36 @@ pub async fn get_lineage(
 mod tests {
     use super::*;
 
+    use futures_util::{future::BoxFuture, stream::BoxStream};
+
+    struct StubStorage;
+
+    impl Storage for StubStorage {
+        fn put<'a>(&'a self, _key: &'a str, _data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn list<'a>(&'a self, _prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn list_delimited<'a>(
+            &'a self,
+            _prefix: &'a str,
+        ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+    }
+
     /// Build a store for unit tests that don't perform storage I/O.
     fn store(roots: Vec<String>) -> LiminalDS {
         let layers: Vec<_> = roots.into_iter().map(|root| Layer::parse(&root).unwrap()).collect();
         let storages = layers.iter()
-            .map(|layer| Arc::new(S3Storage::for_test(layer)) as Arc<dyn Storage>)
+            .map(|_| Arc::new(StubStorage) as Arc<dyn Storage>)
             .collect();
         LiminalDS::from_storages(layers, storages)
     }

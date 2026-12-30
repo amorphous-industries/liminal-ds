@@ -6,9 +6,9 @@ use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream};
 use uuid::Uuid;
 
-use super::{Storage, StorageEntry, StorageError};
+use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 
-pub(crate) struct LocalStorage {
+pub struct LocalStorage {
     root: PathBuf,
 }
 
@@ -28,7 +28,7 @@ fn sync_directory(path: &Path) -> Result<(), StorageError> {
 }
 
 impl LocalStorage {
-    pub(crate) fn new(path: &str) -> Self {
+    pub fn new(path: &str) -> Self {
         Self {
             root: PathBuf::from(path),
         }
@@ -164,6 +164,45 @@ impl Storage for LocalStorage {
                 yield entry;
             }
         })
+    }
+}
+
+/// Physically remove a root-relative file. An already missing file is success.
+#[cfg(feature = "hard-delete")]
+pub fn remove_file(root: &str, key: &str) -> Result<(), StorageError> {
+    let storage = LocalStorage::new(root);
+    let path = storage.key_path(key)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&path, error)),
+    }
+}
+
+/// Best-effort pruning of empty parents, preserving each key's first segment.
+///
+/// Invalid keys are skipped. Missing directories are skipped; any other removal
+/// error stops ascent for that key.
+#[cfg(feature = "hard-delete")]
+pub fn prune_empty_directories<'a>(root: &str, keys: impl IntoIterator<Item = &'a str>) {
+    let storage = LocalStorage::new(root);
+    for key in keys {
+        let Ok(path) = storage.key_path(key) else {
+            continue;
+        };
+        let boundary = storage.root.join(key.split('/').next().expect("validated key"));
+        let mut parent = path.parent();
+        while let Some(directory) = parent {
+            if directory == boundary || directory == storage.root {
+                break;
+            }
+            match std::fs::remove_dir(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => break,
+            }
+            parent = directory.parent();
+        }
     }
 }
 

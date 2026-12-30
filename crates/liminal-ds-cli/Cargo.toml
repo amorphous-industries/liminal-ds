@@ -7,9 +7,13 @@ edition = "2021"
 name = "lds"
 path = "src/main.rs"
 
+[features]
+default = ["s3"]
+s3 = ["liminal-ds/s3", "liminal-ds-deleter/s3"]
+
 [dependencies]
-liminal-ds = { path = "../liminal-ds" }
-liminal-ds-deleter = { path = "../liminal-ds-deleter" }
+liminal-ds = { path = "../liminal-ds", default-features = false }
+liminal-ds-deleter = { path = "../liminal-ds-deleter", default-features = false }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

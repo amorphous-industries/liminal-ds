@@ -6,10 +6,14 @@ edition = "2021"
 [lib]
 name = "liminal_ds_deleter"
 
+[features]
+default = ["s3"]
+s3 = ["liminal-ds/s3", "dep:liminal-ds-s3-backend"]
+
 [dependencies]
-liminal-ds = { path = "../liminal-ds" }
-aws-config = "1"
-aws-sdk-s3 = "1"
+liminal-ds = { path = "../liminal-ds", default-features = false }
+liminal-ds-s3-backend = { path = "../liminal-ds-s3-backend", optional = true, features = ["hard-delete"] }
+liminal-ds-local-backend = { path = "../liminal-ds-local-backend", features = ["hard-delete"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 thiserror = "1"

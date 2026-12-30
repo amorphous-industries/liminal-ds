@@ -1909,11 +1909,12 @@ version = "0.0.0"
 dependencies = [
  "arrow",
  "async-stream",
- "aws-config",
- "aws-sdk-s3",
  "bytes",
  "chrono",
  "futures-util",
+ "liminal-ds-local-backend",
+ "liminal-ds-s3-backend",
+ "liminal-ds-storage",
  "lz4_flex",
  "serde",
  "serde_json",
@@ -1922,7 +1923,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zstd",
 ]
@@ -1948,14 +1948,27 @@ dependencies = [
 name = "liminal-ds-deleter"
 version = "0.0.0"
 dependencies = [
- "aws-config",
- "aws-sdk-s3",
  "bytes",
  "futures-util",
  "liminal-ds",
+ "liminal-ds-local-backend",
+ "liminal-ds-s3-backend",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "liminal-ds-local-backend"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "futures-util",
+ "liminal-ds-storage",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -1976,6 +1989,46 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "liminal-ds-s3-backend"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "aws-config",
+ "aws-sdk-s3",
+ "bytes",
+ "futures-util",
+ "liminal-ds-storage",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "liminal-ds-s3-integration"
+version = "0.0.0"
+dependencies = [
+ "arrow",
+ "aws-config",
+ "aws-sdk-s3",
+ "bytes",
+ "futures-util",
+ "liminal-ds",
+ "liminal-ds-deleter",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "liminal-ds-storage"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "thiserror",
 ]
 
 [[package]]

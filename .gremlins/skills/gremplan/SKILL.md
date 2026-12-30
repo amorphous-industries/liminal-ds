@@ -60,13 +60,14 @@ Seams to look for in this project (confirm each against the code before citing i
 
 | Seam | What must stay behind it |
 |---|---|
-| `LiminalDS` (`store`) | The S3 client, layer merging and the write order (data → metadata → objects key as the commit point). The bindings, CLI and deleter use its API and never write store objects themselves. |
+| `LiminalDS` (`store`) | Backend choice per layer, layer merging and the write order (data → metadata → objects key as the commit point). The bindings, CLI and deleter use its API and never write store objects themselves. |
 | `object_key` | The `objects/` key format, name/version splitting and deletion markers. No other module formats or parses keys. |
 | `LdsTimestamp`, `LdsUri` | Version strings and `lds://` URIs. Callers pass these types, not strings they parse themselves. |
 | `metadata`, `feather`, `json_codec` | The metadata document and payload encodings. The store asks them to encode and decode; it doesn't know the formats. |
 | `liminal-ds-py` bindings | Conversion between Python and Rust, asyncio and error mapping only. No store logic, and the `.pyi` stubs match the bindings. |
 | `liminal_ds` Python API | Python callers use only the public Python API (`_liminal_ds.pyi`), not the extension's internals. |
-| `liminal_ds_deleter` Rust crate | The hard-delete crate is the only code besides `liminal-ds` that reaches S3, and only to physically remove objects. |
+| `liminal_ds_deleter` Rust crate | Decides what to physically remove and calls the backend crates' `hard-delete` functions. It never reaches S3 or the filesystem itself. |
+| Backend crates | Own the AWS SDK and the filesystem layout. Their `hard-delete` feature is turned on only by the deleter. |
 
 ### Design rules
 
