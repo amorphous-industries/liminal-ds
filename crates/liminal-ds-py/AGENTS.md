@@ -51,9 +51,9 @@ and the async iterators returned by listing/history and batch deletion.
   explicitly; deleting "the latest" or a whole name is not supported. Use
   `delete_by_id(id)` deletes one version by its hex UUID string. Use
   `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
-  for batches: explicit `(name, version)` or `(name, version, id)` tuples, all
-  live versions by name, or live items by prefix. Returns an async iterator of
-  per-item outcome dicts with `name`, `version` (timestamp string or `None`),
+  for batches: explicit `(name, version)` pairs (looked up to resolve the
+  winning UUID), all live versions by name, or live items by prefix. Returns an
+  async iterator of per-item outcome dicts with `name`, `version` (timestamp string or `None`),
   and `error` (message or `None` on success). Outcomes stream as writes finish,
   in any order, with memory bounded by concurrency (default 16); duplicate
   targets each produce an outcome.

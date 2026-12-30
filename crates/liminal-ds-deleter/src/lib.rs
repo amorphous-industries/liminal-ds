@@ -11,7 +11,6 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use liminal_ds::object_key::{data_key, deletion_key, metadata_key, object_key};
 use liminal_ds::{BatchDeleteSpec, LdsUri, LiminalDS, ListEntry, Location};
 use thiserror::Error;
-use uuid::Uuid;
 
 const BATCH_SIZE: usize = 250;
 
@@ -206,12 +205,6 @@ fn plan_keys(entry: &ListEntry) -> KeyPlan {
         };
     }
     let marker = deletion_key(&entry.name, &entry.version, &entry.id);
-    if entry.id == Uuid::nil() {
-        return KeyPlan {
-            index: None,
-            remaining: vec![marker],
-        };
-    }
     KeyPlan {
         index: Some(object_key(&entry.name, &entry.version, &entry.id)),
         remaining: vec![marker, metadata_key(&entry.id), data_key(&entry.id)],
@@ -329,6 +322,7 @@ fn key_remover(location: &Location) -> KeyRemover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn key_planning() {
@@ -351,15 +345,6 @@ mod tests {
             ]
         );
 
-        entry.id = Uuid::nil();
-        let plan = plan_keys(&entry);
-        assert_eq!(plan.index, None);
-        assert_eq!(
-            plan.remaining,
-            vec![deletion_key("item", &version, &Uuid::nil())]
-        );
-
-        entry.id = id;
         entry.is_deleted = false;
         let plan = plan_keys(&entry);
         assert_eq!(plan.index, None);

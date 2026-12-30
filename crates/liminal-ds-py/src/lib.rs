@@ -1750,9 +1750,8 @@ impl PyLiminalDS {
 
     /// Logically delete multiple items by keyword arguments.
     ///
-    /// - **versions** — each ``(name, version)`` or ``(name, version, id)``
-    ///   tuple is targeted directly. When the *id* (hex UUID) is provided,
-    ///   the deletion marker is written without a lookup.
+    /// - **versions** — each ``(name, version)`` pair is looked up to resolve
+    ///   the version's winning UUID before writing its deletion marker.
     ///   Multiple versions of the same item are supported.
     /// - **all_versions** — every live (non-deleted) version of each name
     ///   is enumerated and deleted.
@@ -1785,13 +1784,13 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
-        let versioned_ts: Vec<(String, LdsTimestamp, Option<Uuid>)> = versions
+        let versioned_ts: Vec<(String, LdsTimestamp)> = versions
             .into_iter()
             .map(|tup| {
                 let len = tup.len();
-                if len < 2 || len > 3 {
+                if len != 2 {
                     return Err(PyValueError::new_err(format!(
-                        "versions entries must be (name, version) or (name, version, id); got {len}-tuple"
+                        "versions entries must be (name, version); got {len}-tuple"
                     )));
                 }
                 let name: String = tup.get_item(0)?.extract()?;
@@ -1799,28 +1798,15 @@ impl PyLiminalDS {
                 let ts = version_str
                     .parse::<LdsTimestamp>()
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                let id = if len == 3 {
-                    let id_obj = tup.get_item(2)?;
-                    if id_obj.is_none() {
-                        None
-                    } else {
-                        let id_str: String = id_obj.extract()?;
-                        let uuid = Uuid::parse_str(&id_str)
-                            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
-                        Some(uuid)
-                    }
-                } else {
-                    None
-                };
-                Ok((name, ts, id))
+                Ok((name, ts))
             })
             .collect::<PyResult<Vec<_>>>()?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            let versioned_refs: Vec<(&str, &LdsTimestamp, Option<Uuid>)> = versioned_ts
+            let versioned_refs: Vec<(&str, &LdsTimestamp)> = versioned_ts
                 .iter()
-                .map(|(n, ts, id)| (n.as_str(), ts, *id))
+                .map(|(n, ts)| (n.as_str(), ts))
                 .collect();
             let all_version_refs: Vec<&str> = all_versions.iter().map(|s| s.as_str()).collect();
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();

@@ -23,7 +23,7 @@ use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
-    ParsedObjectKey, PrefixEntry,
+    validate_item_name, ParsedObjectKey, PrefixEntry,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{
@@ -63,12 +63,10 @@ pub struct LineageNode {
 /// An empty spec is a no-op.
 #[derive(Debug, Default)]
 pub struct BatchDeleteSpec<'a> {
-    /// Explicit `(name, version, id)` tuples — each version is targeted
-    /// directly, with no latest-version scan. Multiple versions of the same
-    /// item are supported. When the `id` is provided, the deletion marker is
-    /// written immediately (no S3 LIST call); when `None`, the id is resolved
-    /// via a LIST on the `objects/` prefix for that version.
-    pub versions: Vec<(&'a str, &'a LdsTimestamp, Option<Uuid>)>,
+    /// Explicit `(name, version)` pairs — each version's merged winner is
+    /// looked up to resolve its UUID, with no latest-version scan. Multiple
+    /// versions of the same item are supported.
+    pub versions: Vec<(&'a str, &'a LdsTimestamp)>,
     /// Item names for which *every* live (non-deleted) version is deleted.
     /// Internally enumerates versions via [`LiminalDS::get_history`].
     pub all_versions: Vec<&'a str>,
@@ -922,11 +920,11 @@ impl LiminalDS {
         // A source yields either a target (with an optional known UUID) or an
         // expansion failure. Only the bounded write buffer retains targets.
         let targets = async_stream::stream! {
-            for (raw, version, id) in spec.versions {
+            for (raw, version) in spec.versions {
                 let target = self.write_target()
                     .and_then(|(_, layer)| validate_write_target(raw, layer));
                 match target {
-                    Ok(name) => yield Ok((name, version.clone(), id)),
+                    Ok(name) => yield Ok((name, version.clone(), None)),
                     Err(error) => yield Err(DeleteOutcome {
                         name: raw.to_string(), version: None, result: Err(error),
                     }),
@@ -1485,6 +1483,13 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
                 reason: e.to_string(),
             })?;
 
+        if !parsed.is_absolute() {
+            validate_item_name(&parsed.name).map_err(|e| LiminalDsError::InvalidParentUri {
+                uri: uri_str.to_string(),
+                reason: e.to_string(),
+            })?;
+        }
+
         if !parsed.is_versioned() {
             return Err(LiminalDsError::InvalidParentUri {
                 uri: uri_str.to_string(),
@@ -1705,9 +1710,13 @@ pub async fn get_lineage(
     // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
     // so cycles in metadata (A→B→A) terminate without infinite loops.
     //
-    // Scope aliases to the referring store: identical relative URIs in
-    // different stores name different parents.
-    let mut aliases: HashMap<(usize, String), String> = HashMap::new();
+    // Absolute URIs have the same meaning across stores; relative URIs
+    // identify parents only within the referring store.
+    type AliasKey = (Option<usize>, String);
+    let alias_key = |origin: usize, text: &str, parsed: &LdsUri| -> AliasKey {
+        ((!parsed.is_absolute()).then_some(origin), text.to_owned())
+    };
+    let mut aliases: HashMap<AliasKey, String> = HashMap::new();
     let mut frontier: Vec<(usize, String)> = parents.into_iter()
         .map(|uri| (store_idx, uri)).collect();
     let mut current_depth: usize = 0;
@@ -1720,15 +1729,18 @@ pub async fn get_lineage(
         }
 
         // Resolve all unvisited parent URIs, grouped by store.
-        let mut name_by_store: HashMap<usize, Vec<((usize, String), String, Option<LdsTimestamp>)>> =
+        let mut name_by_store: HashMap<usize, Vec<(AliasKey, String, Option<LdsTimestamp>)>> =
             HashMap::new();
 
-        for pending in &frontier {
-            let (origin, parent_uri) = pending;
-            if graph.contains_key(parent_uri) || aliases.contains_key(pending) {
+        for (origin, parent_uri) in &frontier {
+            if graph.contains_key(parent_uri) {
                 continue;
             }
             let parsed = LdsUri::parse(parent_uri)?;
+            let key = alias_key(*origin, parent_uri, &parsed);
+            if aliases.contains_key(&key) {
+                continue;
+            }
             let (si, name, version) = if parsed.is_absolute() {
                 resolve_uri_multi_store(parent_uri, stores)?
             } else {
@@ -1738,12 +1750,12 @@ pub async fn get_lineage(
             name_by_store
                 .entry(si)
                 .or_default()
-                .push((pending.clone(), name, version));
+                .push((key, name, version));
         }
 
         // Build futures per store and run them all concurrently.
-        // Each result retains the referring store alongside the written URI.
-        type FetchResult = Vec<((usize, String), usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
+        // Each result retains the alias scope and written URI alongside the resolved store.
+        type FetchResult = Vec<(AliasKey, usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
         let mut fetch_futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = FetchResult> + Send + '_>>> =
             Vec::new();
 
@@ -1752,7 +1764,7 @@ pub async fn get_lineage(
                 .iter()
                 .map(|(_, name, version)| (name.clone(), *version))
                 .collect();
-            let uri_strings: Vec<(usize, String)> = items.iter().map(|(uri, _, _)| uri.clone()).collect();
+            let alias_keys: Vec<AliasKey> = items.iter().map(|(key, _, _)| key.clone()).collect();
             let store = stores[si];
             fetch_futures.push(Box::pin(async move {
                 let refs: Vec<(&str, Option<LdsTimestamp>)> = batch_items_owned
@@ -1760,10 +1772,10 @@ pub async fn get_lineage(
                     .map(|(n, v)| (n.as_str(), *v))
                     .collect();
                 let results = store.batch_get_metadata(&refs, concurrency).await;
-                uri_strings
+                alias_keys
                     .into_iter()
                     .zip(results)
-                    .map(|(uri, r)| (uri, si, r))
+                    .map(|(key, r)| (key, si, r))
                     .collect()
             }));
         }
@@ -1774,16 +1786,15 @@ pub async fn get_lineage(
         let mut next_frontier: Vec<(usize, String)> = Vec::new();
 
         for batch in all_results {
-            for (pending, si, result) in batch {
-                let (_, parent_uri) = &pending;
-                if graph.contains_key(parent_uri) || aliases.contains_key(&pending) {
+            for (key, si, result) in batch {
+                if graph.contains_key(&key.1) || aliases.contains_key(&key) {
                     continue;
                 }
 
                 let (meta, layer_idx) = result.map_err(|e| {
                     LiminalDsError::Storage(format!(
                         "failed to fetch metadata for parent '{}': {}",
-                        parent_uri, e
+                        &key.1, e
                     ))
                 })?;
 
@@ -1793,7 +1804,7 @@ pub async fn get_lineage(
                 let canonical_uri =
                     LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
 
-                aliases.insert(pending, canonical_uri.clone());
+                aliases.insert(key, canonical_uri.clone());
                 if graph.contains_key(&canonical_uri) {
                     continue;
                 }
@@ -1833,16 +1844,14 @@ pub async fn get_lineage(
                 );
             }
         }
-        // Keep unfetched parents as written; never resolve across stores here.
+        // Keep unfetched parents as written. Absolute aliases are shared;
+        // relative aliases and fetched-name lookups stay within their store.
         if !aliases.is_empty() || !fetched.is_empty() {
             for node in graph.values_mut() {
                 for parent in &mut node.parents {
-                    let canonical = aliases.get(&(node.store_idx, parent.clone())).or_else(|| {
-                        if fetched.is_empty() {
-                            return None;
-                        }
-                        let parsed = LdsUri::parse(parent).ok()?;
-                        if parsed.is_absolute() {
+                    let Ok(parsed) = LdsUri::parse(parent) else { continue };
+                    let canonical = aliases.get(&alias_key(node.store_idx, parent, &parsed)).or_else(|| {
+                        if fetched.is_empty() || parsed.is_absolute() {
                             return None;
                         }
                         fetched.get(&(node.store_idx, parsed.name, parsed.version?))

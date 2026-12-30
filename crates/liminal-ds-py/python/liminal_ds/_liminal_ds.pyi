@@ -458,18 +458,16 @@ class LiminalDS:
 
     def batch_delete(
         self,
-        versions: list[tuple[str, str] | tuple[str, str, str | None]] = ...,
+        versions: list[tuple[str, str]] = ...,
         all_versions: list[str] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
     ) -> AsyncIterator[DeleteOutcomeDict]:
         """Logically delete multiple items according to a spec.
 
-        - **versions** — each ``(name, version)`` or
-          ``(name, version, id)`` tuple is targeted directly. When *id*
-          (hex UUID string) is provided, the deletion marker is written
-          without a lookup. Multiple versions of the
-          same item are supported.
+        - **versions** — each ``(name, version)`` pair is looked up to resolve
+          the version's winning UUID before writing its deletion marker.
+          Multiple versions of the same item are supported.
         - **all_versions** — every live (non-deleted) version of each name
           is enumerated and deleted.
         - **prefixes** — live items matching each prefix are discovered and

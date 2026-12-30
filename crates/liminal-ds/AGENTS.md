@@ -77,8 +77,8 @@ Physical deletion belongs to the hard-delete crate.
   actually yielded by `all_versions` or `prefixes` gets an outcome; repeated targets
   are not deduplicated. Expansion and writes overlap, so later listings may skip
   versions already deleted by this batch. Overlapping listings have no fixed
-  outcome count. Spec fields are additive: `versions` contains `(name, version, Option<Uuid>)`
-  triples (a supplied ID avoids lookup); `all_versions` targets every live
+  outcome count. Spec fields are additive: `versions` contains `(name, version)`
+  pairs whose merged winners are looked up for their UUIDs; `all_versions` targets every live
   version of each name; `prefixes` discovers live versions by prefix;
   `concurrency` caps in-flight lookups and marker writes (default 16). Expansion is not atomic.
 - `batch_get_metadata`, `batch_get_raw`, `batch_get_feather`: accept

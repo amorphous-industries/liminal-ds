@@ -200,19 +200,6 @@ impl Storage for LocalStorage {
             tokio::task::spawn_blocking(move || {
                 let parent = path.parent().expect("key has a parent directory");
                 std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-                #[cfg(target_os = "macos")]
-                {
-                    let directory = std::fs::File::open(parent)
-                        .map_err(|error| io_error(parent, error))?;
-                    let existing = true_relative_path(&root, &directory)?;
-                    let requested = Path::new(&requested_key).parent().expect("key has a parent");
-                    if existing != requested {
-                        return Err(StorageError::Other(format!(
-                            "key {requested_key:?}: existing directory spelling is {:?}",
-                            existing.display()
-                        )));
-                    }
-                }
                 std::fs::create_dir_all(&temporary_directory)
                     .map_err(|error| io_error(&temporary_directory, error))?;
                 let temporary = temporary_directory.join(Uuid::new_v4().simple().to_string());
@@ -221,11 +208,47 @@ impl Storage for LocalStorage {
                     .create_new(true)
                     .open(&temporary)
                     .map_err(|error| io_error(&temporary, error))?;
-                file.write_all(&data)
-                    .map_err(|error| io_error(&temporary, error))?;
-                file.sync_all()
-                    .map_err(|error| io_error(&temporary, error))?;
-                std::fs::rename(&temporary, &path).map_err(|error| io_error(&path, error))?;
+                let result = (|| -> Result<(), StorageError> {
+                    file.write_all(&data)
+                        .map_err(|error| io_error(&temporary, error))?;
+                    file.sync_all()
+                        .map_err(|error| io_error(&temporary, error))?;
+                    #[cfg(target_os = "macos")]
+                    let _directory = {
+                        let directory = std::fs::File::open(parent)
+                            .map_err(|error| io_error(parent, error))?;
+                        directory.lock().map_err(|error| io_error(parent, error))?;
+                        let existing = true_relative_path(&root, &directory)?;
+                        let requested = Path::new(&requested_key).parent().expect("key has a parent");
+                        if existing != requested {
+                            return Err(StorageError::Other(format!(
+                                "key {requested_key:?}: existing directory spelling is {:?}",
+                                existing.display()
+                            )));
+                        }
+                        match std::fs::File::open(&path) {
+                            Ok(file) => {
+                                let existing = true_relative_path(&root, &file)?;
+                                if existing != Path::new(&requested_key) {
+                                    return Err(StorageError::Other(format!(
+                                        "key {requested_key:?}: existing file spelling is {:?}",
+                                        existing.display()
+                                    )));
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(io_error(&path, error)),
+                        }
+                        // Keep the directory locked until the checked rename completes.
+                        directory
+                    };
+                    std::fs::rename(&temporary, &path).map_err(|error| io_error(&path, error))?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(error);
+                }
 
                 // A visible directory may have an unsynced parent from a concurrent
                 // creator. Persist the rename and every ancestor through /, including
@@ -354,9 +377,23 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn keys_require_exact_directory_case() {
+    async fn keys_require_exact_case() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalStorage::new(root.path().to_str().unwrap());
+        storage
+            .put("objects/Foo.LDS1", Bytes::from_static(b"original"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage
+                .put("objects/foo.LDS1", Bytes::from_static(b"replacement"))
+                .await,
+            Err(StorageError::Other(_))
+        ));
+        assert_eq!(
+            storage.get("objects/Foo.LDS1").await.unwrap(),
+            Bytes::from_static(b"original")
+        );
         let key = "objects/sensors/a.LDS1";
         storage
             .put(key, Bytes::from_static(b"payload"))

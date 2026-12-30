@@ -317,7 +317,9 @@ let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data
 
 `batch_delete` streams `DeleteOutcome { name, version, result }` as lookups and
 marker writes finish, with concurrency bounded to 16 by default. It expands
-sources without collecting them. Each explicit `versions` tuple and each live
+sources without collecting them. In Rust and Python, `versions` accepts only
+`(name, version)` pairs; each pair's merged winner is looked up so its deletion
+marker carries that version's UUID. Each explicit `versions` tuple and each live
 version actually yielded by `all_versions` or `prefixes` gets an outcome;
 repeated targets are not deduplicated. Expansion and writes overlap, so later
 listings may skip versions already deleted by this batch. Overlapping listings

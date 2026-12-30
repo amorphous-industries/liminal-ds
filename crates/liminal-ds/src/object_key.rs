@@ -49,11 +49,9 @@ pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
 
 /// Returns the S3 key for a deletion marker.
 ///
-/// Deletion markers conventionally use `Uuid::nil()` for the UUID segment
-/// since they don't represent a real item version — the UUID is only needed
-/// to maintain the expected key format.
+/// The UUID identifies the item version being deleted.
 ///
-/// e.g. `objects/my/item.LDS20260307.191028.123456Z.00000000000000000000000000000000.DELETED`
+/// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000.DELETED`
 pub fn deletion_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
     format!("objects/{name}.{version}.{}.DELETED", id.as_simple())
 }
@@ -286,7 +284,7 @@ mod tests {
     #[test]
     fn deletion_key_format() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("my/item", &ts, &id);
         assert_eq!(
             key,
@@ -325,7 +323,7 @@ mod tests {
     #[test]
     fn parse_deletion_key() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("my/item", &ts, &id);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse");
         match parsed {
@@ -402,7 +400,7 @@ mod tests {
     #[test]
     fn list_entry_from_deletion_key() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("item", &ts, &id);
         let parsed = ParsedObjectKey::parse(&key).unwrap();
         let entry = ListEntry::from(parsed);

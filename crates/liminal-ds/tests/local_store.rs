@@ -530,3 +530,52 @@ async fn delete_by_id_targets_the_stored_version() {
         Err(LiminalDsError::ItemNotFound { name }) if name == missing.to_string()
     ));
 }
+
+#[tokio::test]
+async fn absolute_parent_lineage_is_shared_across_local_stores_at_depth_cutoff() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = LiminalDS::new(vec![file_root(&a_dir)]).await.unwrap();
+    let b = LiminalDS::new(vec![file_root(&b_dir)]).await.unwrap();
+    let parent = a
+        .put_json("p", &json!("parent"), JsonCompression::None, json!({}))
+        .await
+        .unwrap();
+    let parent_uri = LdsUri::absolute(a.write_layer().unwrap(), "p", &parent.version).to_string();
+    // The written URI resolves to p, but is not its canonical spelling.
+    let parent_alias = format!("{parent_uri}&source=lineage");
+    let child = b
+        .put_json(
+            "child",
+            &json!("child"),
+            JsonCompression::None,
+            json!({"parents": [parent_alias.clone()]}),
+        )
+        .await
+        .unwrap();
+    let child_uri = LdsUri::absolute(b.write_layer().unwrap(), "child", &child.version).to_string();
+    let seed = a
+        .put_json(
+            "seed",
+            &json!("seed"),
+            JsonCompression::None,
+            json!({"parents": [child_uri.clone(), parent_alias]}),
+        )
+        .await
+        .unwrap();
+    let seed_uri = LdsUri::absolute(a.write_layer().unwrap(), "seed", &seed.version).to_string();
+
+    let graph = get_lineage(&[&a, &b], &seed_uri, None, Some(1), false, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(graph.len(), 3);
+    assert_eq!(
+        graph[&seed_uri].parents,
+        vec![child_uri.clone(), parent_uri.clone()]
+    );
+    assert_eq!(graph[&child_uri].parents, vec![parent_uri.clone()]);
+    let children = &graph[&parent_uri].children;
+    assert_eq!(children.len(), 2);
+    assert!(children.contains(&seed_uri));
+    assert!(children.contains(&child_uri));
+}

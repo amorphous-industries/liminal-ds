@@ -280,7 +280,7 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
 
     let version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
     let outcomes = store.batch_delete(BatchDeleteSpec {
-        versions: vec![("good", &version, None), ("bad.LDS.name", &version, None)],
+        versions: vec![("good", &version), ("bad.LDS.name", &version)],
         ..Default::default()
     });
     futures_util::pin_mut!(outcomes);
@@ -374,7 +374,7 @@ async fn test_batch_delete_removes_from_list() {
     }
 
     let outcomes = store.batch_delete(BatchDeleteSpec {
-        versions: vec![("bl/a", &versions[0], None)],
+        versions: vec![("bl/a", &versions[0])],
         prefixes: vec!["bl/b"],
         ..Default::default()
     });
@@ -409,7 +409,7 @@ async fn test_batch_delete_with_absolute_uri() {
     let abs_uri = LdsUri::absolute_unversioned(store.write_layer().unwrap(), "uri/item").to_string();
 
     let outcomes = store.batch_delete(BatchDeleteSpec {
-        versions: vec![(abs_uri.as_str(), &metadata.version, None)],
+        versions: vec![(abs_uri.as_str(), &metadata.version)],
         ..Default::default()
     });
     futures_util::pin_mut!(outcomes);
@@ -451,11 +451,10 @@ async fn test_batch_delete_versions_multiple_same_item() {
     }
 
     // Delete the first and third versions via `versions`, leaving the second.
-    // Pass None for id to exercise the LIST-based resolution path.
     let outcomes = store.batch_delete(BatchDeleteSpec {
         versions: vec![
-            ("multi/item", &versions[0], None),
-            ("multi/item", &versions[2], None),
+            ("multi/item", &versions[0]),
+            ("multi/item", &versions[2]),
         ],
         ..Default::default()
     });
@@ -580,37 +579,4 @@ async fn test_batch_delete_all_versions_skips_already_deleted() {
         deleted += 1;
     }
     assert_eq!(deleted, 1);
-}
-
-#[tokio::test]
-#[ignore]
-async fn test_batch_delete_versions_with_known_id() {
-    let root = test_root();
-    let store = LiminalDS::new(vec![root]).await.unwrap();
-
-    // Put an item and capture its metadata (which includes id).
-    let meta = store
-        .put("id/item", Bytes::from_static(b"data"), binary_ct(), serde_json::Value::Null)
-        .await
-        .unwrap();
-
-    // Delete using the known id — this should skip the S3 LIST call.
-    let outcomes = store.batch_delete(BatchDeleteSpec {
-        versions: vec![("id/item", &meta.version, Some(meta.id))],
-        ..Default::default()
-    });
-    futures_util::pin_mut!(outcomes);
-    let mut deleted = 0;
-    while let Some(outcome) = outcomes.next().await {
-        outcome.result.expect("batch delete should succeed");
-        assert!(outcome.version.is_some());
-        deleted += 1;
-    }
-    assert_eq!(deleted, 1);
-
-    // Item should be gone.
-    assert!(matches!(
-        store.get("id/item", None).await,
-        Err(LiminalDsError::ItemNotFound { .. })
-    ));
 }
