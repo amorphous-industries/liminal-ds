@@ -7,7 +7,7 @@ edition = "2021"
 hard-delete = []
 
 [dependencies]
-liminal-ds-storage = { path = "../storage" }
+liminal-ds-storage = { path = "../liminal-ds-storage" }
 async-stream = "0.3"
 bytes = "1"
 futures-util = "0.3"
