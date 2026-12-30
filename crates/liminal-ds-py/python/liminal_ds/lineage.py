@@ -1,8 +1,15 @@
 """Lineage helpers for tracking item derivation chains.
 
 Uses the ``user_metadata.parents`` convention: derived items declare their
-inputs as a list of version-pinned ``lds://`` URIs stored under the
-``"parents"`` key in ``user_metadata``.
+inputs as a list of version-pinned URIs stored under the ``"parents"`` key
+in ``user_metadata``. Callers SHOULD use relative, versioned URIs for same-store
+parents for portability when copying the store to another root. Cross-store
+parents MUST use absolute, versioned ``lds://`` URIs. Unversioned parent
+references are not allowed. The store preserves parents as written, without
+rewriting or normalization.
+
+``parents_from`` returns metadata's absolute ``"uri"`` fields unchanged.
+Callers must explicitly choose relative same-store references for portability.
 
 For building and inspecting lineage graphs, use :func:`liminal_ds.get_lineage`
 (a GIL-free Rust implementation that fetches metadata concurrently).

@@ -1028,15 +1028,6 @@ class TestParentValidation:
                 user_metadata={"parents": ["lds://s3:bucket/prefix/name"]},
             )
 
-    async def test_put_rejects_relative_parent(self, store):
-        with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
-            await store.put(
-                "val/child",
-                b"data",
-                "binary",
-                user_metadata={"parents": ["name?version=LDS20260308.143022.518734Z"]},
-            )
-
     async def test_put_rejects_non_string_parent(self, store):
         with pytest.raises(ValueError, match="[Ii]nvalid parent URI"):
             await store.put(

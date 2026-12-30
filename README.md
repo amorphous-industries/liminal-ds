@@ -401,6 +401,26 @@ asyncio.run(main())
 
 All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
 
+### Lineage
+
+Record provenance in `user_metadata["parents"]` as a list of version-pinned
+URI strings. Callers SHOULD use relative, versioned URIs for same-store parents,
+such as `inputs/raw?version=LDS20260308.143022.518734Z`, for portability when
+copying the store to a new root, including between local storage and S3.
+Cross-store parents MUST use absolute, versioned `lds://` URIs and continue to
+point to the original store. The store preserves parents as written, without
+rewriting or normalization. Unversioned parent references are not allowed.
+
+`get_lineage` resolves relative parents against the store containing the child
+and absolute parents against the supplied stores. Graph keys are canonical,
+absolute, versioned URIs. Graph parent references become canonical only when
+those parents are fetched; depth-limited, unfetched parents remain as written.
+Stored metadata is unchanged.
+
+Python's `parents_from(*metadata_dicts)` returns the absolute `uri` fields
+unchanged. Callers must explicitly choose relative same-store references for
+portability; neither the helper nor the store converts them.
+
 ### Method Reference
 
 The table below lists all methods available on `LiminalDS`. Rust and Python APIs mirror each other unless noted.

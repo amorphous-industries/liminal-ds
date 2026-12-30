@@ -327,29 +327,6 @@ async fn test_put_rejects_unversioned_parent_uri() {
 
 #[tokio::test]
 #[ignore]
-async fn test_put_rejects_relative_parent_uri() {
-    let root = test_root();
-    let store = LiminalDS::new(vec![root]).await.expect("new");
-
-    let result = store
-        .put(
-            "items/child",
-            Bytes::from_static(b"data"),
-            ContentType::Json { compression: JsonCompression::None },
-            serde_json::json!({ "parents": ["items/parent?version=LDS20260308.143022.518734Z"] }),
-        )
-        .await;
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        matches!(err, LiminalDsError::InvalidParentUri { .. }),
-        "expected InvalidParentUri, got: {err:?}"
-    );
-}
-
-#[tokio::test]
-#[ignore]
 async fn test_put_rejects_non_string_parent() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("new");

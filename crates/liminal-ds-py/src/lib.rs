@@ -755,6 +755,13 @@ impl PyLiminalDS {
 
     /// Store `data` under `name`. Returns a metadata dict.
     ///
+    /// ``user_metadata["parents"]`` may contain version-pinned URI strings.
+    /// Use relative, versioned same-store parents so lineage survives copying
+    /// the store to another root. Cross-store parents must be absolute and
+    /// versioned. The store preserves parents as written. Unversioned
+    /// parents are rejected. ``parents_from`` returns absolute metadata URIs
+    /// unchanged; callers must explicitly choose relative same-store references.
+    ///
     /// `data` can be a bytes-like object (`bytes`, `bytearray`, `memoryview`)
     /// for any content type, or a native Python object that will be
     /// auto-serialized based on `content_type`:
@@ -1592,11 +1599,11 @@ impl PyLiminalDS {
     /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
     /// metadata dicts.
     ///
-    /// When ``hierarchical`` is ``True``, uses S3's delimiter parameter
-    /// for server-side grouping.  Directory prefixes are yielded as
-    /// ``{"type": "directory", "name": "..."}`` dicts after all leaf
-    /// entries.  Leaf entries include a ``"type": "leaf"`` field in
-    /// addition to the standard fields.
+    /// When ``hierarchical`` is ``True``, uses delimiter-based grouping.
+    /// Directory prefixes are yielded as
+    /// ``{"type": "directory", "name": "..."}`` dicts, interleaved with
+    /// leaves in one byte-ordered stream. Leaf entries
+    /// include a ``"type": "leaf"`` field in addition to the standard fields.
     ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
@@ -2032,6 +2039,13 @@ impl PyLdsUri {
 // ---------------------------------------------------------------------------
 
 /// Walk the parent chain from ``name`` and return a lineage graph.
+///
+/// Relative, versioned parents resolve against the store containing the child,
+/// preserving same-store lineage after copying to another root. Absolute,
+/// versioned cross-store parents resolve against the supplied stores. Graph
+/// keys are canonical, absolute, versioned URIs. Graph parent references become
+/// canonical only when those parents are fetched; depth-limited, unfetched
+/// parents remain as written. Stored metadata is unchanged.
 ///
 /// Performs BFS traversal starting from ``name``, fetching only metadata
 /// (no data blobs) at each level. All S3 operations run concurrently

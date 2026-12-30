@@ -230,6 +230,162 @@ async fn upper_deletion_wins_with_an_intervening_lower_key() {
 }
 
 #[tokio::test]
+async fn hierarchical_listing_merges_shared_directories_across_two_local_layers() {
+    let lower_dir = tempfile::tempdir().unwrap();
+    let upper_dir = tempfile::tempdir().unwrap();
+    let lower_root = file_root(&lower_dir);
+    let lower = LiminalDS::new(vec![lower_root.clone()]).await.unwrap();
+    for name in ["sensors/humidity", "sensors/temp", "sensors/temp/indoor"] {
+        lower
+            .put(name, Bytes::from_static(b"lower"), binary_type(), json!({}))
+            .await
+            .unwrap();
+    }
+    let store = LiminalDS::new(vec![lower_root, file_root(&upper_dir)])
+        .await
+        .unwrap();
+    for name in ["sensors/temp/indoor", "sensors/wind/north"] {
+        store
+            .put(name, Bytes::from_static(b"upper"), binary_type(), json!({}))
+            .await
+            .unwrap();
+    }
+
+    let mut entries = store.list_prefixes(Some("sensors/"), false);
+    let mut metadata = store.list_prefixes_with_metadata(Some("sensors/"), false);
+    for (name, layer) in [
+        ("sensors/humidity", Some(0)),
+        ("sensors/temp", Some(0)),
+        ("sensors/temp/", None),
+        ("sensors/wind/", None),
+    ] {
+        let entry = entries.try_next().await.unwrap().unwrap();
+        let actual = match &entry {
+            PrefixEntry::Directory(name) => (name.as_str(), None),
+            PrefixEntry::Leaf((entry, layer)) => (entry.name.as_str(), Some(*layer)),
+        };
+        assert_eq!(actual, (name, layer));
+
+        let entry = metadata.try_next().await.unwrap().unwrap();
+        let actual = match &entry {
+            PrefixEntry::Directory(name) => (name.as_str(), true),
+            PrefixEntry::Leaf(meta) => (meta.name.as_str(), false),
+        };
+        assert_eq!(actual, (name, layer.is_none()));
+    }
+    assert!(entries.try_next().await.unwrap().is_none());
+    assert!(metadata.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn relative_parent_lineage_is_scoped_to_each_local_store() {
+    let left_dir = tempfile::tempdir().unwrap();
+    let right_dir = tempfile::tempdir().unwrap();
+    let left = LiminalDS::new(vec![file_root(&left_dir)]).await.unwrap();
+    let right = LiminalDS::new(vec![file_root(&right_dir)]).await.unwrap();
+    let left_base = left
+        .put_json(
+            "base",
+            &json!({"source": "left"}),
+            JsonCompression::None,
+            json!({"source": "left"}),
+        )
+        .await
+        .unwrap();
+    let right_base = right
+        .put_json(
+            "base",
+            &json!({"source": "right"}),
+            JsonCompression::None,
+            json!({"source": "right"}),
+        )
+        .await
+        .unwrap();
+
+    // Deleting the newest version makes the older live base fresh again.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newest = left
+        .put_json("base", &json!("newest"), JsonCompression::None, json!({}))
+        .await
+        .unwrap();
+    assert!(newest.version > left_base.version);
+    left.delete("base", Some(&newest.version)).await.unwrap();
+
+    for (index, (store, base, source)) in
+        [(&left, &left_base, "left"), (&right, &right_base, "right")]
+            .into_iter()
+            .enumerate()
+    {
+        let relative = LdsUri::relative("base", &base.version).to_string();
+        let child = store
+            .put_json(
+                "child",
+                &json!(source),
+                JsonCompression::None,
+                json!({"parents": [relative.clone()]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child.user_metadata["parents"], json!([relative.clone()]));
+        let child_uri =
+            LdsUri::absolute(store.write_layer().unwrap(), "child", &child.version).to_string();
+        let base_uri =
+            LdsUri::absolute(store.write_layer().unwrap(), "base", &base.version).to_string();
+        let shallow = get_lineage(&[&left, &right], &child_uri, None, Some(0), false, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(shallow.len(), 1);
+        assert_eq!(shallow[&child_uri].parents, vec![relative.clone()]);
+        let graph = get_lineage(&[&left, &right], &child_uri, None, None, true, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(graph.len(), 2);
+        let child = &graph[&child_uri];
+        let parent = &graph[&base_uri];
+        assert_eq!(child.store_idx, index);
+        assert_eq!(child.layer_idx, 0);
+        assert_eq!(child.parents, vec![base_uri.clone()]);
+        assert!(child.children.is_empty());
+        assert_eq!(parent.store_idx, index);
+        assert_eq!(parent.layer_idx, 0);
+        assert_eq!(parent.metadata.id, base.id);
+        assert_eq!(parent.metadata.user_metadata, base.user_metadata);
+        assert!(parent.parents.is_empty());
+        assert_eq!(parent.children, vec![child_uri.clone()]);
+        assert_eq!(parent.latest_version, Some(base.version));
+
+        let downstream = store
+            .put_json(
+                "downstream",
+                &json!(source),
+                JsonCompression::None,
+                json!({"parents": [child_uri.clone(), base_uri.clone()]}),
+            )
+            .await
+            .unwrap();
+        let downstream_uri =
+            LdsUri::absolute(store.write_layer().unwrap(), "downstream", &downstream.version)
+                .to_string();
+        let graph = get_lineage(
+            &[&left, &right],
+            &downstream_uri,
+            None,
+            Some(1),
+            false,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph.len(), 3);
+        assert_eq!(graph[&child_uri].parents, vec![base_uri.clone()]);
+        let children = &graph[&base_uri].children;
+        assert_eq!(children.len(), 2);
+        assert!(children.contains(&child_uri));
+        assert!(children.contains(&downstream_uri));
+    }
+}
+
+#[tokio::test]
 async fn two_local_layers_newer_upper_wins() {
     let lower_dir = tempfile::tempdir().unwrap();
     let upper_dir = tempfile::tempdir().unwrap();

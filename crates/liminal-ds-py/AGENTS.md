@@ -40,7 +40,7 @@ and the async iterators returned by listing/history.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
   hierarchical=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;
-  `hierarchical` yields directory/leaf entries.
+  `hierarchical` interleaves directories and leaves in one byte-ordered stream.
 - `get_history(name, fetch_metadata=False, include_deleted=False)` yields one
   item's history with the same lightweight/full-metadata choice.
 - Python-only `batch_get(uris, *, concurrency=None)` auto-deserializes;

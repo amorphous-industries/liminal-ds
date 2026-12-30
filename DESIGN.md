@@ -261,9 +261,21 @@ An LDS URI names an item, optionally at a version.
 - **Paths are literal:** no percent-encoding.
 
 Lineage is recorded, not inferred. A `put` may carry
-`user_metadata["parents"]`: absolute, versioned URIs, validated at write time.
-`get_lineage` walks them across a set of stores. A local URI embeds an absolute
-machine path, so it resolves only where that path holds the store.
+`user_metadata["parents"]`: a list of versioned URIs, validated at write time.
+Callers SHOULD use relative, versioned URIs for same-store parents so those
+references survive copying the store to another root, including between local
+storage and S3. Cross-store parents MUST use absolute, versioned URIs and still
+refer to the original store. The store preserves parents as written; it does not
+rewrite or normalize them. Unversioned parents are rejected.
+
+`get_lineage` resolves relative parents against the store containing the child
+and absolute parents against the supplied stores. Graph keys are canonical,
+absolute, versioned URIs. Graph parent references become canonical only when
+those parents are fetched; depth-limited, unfetched parents remain as written.
+Stored metadata is unchanged. Python's `parents_from` extracts metadata's
+absolute `uri` fields unchanged; callers must explicitly choose relative
+references for portability. A cross-store local URI
+embeds an absolute machine path, so it resolves only where that path holds the store.
 
 ## 8. Read costs
 

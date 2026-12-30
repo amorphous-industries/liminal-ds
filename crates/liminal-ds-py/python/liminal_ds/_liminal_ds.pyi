@@ -222,6 +222,13 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store *data* under *name* with automatic serialization. Returns a metadata dict.
 
+        ``user_metadata["parents"]`` may contain version-pinned URI strings.
+        Use relative, versioned same-store parents so lineage survives copying
+        the store to another root. Cross-store parents must be absolute and
+        versioned. The store preserves parents as written. Unversioned
+        parents are rejected. ``parents_from`` returns absolute metadata URIs
+        unchanged; callers must explicitly choose relative same-store references.
+
         *data* may be a bytes-like object (``bytes``, ``bytearray``,
         ``memoryview``) for any content type, or a native Python object
         that is auto-serialized based on *content_type*:
@@ -374,10 +381,11 @@ class LiminalDS:
         ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
         ``is_deleted``).
 
-        When *hierarchical* is ``True``, uses S3's ``Delimiter`` parameter
-        for server-side grouping.  Directory prefixes are yielded as
-        ``{"type": "directory", "name": "..."}`` dicts.  Leaf entries include
-        a ``"type": "leaf"`` field in addition to the standard fields.
+        When *hierarchical* is ``True``, uses delimiter-based grouping.
+        Directory prefixes are yielded as
+        ``{"type": "directory", "name": "..."}`` dicts, interleaved with
+        leaves in one byte-ordered stream. Leaf entries
+        include a ``"type": "leaf"`` field in addition to the standard fields.
 
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
@@ -584,6 +592,13 @@ async def get_lineage(
     concurrency: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Walk the parent chain from *name* and return a lineage graph.
+
+    Relative, versioned parents resolve against the store containing the child,
+    preserving same-store lineage after copying to another root. Absolute,
+    versioned cross-store parents resolve against the supplied stores. Graph
+    keys are canonical, absolute, versioned URIs. Graph parent references become
+    canonical only when those parents are fetched; depth-limited, unfetched
+    parents remain as written. Stored metadata is unchanged.
 
     Parameters
     ----------
