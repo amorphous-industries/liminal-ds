@@ -83,6 +83,13 @@ keys can fall between them. Names are otherwise free, including `/` hierarchy an
 dots. Unsafe path segments (`.`, `..`, empty) and NUL are rejected so that names
 map safely onto local paths.
 
+Names are limited to **187 UTF-8 bytes per `/`-separated segment** and
+**512 UTF-8 bytes in total**. Every backend must accept the same names so that a
+store can move between them. The segment limit reserves 68 bytes for the version,
+UUID and deletion-marker suffix within a filesystem's 255-byte component limit.
+The total limit leaves 436 bytes for the root prefix within S3's 1024-byte key
+limit, after `objects/` and the 68-byte suffix.
+
 **Keys are relative.** Every key is relative to its root, so a store can be moved,
 copied or layered under another root without rewriting anything.
 

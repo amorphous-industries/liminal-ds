@@ -29,7 +29,7 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an 
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
-Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
 Every write to the store creates three objects (files on the local backend) in order:
 

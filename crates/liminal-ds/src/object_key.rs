@@ -6,7 +6,8 @@ use crate::timestamp::LdsTimestamp;
 /// Validates that an item name is nonempty, contains neither `.LDS` (the
 /// separator between name and version in object keys) nor NUL, and has no
 /// empty, `.` or `..` slash-separated segments. Dots within segments and
-/// leading dots (e.g. `.hidden`) are otherwise allowed.
+/// leading dots (e.g. `.hidden`) are otherwise allowed. Names are limited to
+/// 187 UTF-8 bytes per segment and 512 UTF-8 bytes in total.
 pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
     let reason = if name.contains(".LDS") {
         "item names must not contain '.LDS'"
@@ -16,6 +17,10 @@ pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
         "item names must not contain empty, '.' or '..' slash-separated segments"
     } else if name.contains('\0') {
         "item names must not contain NUL characters"
+    } else if name.split('/').any(|segment| segment.len() > 187) {
+        "item name segments must not exceed 187 UTF-8 bytes"
+    } else if name.len() > 512 {
+        "item names must not exceed 512 UTF-8 bytes in total"
     } else {
         return Ok(());
     };
@@ -241,6 +246,16 @@ mod tests {
             ("a.b.c", true),
             ("a..b", true),
             (".hidden/x", true),
+            (&"a".repeat(187), true),
+            (&"é".repeat(94), false),
+            (
+                &format!("{}/{}/{}", "a".repeat(187), "b".repeat(187), "c".repeat(136)),
+                true,
+            ),
+            (
+                &format!("{}/{}/{}", "a".repeat(187), "b".repeat(187), "c".repeat(137)),
+                false,
+            ),
         ];
         for (name, valid) in cases {
             match validate_item_name(name) {
