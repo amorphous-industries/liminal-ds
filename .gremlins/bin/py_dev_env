@@ -39,9 +39,15 @@ info "building liminal_ds into the venv"
 (cd "$ROOT/crates/liminal-ds-py" && maturin develop --uv --quiet)
 
 if [ ! -f "$STAMP" ]; then
-    info "installing liminal-ds-deleter and liminal-ds-cli (editable)"
-    uv pip install --quiet --python "$PY" --no-deps \
-        -e "$ROOT/crates/liminal-ds-deleter" \
-        -e "$ROOT/crates/liminal-ds-cli"
+    editable=()
+    for manifest in "$ROOT"/crates/*/pyproject.toml; do
+        dir="$(dirname "$manifest")"
+        [ "$dir" = "$ROOT/crates/liminal-ds-py" ] && continue
+        editable+=(-e "$dir")
+    done
+    if [ ${#editable[@]} -gt 0 ]; then
+        info "installing the pure-Python packages (editable)"
+        uv pip install --quiet --python "$PY" --no-deps "${editable[@]}"
+    fi
     touch "$STAMP"
 fi
