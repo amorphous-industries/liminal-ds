@@ -1,0 +1,260 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use liminal_ds::{
+    get_lineage, ContentType, JsonCompression, LdsUri, LiminalDS, LiminalDsError, PrefixEntry,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+fn file_root(dir: &TempDir) -> String {
+    let path = dir.path().canonicalize().expect("absolute temp path");
+    format!("file://{}", path.to_str().expect("UTF-8 temp path"))
+}
+
+fn binary_type() -> ContentType {
+    ContentType::Binary {
+        mime_type: "application/octet-stream".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn local_store_round_trip_listing_history_delete_and_lineage() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let root = file_root(&dir);
+    let store = LiminalDS::new(vec![root.clone()])
+        .await
+        .expect("local store");
+    assert!(store
+        .list(None, false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .is_empty());
+
+    let value = json!({"enabled": true, "values": [1, 2, 3]});
+    let first = store
+        .put_json(
+            "config.json",
+            &value,
+            JsonCompression::None,
+            json!({"owner": "test"}),
+        )
+        .await
+        .expect("put JSON");
+    let parent_uri =
+        LdsUri::absolute(store.write_layer().unwrap(), &first.name, &first.version).to_string();
+
+    let payload = Bytes::from_static(b"\0raw\xff\n");
+    let raw = store
+        .put(
+            "artifacts/raw.bin",
+            payload.clone(),
+            binary_type(),
+            json!({"parents": [parent_uri.clone()]}),
+        )
+        .await
+        .expect("put raw with absolute local parent");
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newer_value = json!({"enabled": false});
+    let second = store
+        .put_json(
+            "config.json",
+            &newer_value,
+            JsonCompression::Zstd,
+            json!({}),
+        )
+        .await
+        .expect("put newer JSON");
+    assert!(second.version > first.version);
+
+    // Reopen to verify persisted data rather than only the writing instance.
+    let store = LiminalDS::new(vec![root])
+        .await
+        .expect("reopen local store");
+    let (actual, meta, layer) = store.get_json("config.json", None).await.unwrap();
+    assert_eq!(actual, newer_value);
+    assert_eq!(meta.id, second.id);
+    assert_eq!(layer, 0);
+    let (actual, meta, layer) = store.get_json(&parent_uri, None).await.unwrap();
+    assert_eq!(actual, value);
+    assert_eq!(meta.id, first.id);
+    assert_eq!(meta.user_metadata, json!({"owner": "test"}));
+    assert_eq!(layer, 0);
+    let (actual, meta, layer) = store.get("artifacts/raw.bin", None).await.unwrap();
+    assert_eq!(actual, payload);
+    assert_eq!(meta.id, raw.id);
+    assert_eq!(meta.size, payload.len() as u64);
+    assert_eq!(layer, 0);
+
+    let batch = store
+        .batch_get_raw(&[("artifacts/raw.bin", None), ("missing", None)], Some(2))
+        .await;
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].as_ref().unwrap().0, payload);
+    assert!(matches!(
+        &batch[1],
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+
+    let entries = store
+        .list(None, false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].0.name, "artifacts/raw.bin");
+    assert_eq!(entries[1].0.version, first.version);
+    assert_eq!(entries[2].0.version, second.version);
+    assert!(entries
+        .iter()
+        .all(|(entry, layer)| !entry.is_deleted && *layer == 0));
+    let filtered = store
+        .list(Some("artifacts/"), false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].0.id, raw.id);
+
+    let prefixes = store
+        .list_prefixes(None, false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut directories = Vec::new();
+    let mut leaves = Vec::new();
+    for entry in prefixes {
+        match entry {
+            PrefixEntry::Directory(name) => directories.push(name),
+            PrefixEntry::Leaf((entry, layer)) => {
+                assert_eq!(layer, 0);
+                leaves.push(entry.name);
+            }
+        }
+    }
+    assert_eq!(directories, vec!["artifacts/"]);
+    assert_eq!(leaves, vec!["config.json", "config.json"]);
+    let nested = store
+        .list_prefixes(Some("artifacts/"), false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(nested.len(), 1);
+    assert!(matches!(&nested[0], PrefixEntry::Leaf((entry, 0)) if entry.id == raw.id));
+
+    let history = store
+        .get_history("config.json", false)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].0.version, first.version);
+    assert_eq!(history[1].0.version, second.version);
+
+    let child_uri =
+        LdsUri::absolute(store.write_layer().unwrap(), &raw.name, &raw.version).to_string();
+    let graph = get_lineage(&[&store], &child_uri, None, None, false, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(graph.len(), 2);
+    assert_eq!(graph[&child_uri].parents, vec![parent_uri.clone()]);
+    assert_eq!(graph[&parent_uri].children, vec![child_uri.clone()]);
+    assert!(graph[&parent_uri].parents.is_empty());
+    assert_eq!(graph[&parent_uri].metadata.id, first.id);
+
+    store
+        .delete(&child_uri, None)
+        .await
+        .expect("delete absolute local URI");
+    assert!(matches!(
+        store.get("artifacts/raw.bin", None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+    assert!(store
+        .list(Some("artifacts/"), false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_prefixes(Some("artifacts/"), false)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .get_history("artifacts/raw.bin", false)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .is_empty());
+    let deleted = store
+        .get_history("artifacts/raw.bin", true)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert!(deleted[0].0.is_deleted);
+    assert_eq!(deleted[0].0.version, raw.version);
+    assert_eq!(deleted[0].0.id, raw.id);
+    assert_eq!(deleted[0].1, 0);
+}
+
+#[tokio::test]
+async fn two_local_layers_newer_upper_wins() {
+    let lower_dir = tempfile::tempdir().unwrap();
+    let upper_dir = tempfile::tempdir().unwrap();
+    let lower_root = file_root(&lower_dir);
+    let upper_root = file_root(&upper_dir);
+    let lower = LiminalDS::new(vec![lower_root.clone()]).await.unwrap();
+    let first = lower
+        .put(
+            "shared",
+            Bytes::from_static(b"lower"),
+            binary_type(),
+            json!({}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+
+    let store = LiminalDS::new(vec![lower_root, upper_root.clone()])
+        .await
+        .unwrap();
+    let second = store
+        .put(
+            "shared",
+            Bytes::from_static(b"upper"),
+            binary_type(),
+            json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(second.version > first.version);
+    let (data, meta, layer) = store.get("shared", None).await.unwrap();
+    assert_eq!(data.as_ref(), b"upper");
+    assert_eq!(meta.id, second.id);
+    assert_eq!(layer, 1);
+    let (data, meta, layer) = store.get("shared", Some(&first.version)).await.unwrap();
+    assert_eq!(data.as_ref(), b"lower");
+    assert_eq!(meta.id, first.id);
+    assert_eq!(layer, 0);
+
+    let history = store
+        .get_history("shared", false)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!((history[0].0.id, history[0].1), (first.id, 0));
+    assert_eq!((history[1].0.id, history[1].1), (second.id, 1));
+    let upper = LiminalDS::new(vec![upper_root]).await.unwrap();
+    assert_eq!(upper.get("shared", None).await.unwrap().1.id, second.id);
+    assert_eq!(lower.get("shared", None).await.unwrap().1.id, first.id);
+}

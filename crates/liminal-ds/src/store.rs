@@ -21,6 +21,7 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
     PrefixEntry,
 };
+use crate::storage::local::LocalStorage;
 use crate::storage::s3::S3Storage;
 use crate::storage::{Storage, StorageEntry, StorageError};
 use crate::timestamp::LdsTimestamp;
@@ -156,21 +157,28 @@ pub struct LiminalDS {
 }
 
 impl LiminalDS {
-    /// Creates a new `LiminalDS` by loading AWS config from the environment.
+    /// Creates a new `LiminalDS` from S3 and local filesystem roots.
     ///
-    /// Roots are validated before loading configuration. Only S3 locations
-    /// currently have a backend, e.g. `s3://mybucket/myprefix`.
+    /// Roots are validated before creating backends. AWS configuration is loaded
+    /// from the environment only when S3 roots are present, with a shared client.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
         let layers: Vec<_> = layers.iter().map(|root| Layer::parse(root)).collect::<Result<_, _>>()?;
-        let roots: Vec<_> = layers.iter().map(|layer| match layer.location() {
-            Location::S3 { bucket, prefix } => Ok((bucket.as_str(), prefix.as_str())),
-            Location::Local { .. } => Err(LiminalDsError::Storage(format!(
-                "no storage backend for root '{}'", layer.root()
-            ))),
-        }).collect::<Result<_, _>>()?;
-        let storages = S3Storage::new(&roots).await
-            .into_iter().map(|storage| Arc::new(storage) as Arc<dyn Storage>).collect();
+        let roots: Vec<_> = layers.iter().filter_map(|layer| match layer.location() {
+            Location::S3 { bucket, prefix } => Some((bucket.as_str(), prefix.as_str())),
+            Location::Local { .. } => None,
+        }).collect();
+        let mut s3_storages = if roots.is_empty() {
+            Vec::new()
+        } else {
+            S3Storage::new(&roots).await
+        }.into_iter();
+        let storages = layers.iter().map(|layer| match layer.location() {
+            Location::S3 { .. } => Arc::new(
+                s3_storages.next().expect("S3 storage for each S3 root")
+            ) as Arc<dyn Storage>,
+            Location::Local { path } => Arc::new(LocalStorage::new(path)) as Arc<dyn Storage>,
+        }).collect();
         let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
         Ok(store)
