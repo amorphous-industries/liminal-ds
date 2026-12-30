@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use async_stream::try_stream;
 use aws_sdk_s3::{
-    error::SdkError, operation::get_object::GetObjectError, primitives::ByteStream, Client,
+    error::SdkError, operation::get_object::GetObjectError,
+    operation::list_objects_v2::ListObjectsV2Output, primitives::ByteStream, Client,
 };
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
@@ -91,16 +92,15 @@ impl S3Storage {
             .to_owned()
     }
 
-    fn entries<'a>(
+    fn pages<'a>(
         &'a self,
         prefix: &'a str,
-        delimited: bool,
-    ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
+        delimiter: Option<&'static str>,
+    ) -> BoxStream<'a, Result<ListObjectsV2Output, StorageError>> {
         Box::pin(try_stream! {
             let started = Instant::now();
             let full_prefix = self.full_key(prefix);
-            let delimiter = delimited.then_some("/");
-            debug!(bucket = %self.bucket, %full_prefix, delimited, "S3 list started");
+            debug!(bucket = %self.bucket, %full_prefix, ?delimiter, "S3 list started");
             let mut page = self.client.list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(&full_prefix)
@@ -132,24 +132,8 @@ impl S3Storage {
                     None
                 };
 
-                let mut entries: Vec<StorageEntry> = page.contents().iter()
-                    .filter_map(|object| object.key())
-                    .map(|key| StorageEntry::Key(self.relative_key(key)))
-                    .collect();
-                if delimited {
-                    entries.extend(page.common_prefixes().iter()
-                        .filter_map(|common| common.prefix())
-                        .map(|prefix| StorageEntry::Prefix(self.relative_key(prefix))));
-                    entries.sort_by(|a, b| {
-                        let (StorageEntry::Key(a) | StorageEntry::Prefix(a)) = a;
-                        let (StorageEntry::Key(b) | StorageEntry::Prefix(b)) = b;
-                        a.as_bytes().cmp(b.as_bytes())
-                    });
-                }
-                for entry in entries {
-                    count += 1;
-                    yield entry;
-                }
+                count += page.contents().len() + page.common_prefixes().len();
+                yield page;
                 match prefetch {
                     Some(task) => {
                         page = task.await_result().await.map_err(|e| {
@@ -216,19 +200,44 @@ impl Storage for S3Storage {
     }
 
     fn list<'a>(&'a self, prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
-        Box::pin(self.entries(prefix, false).map(|entry| {
-            entry.map(|entry| match entry {
-                StorageEntry::Key(key) => key,
-                StorageEntry::Prefix(_) => unreachable!("flat listing contains only keys"),
-            })
-        }))
+        Box::pin(try_stream! {
+            let mut pages = self.pages(prefix, None);
+            while let Some(page) = pages.next().await {
+                let page = page?;
+                for object in page.contents() {
+                    if let Some(key) = object.key() {
+                        yield self.relative_key(key);
+                    }
+                }
+            }
+        })
     }
 
     fn list_delimited<'a>(
         &'a self,
         prefix: &'a str,
     ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
-        self.entries(prefix, true)
+        Box::pin(try_stream! {
+            let mut pages = self.pages(prefix, Some("/"));
+            while let Some(page) = pages.next().await {
+                let page = page?;
+                let mut entries: Vec<StorageEntry> = page.contents().iter()
+                    .filter_map(|object| object.key())
+                    .map(|key| StorageEntry::Key(self.relative_key(key)))
+                    .collect();
+                entries.extend(page.common_prefixes().iter()
+                    .filter_map(|common| common.prefix())
+                    .map(|prefix| StorageEntry::Prefix(self.relative_key(prefix))));
+                entries.sort_by(|a, b| {
+                    let (StorageEntry::Key(a) | StorageEntry::Prefix(a)) = a;
+                    let (StorageEntry::Key(b) | StorageEntry::Prefix(b)) = b;
+                    a.as_bytes().cmp(b.as_bytes())
+                });
+                for entry in entries {
+                    yield entry;
+                }
+            }
+        })
     }
 }
 

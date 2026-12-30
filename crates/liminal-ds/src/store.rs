@@ -174,6 +174,11 @@ impl LiminalDS {
         LiminalDS { storages, layers }
     }
 
+    fn write_target(&self) -> Result<(usize, &Layer), LiminalDsError> {
+        self.layers.iter().enumerate().next_back()
+            .ok_or_else(|| LiminalDsError::Storage("no layers configured".into()))
+    }
+
     /// Writes a new version of `name` with the given data payload.
     ///
     /// Write ordering: data → metadata → objects (the objects key is the commit point).
@@ -186,16 +191,13 @@ impl LiminalDS {
         content_type: ContentType,
         user_metadata: serde_json::Value,
     ) -> Result<SystemMetadata, LiminalDsError> {
-        let layer = self
-            .layers
-            .last()
-            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
+        let (layer_idx, layer) = self.write_target()?;
 
         let name = validate_write_target(name, layer)?;
         validate_parent_uris(&user_metadata)?;
         let id = Uuid::new_v4();
 
-        let storage = self.storages.last().expect("write layer has storage");
+        let storage = &self.storages[layer_idx];
 
         let version = LdsTimestamp::now();
         let metadata = SystemMetadata {
@@ -812,20 +814,6 @@ impl LiminalDS {
         Ok(last.map(|(entry, _)| (entry.version, entry.id)))
     }
 
-    /// Write a deletion marker for `(name, version, id)` to the write layer.
-    ///
-    /// This is the shared implementation used by [`delete`] and [`batch_delete`].
-    async fn write_deletion_marker(
-        &self,
-        name: &str,
-        version: &LdsTimestamp,
-        id: &Uuid,
-    ) -> Result<(), LiminalDsError> {
-        let layer_idx = self.storages.len().checked_sub(1)
-            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
-        self.write_deletion_marker_to(name, version, id, layer_idx).await
-    }
-
     /// Write a deletion marker to a pre-resolved layer index.
     ///
     /// This avoids redundant write-layer resolution when called in a loop
@@ -863,10 +851,7 @@ impl LiminalDS {
         version: Option<&LdsTimestamp>,
     ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
-        let layer = self
-            .layers
-            .last()
-            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
+        let (layer_idx, layer) = self.write_target()?;
 
         let (name, effective_version) = resolve_delete_target(name, version, layer)?;
 
@@ -890,7 +875,7 @@ impl LiminalDS {
             },
         };
 
-        self.write_deletion_marker(&name, &version, &id).await?;
+        self.write_deletion_marker_to(&name, &version, &id, layer_idx).await?;
 
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
@@ -938,16 +923,13 @@ impl LiminalDS {
         }
 
         // Resolve write layer once for the whole batch.
-        let layer = match self.layers.last() {
-            Some(l) => l,
-            None => {
-                let msg = "no layers configured".to_string();
-                result.errors.push(("batch_delete".to_string(), LiminalDsError::Storage(msg)));
+        let (layer_idx, layer) = match self.write_target() {
+            Ok(target) => target,
+            Err(error) => {
+                result.errors.push(("batch_delete".into(), error));
                 return result;
             }
         };
-
-        let layer_idx = self.layers.len() - 1;
 
         // Collect all targets keyed by (canonical_name, version) to
         // deduplicate across fields while allowing multiple versions of
@@ -1342,7 +1324,7 @@ impl LiminalDS {
     ///
     /// Returns `None` if no layers are configured.
     pub fn write_layer(&self) -> Option<&Layer> {
-        self.layers.last()
+        self.write_target().ok().map(|(_, layer)| layer)
     }
 
     /// Returns a reference to a layer by index.
