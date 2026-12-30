@@ -97,19 +97,6 @@ impl Storage for LocalStorage {
             let temporary_directory = self.root.join(".tmp");
             tokio::task::spawn_blocking(move || {
                 let parent = path.parent().expect("key has a parent directory");
-                let mut boundary = parent;
-                loop {
-                    match std::fs::metadata(boundary) {
-                        Ok(_) => break,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            boundary = boundary.parent().ok_or_else(|| io_error(boundary, error))?;
-                        }
-                        Err(error) => return Err(io_error(boundary, error)),
-                    }
-                }
-                let temporary_missing = !temporary_directory
-                    .try_exists()
-                    .map_err(|error| io_error(&temporary_directory, error))?;
                 std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
                 std::fs::create_dir_all(&temporary_directory)
                     .map_err(|error| io_error(&temporary_directory, error))?;
@@ -125,19 +112,12 @@ impl Storage for LocalStorage {
                     .map_err(|error| io_error(&temporary, error))?;
                 std::fs::rename(&temporary, &path).map_err(|error| io_error(&path, error))?;
 
-                // Persist the rename and new directories through the existing boundary,
-                // including directories a concurrent creator may have made for us.
+                // A visible directory may have an unsynced parent from a concurrent
+                // creator. Persist the rename and every ancestor through /, including
+                // the store root and its parents, which create_dir_all may also create.
                 sync_directory(&temporary_directory)?;
-                let mut root_synced = false;
                 for directory in parent.ancestors() {
                     sync_directory(directory)?;
-                    root_synced |= directory == temporary_directory.parent().unwrap();
-                    if directory == boundary {
-                        break;
-                    }
-                }
-                if temporary_missing && !root_synced {
-                    sync_directory(temporary_directory.parent().unwrap())?;
                 }
                 Ok(())
             })

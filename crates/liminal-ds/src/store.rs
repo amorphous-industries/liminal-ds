@@ -18,8 +18,8 @@ use crate::json_codec;
 use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
-    PrefixEntry,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, validate_item_name, ListEntry,
+    ParsedObjectKey, PrefixEntry,
 };
 use crate::storage::local::LocalStorage;
 use crate::storage::s3::S3Storage;
@@ -498,7 +498,7 @@ impl LiminalDS {
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
-    /// globally sorted by `(name, version)`, with cross-layer dedup (highest
+    /// globally sorted by index key through the version, with cross-layer dedup (highest
     /// `layer_idx` wins) and same-layer dedup (deletion markers win).
     ///
     /// **All versions** of each item are included — callers that want only the
@@ -524,7 +524,7 @@ impl LiminalDS {
     /// hierarchy under `prefix`.
     ///
     /// Uses S3's `Delimiter` parameter for server-side grouping.
-    /// Leaf entries are yielded first (globally sorted), followed by
+    /// Leaf entries are yielded first (in index-key order through the version), followed by
     /// directory prefixes.
     pub fn list_prefixes(
         &self,
@@ -601,7 +601,7 @@ impl LiminalDS {
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
-    /// sorted by `(name, version)`, with cross-layer dedup applied.
+    /// sorted by index key through the version, with cross-layer dedup applied.
     ///
     /// Metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
@@ -960,6 +960,10 @@ impl LiminalDS {
             {
                 Ok(entries) => {
                     for (entry, _layer_idx) in entries {
+                        if let Err(error) = validate_item_name(&entry.name) {
+                            result.errors.push((entry.name, error));
+                            continue;
+                        }
                         targets
                             .entry((entry.name, entry.version))
                             .or_insert(entry.id);
@@ -1414,8 +1418,8 @@ impl LiminalDS {
     }
 }
 
-/// Wrapper for the min-heap: ordered by `ListEntry` with a reversed `Ord`
-/// impl so `BinaryHeap` (a max-heap) yields the smallest entry first.
+/// Wrapper for the min-heap: reversed index-key order through the version
+/// so `BinaryHeap` (a max-heap) yields the smallest key first.
 struct HeapItem {
     entry: ListEntry,
     layer_idx: usize,
@@ -1438,12 +1442,13 @@ impl PartialOrd for HeapItem {
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse because BinaryHeap is a max-heap — we want the smallest
-        // (name, version) to come out first.  Break ties by layer_idx
-        // (higher layer wins) so adjacency_dedup sees the winner first.
-        other
-            .entry
-            .cmp(&self.entry)
+        // Reverse index-key order through the version for the max-heap.
+        // Include the delimiter so distinct names follow backend key order;
+        // it is forbidden inside names, so equal sequences mean equal names.
+        // Break ties by layer_idx (higher layer wins).
+        other.entry.name.bytes().chain(b".LDS".iter().copied())
+            .cmp(self.entry.name.bytes().chain(b".LDS".iter().copied()))
+            .then_with(|| other.entry.cmp(&self.entry))
             .then(self.layer_idx.cmp(&other.layer_idx))
     }
 }
@@ -1451,7 +1456,7 @@ impl Ord for HeapItem {
 /// K-way merge of k sorted streams into a single globally-sorted stream.
 ///
 /// Each input stream must yield `(ListEntry, layer_idx)` pairs in sorted
-/// order (by name, then version). The output is globally sorted.
+/// index-key order through the version. The output preserves that order.
 fn kway_merge<'a>(
     streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>>,
 ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
@@ -1485,8 +1490,8 @@ fn kway_merge<'a>(
 /// latest.  Both `list` and `get_history` yield every `(name, version)` pair;
 /// this function only resolves which *layer's copy* of a given pair wins.
 ///
-/// Since the input is sorted by `(name, version)`, entries sharing the same
-/// key are adjacent. For each group:
+/// Since the input is in index-key order through the version, entries sharing
+/// the same `(name, version)` are adjacent. For each group:
 /// - Highest `layer_idx` wins across layers.
 /// - Deletion markers win within the same layer.
 /// - If the winner is a deletion and `include_deleted` is false, it is skipped.

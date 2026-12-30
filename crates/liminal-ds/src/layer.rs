@@ -35,6 +35,9 @@ impl Layer {
             }
             Location::S3 { bucket: bucket.to_owned(), prefix: prefix.to_owned() }
         } else if let Some(path) = canonical.strip_prefix("file://") {
+            if path.contains('?') {
+                return Err(invalid("reserved query delimiter"));
+            }
             let Some(segments) = path.strip_prefix('/') else {
                 return Err(invalid("local path must be absolute"));
             };
@@ -76,7 +79,7 @@ mod tests {
         }
         for root in [
             "s3://", "s3:///p", "s3://b//p", "file://rel/path", "file:///",
-            "file:///a/../b", "gs://b", "/abs/path",
+            "file:///a/../b", "file:///tmp/store?blue", "gs://b", "/abs/path",
         ] {
             assert!(matches!(Layer::parse(root), Err(LiminalDsError::InvalidRoot { .. })), "{root}");
         }

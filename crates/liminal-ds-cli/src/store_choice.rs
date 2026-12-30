@@ -130,26 +130,6 @@ fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Result<Op
 mod tests {
     use super::*;
 
-    #[test]
-    fn root_matching() {
-        let config = vec![
-            "s3://bucket/project".to_string(),
-            "file:///data".to_string(),
-            "file:///data/store".to_string(),
-        ];
-        for (uri, expected) in [
-            ("lds://s3:bucket/project", "s3://bucket/project"),
-            ("lds://file:/data/store", "file:///data/store"),
-            ("lds://file:/data/store/a/b", "file:///data/store"),
-        ] {
-            let uri = LdsUri::parse(uri).unwrap();
-            assert_eq!(
-                matching_root(&uri, &config, &[]).unwrap().as_deref(),
-                Some(expected),
-            );
-        }
-    }
-
     #[tokio::test]
     async fn store_selection() {
         let mut choice = StoreChoice::new(vec![
@@ -159,8 +139,13 @@ mod tests {
         choice.config = Some(vec![
             "s3://bucket".to_string(),
             "s3://bucket/project".to_string(),
+            "file:///data".to_string(),
+            "file:///data/store".to_string(),
         ]);
         for (name, expected) in [
+            ("lds://s3:bucket/project", vec!["s3://bucket/project"]),
+            ("lds://file:/data/store", vec!["file:///data/store"]),
+            ("lds://file:/data/store/a/b", vec!["file:///data/store"]),
             (
                 "lds://s3:bucket/project/deep/item",
                 vec!["s3://bucket/project/deep"],

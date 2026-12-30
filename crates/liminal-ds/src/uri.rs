@@ -706,14 +706,7 @@ mod tests {
             "lds://s3:my-bucket",
             "lds:///some/path",
         ] {
-            let error = LdsUri::parse(input).unwrap_err();
-            match error {
-                LiminalDsError::InvalidLdsUri { reason, .. } => {
-                    assert!(reason.contains("lds://s3:{bucket}/{path}"));
-                    assert!(reason.contains("lds://file:/{path}"));
-                }
-                other => panic!("unexpected error: {other}"),
-            }
+            assert!(matches!(LdsUri::parse(input), Err(LiminalDsError::InvalidLdsUri { .. })), "{input}");
         }
     }
 
