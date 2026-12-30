@@ -6,6 +6,7 @@ use arrow::datatypes::*;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
+use icu_properties::{props::GeneralCategory, CodePointMapData};
 use liminal_ds::{BatchDeleteResult, ContentType, ListEntry, SystemMetadata};
 use liminal_ds_deleter::HardDeleteResult;
 use serde_json::{json, Map, Value};
@@ -220,6 +221,7 @@ fn repr_string(value: &str) -> String {
         '\''
     };
     let mut result = String::from(quote);
+    let categories = CodePointMapData::<GeneralCategory>::new();
     for ch in value.chars() {
         match ch {
             '\\' => result.push_str("\\\\"),
@@ -230,13 +232,18 @@ fn repr_string(value: &str) -> String {
                 result.push('\\');
                 result.push(c);
             }
-            c if c.is_control() && (c as u32) <= 255 => {
-                result.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control()
-                || (c.is_whitespace() && c != ' ')
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') =>
+            c if c != ' '
+                && matches!(
+                    categories.get(c),
+                    GeneralCategory::Control
+                        | GeneralCategory::Format
+                        | GeneralCategory::PrivateUse
+                        | GeneralCategory::Unassigned
+                        | GeneralCategory::Surrogate
+                        | GeneralCategory::SpaceSeparator
+                        | GeneralCategory::LineSeparator
+                        | GeneralCategory::ParagraphSeparator
+                ) =>
             {
                 if (c as u32) <= 255 {
                     result.push_str(&format!("\\x{:02x}", c as u32));

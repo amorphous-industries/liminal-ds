@@ -1934,6 +1934,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "icu_properties",
  "liminal-ds",
  "liminal-ds-deleter",
  "serde",

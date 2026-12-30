@@ -31,9 +31,9 @@ environments.
 | `make rust-test` | Unit tests for the core library, hard-delete crate and CLI. | Rust unit tests only. |
 | `make python-test` | pytest on `crates/liminal-ds-py/tests/test_unit.py`. | Binding unit tests. |
 
-The verify stage runs `make check`, `cargo check --workspace --all-targets`
-(which also compiles the bindings and the integration tests), `py_dev_env` and
-`make test`.
+The verify stage runs `py_dev_env` first, then `make check`,
+`cargo check --workspace --all-targets` (which also compiles the bindings and
+the integration tests) and `make test`.
 
 Do **not** run `make integration-test`,
 `make notebook-test`, `cargo test -- --ignored` or the `test_integration.py`

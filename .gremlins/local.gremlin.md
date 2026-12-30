@@ -40,9 +40,9 @@ prompt-files[]: plan.md
 # @use implement-and-qa
 
 ```config
+options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: cargo check -q --workspace --all-targets
-options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 test
 ```
 

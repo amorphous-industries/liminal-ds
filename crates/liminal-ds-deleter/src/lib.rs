@@ -63,19 +63,23 @@ pub async fn hard_delete(
         return Err(HardDeleteError::LayerCount(layers.len()));
     }
     let layer = &layers[0];
-    let prefix = if target.starts_with("lds://") {
+    let prefix = if target.starts_with("lds://") || target.contains('?') {
         let uri =
             LdsUri::parse(target).map_err(|e| HardDeleteError::InvalidTarget(e.to_string()))?;
-        if uri.version.is_some() {
+        if uri.is_versioned() {
             return Err(HardDeleteError::InvalidTarget(
                 "version-pinned URIs are not supported".to_string(),
             ));
         }
-        uri.resolve_best(layers)
-            .map(|(_, name)| name)
-            .ok_or_else(|| {
-                HardDeleteError::InvalidTarget("URI does not match the store layer".to_string())
-            })?
+        if uri.is_absolute() {
+            uri.resolve_best(layers)
+                .map(|(_, name)| name)
+                .ok_or_else(|| {
+                    HardDeleteError::InvalidTarget("URI does not match the store layer".to_string())
+                })?
+        } else {
+            target.to_string()
+        }
     } else {
         target.to_string()
     };
@@ -135,16 +139,13 @@ pub async fn hard_delete(
 
     let mut keys = Vec::new();
     for (name, versions, latest_live) in ordered_groups {
-        let planned = plan_keys(layer, versions, latest_live);
+        let marker = latest_live.filter(|_| dry_run || logically_deleted.contains(name));
+        let planned = plan_keys(layer, versions, marker);
         result.items.push(ItemDeleteDetail {
             name: name.clone(),
             versions_found: versions.len(),
             s3_keys_targeted: planned.len(),
-            logical_delete_performed: if dry_run {
-                latest_live.is_some()
-            } else {
-                logically_deleted.contains(name)
-            },
+            logical_delete_performed: marker.is_some(),
         });
         keys.extend(planned);
     }
@@ -183,13 +184,24 @@ pub async fn hard_delete(
     }))
     .buffer_unordered(16);
     futures_util::pin_mut!(requests);
-    while let Some((sent, response)) = requests.try_next().await? {
-        result.total_s3_keys_deleted += sent - response.errors().len();
-        for error in response.errors() {
-            result
-                .failed_keys
-                .push(format!("s3://{bucket}/{}", error.key().unwrap_or_default()));
+    let mut request_error = None;
+    while let Some(response) = requests.next().await {
+        match response {
+            Err(error) => {
+                request_error.get_or_insert(error);
+            }
+            Ok((sent, response)) => {
+                result.total_s3_keys_deleted += sent - response.errors().len();
+                for error in response.errors() {
+                    result
+                        .failed_keys
+                        .push(format!("s3://{bucket}/{}", error.key().unwrap_or_default()));
+                }
+            }
         }
+    }
+    if let Some(error) = request_error {
+        return Err(error);
     }
     result.total_s3_keys_failed = result.failed_keys.len();
     Ok(result)

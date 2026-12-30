@@ -17,4 +17,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 futures-util = "0.3"
 chrono = "0.4"
+icu_properties = "2.1"
 arrow = { version = "54", features = ["ipc"] }

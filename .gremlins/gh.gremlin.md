@@ -115,9 +115,9 @@ If the plan references an existing issue or PR, mention it early in the body (e.
 # @use implement-and-qa
 
 ```config
+options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: cargo check -q --workspace --all-targets
-options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 test
 ```
 
@@ -166,9 +166,9 @@ options.findings: artifact://github-review-content.md
 
 ```config
 options.artifact_ns: github/
+options.cmds[]: py_dev_env
 options.cmds[]: make -j8 check
 options.cmds[]: cargo check -q --workspace --all-targets
-options.cmds[]: py_dev_env
 options.cmds[]: make -j8 test
 ```
 

@@ -107,6 +107,11 @@ fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Option<St
             continue;
         }
         let layer = Layer::new(root.clone());
+        if let Some((bucket, prefix)) = layer.bucket_and_prefix() {
+            if Some(bucket) == uri.bucket.as_deref() && prefix == uri.name {
+                return Some(root.clone());
+            }
+        }
         if let Some((length, _)) = uri.resolve_best(&[layer]) {
             if best
                 .as_ref()

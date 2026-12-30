@@ -100,7 +100,7 @@ timeout: 900
 ```
 
 ```run
-(make -j8 check && cargo check -q --workspace --all-targets && py_dev_env && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
+(py_dev_env && make -j8 check && cargo check -q --workspace --all-targets && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
 ## @agent fix
@@ -395,7 +395,7 @@ timeout: 900
 ```
 
 ```run
-(make -j8 check && cargo check -q --workspace --all-targets && py_dev_env && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
+(py_dev_env && make -j8 check && cargo check -q --workspace --all-targets && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
 ## @agent fix
