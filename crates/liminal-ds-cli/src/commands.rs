@@ -1,6 +1,8 @@
 //! Command options, validation, and store operations. Rendering belongs to output.
+use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{self, IsTerminal, Read};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -19,9 +21,9 @@ type Records<'a> = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'a>>;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List items in the store.
+    /// List items in the store. With --json, print one JSON object per line.
     Ls(ListOptions),
-    /// Show version history of an item (newest first).
+    /// Show version history oldest first. With --json, print one JSON object per line.
     History(HistoryOptions),
     /// Show metadata without downloading data.
     Info(ItemOptions),
@@ -65,9 +67,12 @@ pub struct HistoryOptions {
     /// Include deletion markers.
     #[arg(short = 'a', long)]
     include_deleted: bool,
-    /// Max versions to show.
-    #[arg(long, allow_hyphen_values = true)]
-    limit: Option<i64>,
+    /// Show the oldest N versions (at least 1).
+    #[arg(long, conflicts_with = "last")]
+    limit: Option<NonZeroUsize>,
+    /// Show the newest N versions, oldest first (at least 1).
+    #[arg(long)]
+    last: Option<NonZeroUsize>,
 }
 
 #[derive(Args)]
@@ -226,20 +231,29 @@ async fn history(store: &LiminalDS, options: &HistoryOptions, json: bool) -> Res
                 }),
         )
     };
-    let mut items = Vec::new();
-    while let Some(entry) = entries.next().await {
-        items.push(entry?);
+    let mut emit = output::history(json, options.long, options.include_deleted);
+    if let Some(last) = options.last {
+        let mut items = VecDeque::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry?;
+            if items.len() == last.get() {
+                items.pop_front();
+            }
+            items.push_back(entry);
+        }
+        for entry in items {
+            emit(entry)?;
+        }
+    } else {
+        let mut count = 0;
+        while let Some(entry) = entries.next().await {
+            emit(entry?)?;
+            count += 1;
+            if options.limit.is_some_and(|limit| count >= limit.get()) {
+                break;
+            }
+        }
     }
-    items.reverse();
-    if let Some(limit) = options.limit {
-        let end = if limit < 0 {
-            items.len().saturating_sub(limit.unsigned_abs() as usize)
-        } else {
-            limit as usize
-        };
-        items.truncate(end);
-    }
-    output::history(items, json, options.long, options.include_deleted)?;
     Ok(())
 }
 

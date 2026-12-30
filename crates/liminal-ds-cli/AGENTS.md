@@ -20,6 +20,14 @@ from the original CLI are clap help/version, `Error:` messages instead of
 tracebacks, Arrow type/cell display, URI-sorted lineage, and the corrected
 Feather get/put and compression handling.
 
+`history` displays versions oldest first. `--limit N` selects the oldest N;
+`--last N` selects the newest N, still displayed oldest first. Both accept
+positive unsigned integers and are mutually exclusive.
+
+With `--json`, `ls` and `history` emit JSONL: one JSON object per line, with
+no array wrapper and no output for empty results. Other commands retain their
+existing JSON shapes; `cat` retains its content output.
+
 ## Checks
 
 Run `cargo test -p liminal-ds-cli --bin lds` for rendering and store-choice

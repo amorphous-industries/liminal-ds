@@ -472,6 +472,12 @@ maturin develop
 Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`.
 Add `--no-default-features` to build `lds` without S3 or the AWS SDK.
 
+`lds history NAME` streams versions oldest first. Use `--limit N` for the
+oldest N versions or `--last N` for the newest N, still oldest first. Both
+counts must be at least 1, and the options are mutually exclusive.
+With `--json`, `lds ls` and `lds history` stream one JSON object per line
+(JSONL), without an array wrapper. Other commands keep their existing JSON output.
+
 ### Notebooks
 
 Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them locally:

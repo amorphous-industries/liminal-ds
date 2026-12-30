@@ -16,6 +16,10 @@ impl Drop for TempDir {
     }
 }
 
+fn json_lines(output: &str) -> serde_json::Result<Vec<Value>> {
+    output.lines().map(serde_json::from_str).collect()
+}
+
 /// Requires AWS credentials with read/write access to test-liminal-ds.
 #[tokio::test]
 #[ignore]
@@ -81,26 +85,38 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         "--user-metadata",
         r#"{"author":"é"}"#,
     ]))?;
+    std::fs::write(&json_file, br#"{"revision": 3}"#)?;
+    let third: Value = serde_json::from_str(&run(&[
+        "--json",
+        "put",
+        json_name,
+        json_path,
+        "--user-metadata",
+        r#"{"author":"é"}"#,
+    ]))?;
     let first_version = first["version"].as_str().expect("first version");
     let second_version = second["version"].as_str().expect("second version");
+    let third_version = third["version"].as_str().expect("third version");
     assert!(first_version < second_version);
+    assert!(second_version < third_version);
     run(&["put", feather_name, feather_path]);
 
     assert_eq!(run(&["ls"]), "items/\n");
-    let listed: Value = serde_json::from_str(&run(&["--json", "ls", "-R", "-l"]))?;
-    let entries = listed.as_array().expect("recursive listing is an array");
-    assert_eq!(entries.len(), 3);
+    let entries = json_lines(&run(&["--json", "ls", "-R", "-l"]))?;
+    assert_eq!(entries.len(), 4);
     assert_eq!(entries[0]["name"], json_name);
     assert_eq!(entries[0]["version"], first_version);
     assert_eq!(entries[1]["version"], second_version);
-    assert_eq!(entries[2]["name"], feather_name);
+    assert_eq!(entries[2]["name"], json_name);
+    assert_eq!(entries[2]["version"], third_version);
+    assert_eq!(entries[3]["name"], feather_name);
     assert!(entries.iter().all(|entry| entry["uri"].as_str().is_some()));
 
     let info_text = run(&["--json", "info", json_name]);
     assert!(info_text.contains("\\u00e9"));
     assert!(!info_text.contains('é'));
     let info: Value = serde_json::from_str(&info_text)?;
-    assert_eq!(info["version"], second_version);
+    assert_eq!(info["version"], third_version);
     assert_eq!(info["user_metadata"], json!({"author": "é"}));
     assert_eq!(info["is_deleted"], false);
     let expected_fields = [
@@ -132,7 +148,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert!(long_listing.contains("{'type': 'json', 'compression': 'none'}"));
     assert!(long_listing.contains("{'type': 'json', 'compression': 'zstd'}"));
     let content: Value = serde_json::from_str(&run(&["cat", json_name]))?;
-    assert_eq!(content, json!({"revision": 2}));
+    assert_eq!(content, json!({"revision": 3}));
     let feather_text = run(&["cat", feather_name]);
     assert!(feather_text.starts_with("rows: 2  columns: 2\n"));
     assert!(feather_text.contains("number: Int64"));
@@ -140,10 +156,33 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert!(feather_text.contains("first"));
     assert!(feather_text.ends_with("(2 rows × 2 columns)\n"));
 
-    let history = run(&["history", json_name]);
-    let newest = history.find(second_version).unwrap();
-    let oldest = history.find(first_version).unwrap();
-    assert!(newest < oldest, "history is newest first");
+    let all_versions = [first_version, second_version, third_version];
+    for (options, expected) in [
+        (vec![], all_versions.to_vec()),
+        (vec!["--limit", "2"], vec![first_version, second_version]),
+        (vec!["--last", "2"], vec![second_version, third_version]),
+    ] {
+        let mut args = vec!["history", json_name];
+        args.extend(options);
+        let history = run(&args);
+        let text_versions: Vec<_> = history
+            .lines()
+            .filter_map(|line| {
+                all_versions
+                    .iter()
+                    .copied()
+                    .find(|version| line.contains(version))
+            })
+            .collect();
+        assert_eq!(text_versions, expected, "text history {args:?}");
+    }
+    let records = json_lines(&run(&["--json", "history", json_name]))?;
+    let json_versions: Vec<_> = records
+        .iter()
+        .map(|record| record["version"].as_str().expect("history version"))
+        .collect();
+    assert_eq!(json_versions, all_versions, "JSON history");
+    assert!(records.iter().all(|record| record["name"] == json_name));
     assert_eq!(run(&["layers"]), format!("{root}\n"));
     run(&["get", feather_name, "-o", download_path]);
     let downloaded = feather::decode(&std::fs::read(&download_file)?)?;
@@ -151,14 +190,16 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_eq!(run(&["rm", json_name]), format!("deleted: {json_name}\n"));
     let listing_args = ["ls", "-R", "-a", "--json", "items/"];
-    let before: Value = serde_json::from_str(&run(&listing_args))?;
-    let versions = before.as_array().expect("all-version listing is an array");
-    assert_eq!(versions.len(), 3);
+    let before = json_lines(&run(&listing_args))?;
+    let versions = &before;
+    assert_eq!(versions.len(), 4);
     assert_eq!(versions[0]["name"], json_name);
     assert_eq!(versions[0]["version"], first_version);
     assert_eq!(versions[1]["name"], json_name);
     assert_eq!(versions[1]["version"], second_version);
-    assert_eq!(versions[2]["name"], feather_name);
+    assert_eq!(versions[2]["name"], json_name);
+    assert_eq!(versions[2]["version"], third_version);
+    assert_eq!(versions[3]["name"], feather_name);
     let preview: Value = serde_json::from_str(&run(&[
         "--json",
         "rm",
@@ -175,9 +216,10 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     preview_names.sort_unstable();
     assert_eq!(preview_names, vec![json_name, feather_name]);
-    let after: Value = serde_json::from_str(&run(&listing_args))?;
+    let after = json_lines(&run(&listing_args))?;
     assert_eq!(after, before, "dry run must not change any listed version");
     run(&["rm", "--hard", "-R", "items/"]);
-    assert_eq!(run(&listing_args), "[]\n");
+    let empty_listing = run(&listing_args);
+    assert_eq!(empty_listing, "");
     Ok(())
 }

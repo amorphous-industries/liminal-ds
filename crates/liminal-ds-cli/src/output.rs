@@ -560,7 +560,7 @@ pub struct Listing {
 }
 
 enum ListingMode {
-    Json(Vec<Value>),
+    Json,
     Names,
     Table(StreamingTable<io::Stdout>),
 }
@@ -568,7 +568,7 @@ enum ListingMode {
 impl Listing {
     pub fn new(json: bool, recursive: bool, long: bool, include_deleted: bool) -> Self {
         let mode = if json {
-            ListingMode::Json(Vec::new())
+            ListingMode::Json
         } else if !recursive && !long && !include_deleted {
             ListingMode::Names
         } else {
@@ -579,7 +579,7 @@ impl Listing {
 
     pub fn add(&mut self, entry: Value) -> io::Result<()> {
         match &mut self.mode {
-            ListingMode::Json(items) => items.push(entry),
+            ListingMode::Json => line(&json_text(&entry, false, 0))?,
             ListingMode::Names => line(entry["name"].as_str().unwrap_or_default())?,
             ListingMode::Table(table) => {
                 if entry["type"] == "prefix" {
@@ -593,28 +593,33 @@ impl Listing {
         Ok(())
     }
 
-    pub fn finish(self) -> io::Result<()> {
-        match self.mode {
-            ListingMode::Json(items) => emit_json(&Value::Array(items)),
-            ListingMode::Names => Ok(()),
-            ListingMode::Table(mut table) => table.flush(),
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.mode {
+            ListingMode::Json | ListingMode::Names => Ok(()),
+            ListingMode::Table(table) => table.flush(),
         }
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.flush()
     }
 }
 
-pub fn history(items: Vec<Value>, json: bool, long: bool, include_deleted: bool) -> io::Result<()> {
-    if json {
-        return emit_json(&Value::Array(items));
-    }
+pub fn history(json: bool, long: bool, include_deleted: bool) -> impl FnMut(Value) -> io::Result<()> {
     let mut columns = columns(long);
     if include_deleted {
         columns.push("is_deleted");
     }
-    let mut table = StreamingTable::new(columns, io::stdout());
-    for entry in items {
-        table.add(&entry)?;
+    let mode = if json {
+        ListingMode::Json
+    } else {
+        ListingMode::Table(StreamingTable::new(columns, io::stdout()))
+    };
+    let mut listing = Listing { mode };
+    move |entry| {
+        listing.add(entry)?;
+        listing.flush()
     }
-    table.flush()
 }
 
 fn table_text(
