@@ -431,7 +431,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 
 ### Hard Deletion (`liminal-ds-deleter`)
 
-LiminalDS is append-only — `delete()` writes a deletion marker but never removes stored objects. Use `lds rm --hard -R` to physically remove all S3 objects for matched items:
+LiminalDS is append-only — `delete()` writes a deletion marker but never removes stored objects. Use `lds rm --hard -R` to physically remove all stored keys (S3 objects or local files) for matched items:
 
 ```bash
 # Preview deletion without mutating anything.
@@ -441,9 +441,9 @@ lds --store s3://mybucket/myapp/store rm --hard -R --dry-run sensors/temperature
 lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 ```
 
-The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one layer. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `metadata/`, `data/`). Passing `true` for `dry_run` reports what would be deleted without making changes.
+The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It first writes a logical deletion marker for any live items, then physically removes all associated keys (`objects/`, `metadata/`, `data/`). On local storage, it also prunes empty directories beneath those layout roots, preserving the store root and the `objects/`, `metadata/`, and `data/` roots. Passing `true` for `dry_run` reports what would be deleted without making changes.
 
-The returned `HardDeleteResult` contains the number of S3 keys removed in `total_s3_keys_deleted` and per-item details in `items`. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
+The returned `HardDeleteResult` contains backend-neutral counters `total_keys_deleted` and `total_keys_failed`, plus per-item details in `items`, including `keys_targeted`. In a dry run, `total_keys_deleted` reports the planned key count rather than actual removals. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
 
 ---
 

@@ -87,15 +87,15 @@ async fn hard_delete_removes_all_versions_and_markers() {
     assert_eq!(dry.items[1].name, second);
     assert_eq!(dry.items[1].versions_found, 1);
     assert!(!dry.items[1].logical_delete_performed);
-    assert_eq!(dry.total_s3_keys_deleted, snapshot.len() + 1);
+    assert_eq!(dry.total_keys_deleted, snapshot.len() + 1);
     assert_eq!(
         dry.items
             .iter()
-            .map(|item| item.s3_keys_targeted)
+            .map(|item| item.keys_targeted)
             .sum::<usize>(),
-        dry.total_s3_keys_deleted
+        dry.total_keys_deleted
     );
-    assert_eq!(dry.total_s3_keys_failed, 0);
+    assert_eq!(dry.total_keys_failed, 0);
     assert!(dry.failed_keys.is_empty());
     assert!(dry.errors.is_empty());
     let after_dry: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
@@ -103,8 +103,8 @@ async fn hard_delete_removes_all_versions_and_markers() {
     assert_eq!(snapshot_keys().await, snapshot);
 
     let real = hard_delete(&store, &prefix, false).await.unwrap();
-    assert_eq!(real.total_s3_keys_deleted, dry.total_s3_keys_deleted);
-    assert_eq!(real.total_s3_keys_failed, 0);
+    assert_eq!(real.total_keys_deleted, dry.total_keys_deleted);
+    assert_eq!(real.total_keys_failed, 0);
     assert!(real.failed_keys.is_empty());
     assert!(real.errors.is_empty());
     assert!(real.items[0].logical_delete_performed);

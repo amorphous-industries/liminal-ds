@@ -1,9 +1,15 @@
 //! Physical deletion for single-layer LiminalDS stores.
 //!
 //! Listing and logical deletion remain owned by `liminal-ds`. This crate
-//! removes the associated S3 keys after marking live items logically deleted.
+//! removes the associated S3 objects or local files after marking live items
+//! logically deleted. Empty local directories are pruned without removing the
+//! store root or its `objects/`, `metadata/` and `data/` directories. Results
+//! report `total_keys_deleted`, `total_keys_failed` and per-item `keys_targeted`
+//! for either backend.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
+use std::path::Path;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
@@ -19,8 +25,8 @@ pub struct HardDeleteResult {
     pub target: String,
     pub dry_run: bool,
     pub items: Vec<ItemDeleteDetail>,
-    pub total_s3_keys_deleted: usize,
-    pub total_s3_keys_failed: usize,
+    pub total_keys_deleted: usize,
+    pub total_keys_failed: usize,
     pub failed_keys: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -30,7 +36,7 @@ pub struct HardDeleteResult {
 pub struct ItemDeleteDetail {
     pub name: String,
     pub versions_found: usize,
-    pub s3_keys_targeted: usize,
+    pub keys_targeted: usize,
     pub logical_delete_performed: bool,
 }
 
@@ -39,21 +45,21 @@ pub struct ItemDeleteDetail {
 pub enum HardDeleteError {
     #[error("hard deletion requires exactly one layer, found {0}")]
     LayerCount(usize),
-    #[error("hard deletion requires an S3 layer, found {0}")]
-    UnsupportedLayer(String),
     #[error("invalid hard-delete target: {0}")]
     InvalidTarget(String),
     #[error("listing failed: {0}")]
     Listing(String),
     #[error("DeleteObjects request failed: {0}")]
     DeleteObjects(String),
+    #[error("local deletion task failed: {0}")]
+    LocalTask(String),
 }
 
-/// Hard-delete all versions matching a prefix, item name or absolute `lds://s3:{bucket}/{path}` URI.
+/// Hard-delete all versions matching a prefix, item name or absolute `lds://` URI.
 ///
-/// Version-pinned URIs and stores without exactly one S3 layer are rejected before
-/// listing. A dry run plans the same keys but makes no changes. Per-item logical
-/// deletion failures and per-key S3 failures are reported in the returned result.
+/// Version-pinned URIs and stores without exactly one S3 or local layer are rejected
+/// before listing. A dry run plans the same keys but makes no changes. Per-item
+/// logical deletion failures and per-key failures are reported in the returned result.
 /// This operation is not atomic: concurrent writes may survive enumeration.
 pub async fn hard_delete(
     store: &LiminalDS,
@@ -65,12 +71,6 @@ pub async fn hard_delete(
         return Err(HardDeleteError::LayerCount(layers.len()));
     }
     let layer = &layers[0];
-    let Location::S3 {
-        bucket,
-        prefix: key_prefix,
-    } = layer.location() else {
-        return Err(HardDeleteError::UnsupportedLayer(layer.root().to_string()));
-    };
     let prefix = if target.starts_with("lds://") || target.contains('?') {
         let uri =
             LdsUri::parse(target).map_err(|e| HardDeleteError::InvalidTarget(e.to_string()))?;
@@ -148,20 +148,39 @@ pub async fn hard_delete(
     let mut keys = Vec::new();
     for (name, versions, latest_live) in ordered_groups {
         let marker = latest_live.filter(|_| dry_run || logically_deleted.contains(name));
-        let planned = plan_keys(key_prefix, versions, marker);
+        let planned = plan_keys(versions, marker);
         result.items.push(ItemDeleteDetail {
             name: name.clone(),
             versions_found: versions.len(),
-            s3_keys_targeted: planned.len(),
+            keys_targeted: planned.len(),
             logical_delete_performed: marker.is_some(),
         });
         keys.extend(planned);
     }
     if dry_run {
-        result.total_s3_keys_deleted = keys.len();
+        result.total_keys_deleted = keys.len();
         return Ok(result);
     }
 
+    match layer.location() {
+        Location::S3 { bucket, prefix } => {
+            let keys = keys.into_iter().map(|key| join_key(prefix, &key)).collect();
+            delete_s3(bucket, keys, result).await
+        }
+        Location::Local { path } => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || delete_local(&path, &keys, result))
+                .await
+                .map_err(|error| HardDeleteError::LocalTask(error.to_string()))
+        }
+    }
+}
+
+async fn delete_s3(
+    bucket: &str,
+    keys: Vec<String>,
+    mut result: HardDeleteResult,
+) -> Result<HardDeleteResult, HardDeleteError> {
     let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
     let client = aws_sdk_s3::Client::new(&config);
     let requests = stream::iter(keys.chunks(1000).map(|chunk| {
@@ -196,7 +215,7 @@ pub async fn hard_delete(
                 request_error.get_or_insert(error);
             }
             Ok((sent, response)) => {
-                result.total_s3_keys_deleted += sent - response.errors().len();
+                result.total_keys_deleted += sent - response.errors().len();
                 for error in response.errors() {
                     result
                         .failed_keys
@@ -208,16 +227,45 @@ pub async fn hard_delete(
     if let Some(error) = request_error {
         return Err(error);
     }
-    result.total_s3_keys_failed = result.failed_keys.len();
+    result.total_keys_failed = result.failed_keys.len();
     Ok(result)
 }
 
+fn delete_local(path: &str, keys: &[String], mut result: HardDeleteResult) -> HardDeleteResult {
+    let root = Path::new(path);
+    for key in keys {
+        match std::fs::remove_file(root.join(key)) {
+            Ok(()) => result.total_keys_deleted += 1,
+            Err(error) if error.kind() == ErrorKind::NotFound => result.total_keys_deleted += 1,
+            Err(_) => result.failed_keys.push(format!("file://{path}/{key}")),
+        }
+    }
+    for key in keys {
+        let relative = Path::new(key);
+        let Some(top) = relative.components().next() else {
+            continue;
+        };
+        let boundary = root.join(top);
+        let file = root.join(relative);
+        let mut parent = file.parent();
+        while let Some(directory) = parent {
+            if directory == boundary {
+                break;
+            }
+            match std::fs::remove_dir(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => break,
+            }
+            parent = directory.parent();
+        }
+    }
+    result.total_keys_failed = result.failed_keys.len();
+    result
+}
+
 // Entries for one name, sorted by ascending version.
-fn plan_keys(
-    prefix: &str,
-    versions: &[ListEntry],
-    latest_live: Option<&ListEntry>,
-) -> Vec<String> {
+fn plan_keys(versions: &[ListEntry], latest_live: Option<&ListEntry>) -> Vec<String> {
     let mut keys = Vec::new();
     for entry in versions {
         if entry.is_deleted {
@@ -235,7 +283,7 @@ fn plan_keys(
     if let Some(latest) = latest_live {
         keys.push(deletion_key(&latest.name, &latest.version, &latest.id));
     }
-    keys.into_iter().map(|key| join_key(prefix, &key)).collect()
+    keys
 }
 
 fn join_key(prefix: &str, key: &str) -> String {
@@ -252,10 +300,6 @@ mod tests {
 
     #[test]
     fn key_planning() {
-        let layer = liminal_ds::Layer::parse("s3://bucket/root").unwrap();
-        let Location::S3 { prefix, .. } = layer.location() else {
-            panic!("expected S3 location");
-        };
         let version = "LDS20260307.191028.123456Z".parse().unwrap();
         let id = Uuid::from_u128(42);
         let live = ListEntry {
@@ -313,8 +357,8 @@ mod tests {
             ),
         ];
         for (label, entry, latest_live, expected) in rows {
-            let mut actual = plan_keys(prefix, std::slice::from_ref(entry), latest_live);
-            let mut expected: Vec<_> = expected.iter().map(|key| format!("root/{key}")).collect();
+            let mut actual = plan_keys(std::slice::from_ref(entry), latest_live);
+            let mut expected = expected;
             actual.sort_unstable();
             expected.sort_unstable();
             assert_eq!(actual, expected, "{label}");
