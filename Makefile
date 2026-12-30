@@ -40,7 +40,7 @@ rust-test: ## Run Rust unit tests
 
 feature-check: ## Check Python feature isolation and the local-only CLI build
 	@tree=$$(cargo tree -p liminal-ds-py -e features) || exit $$?; \
-	if printf '%s\n' "$$tree" | grep -F 'hard-delete'; then \
+	if printf '%s\n' "$$tree" | grep -F 'feature "hard-delete"'; then \
 		echo 'Error: Python dependencies enable hard-delete' >&2; exit 1; \
 	fi
 	@tree=$$(cargo tree -p liminal-ds-cli --no-default-features -e normal) || exit $$?; \
@@ -53,7 +53,7 @@ python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
 
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
-	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli --tests -- --ignored
+	cargo test -p liminal-ds-s3-integration -p liminal-ds-cli --tests -- --ignored
 	cd $(PYTHON_DIR) && python -m pytest tests/test_integration.py -v -n auto
 
 notebook-test: ## Execute notebooks via jupytext

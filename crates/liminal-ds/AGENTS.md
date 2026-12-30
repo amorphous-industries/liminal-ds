@@ -83,7 +83,8 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
 
 Unit tests are inline `#[cfg(test)]` modules. `tests/local_store.rs` exercises
 local stores without AWS credentials. Run both with `make rust-test` from the root.
-`tests/integration_*.rs`, supported by `tests/common/`, are `#[ignore]`d S3 tests.
-Run them through `make integration-test` or individually with
-`cargo test -p liminal-ds --test <name> -- --ignored`; prerequisites are in the
+`../s3-integration/tests/integration_*.rs`, supported by that package's
+`tests/common/`, are `#[ignore]`d S3 tests. Run them through
+`make integration-test` or individually with
+`cargo test -p liminal-ds-s3-integration --test <name> -- --ignored`; prerequisites are in the
 [root build-and-test instructions](../../AGENTS.md#build-and-test).

@@ -39,4 +39,4 @@ It is not exposed to Python.
 
 - `cargo test -p liminal-ds-deleter --lib` runs the key-planning unit test; `make rust-test` includes it.
 - `cargo test -p liminal-ds-deleter --test local_hard_delete` runs local hard-delete tests without AWS credentials; `make rust-test` includes it.
-- `cargo test -p liminal-ds-deleter --tests -- --ignored` runs the S3 integration test against `test-liminal-ds` with AWS credentials; `make integration-test` includes it. Do not run this without authorized S3 access.
+- `../s3-integration/tests/integration_hard_delete.rs` contains the S3 integration test. Run it with `cargo test -p liminal-ds-s3-integration --test integration_hard_delete -- --ignored` against `test-liminal-ds` with AWS credentials; `make integration-test` includes it. Do not run this without authorized S3 access.
