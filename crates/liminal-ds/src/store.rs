@@ -1,45 +1,19 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
-use aws_sdk_s3::primitives::ByteStream;
+use async_stream::try_stream;
 use bytes::Bytes;
 use chrono::Utc;
-use async_stream::{stream, try_stream};
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
-use std::collections::BinaryHeap;
-use std::pin::Pin;
 use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
-/// Wraps a [`tokio::task::JoinHandle`] and aborts the task when dropped,
-/// preventing detached S3 requests from completing uselessly when a
-/// listing stream is dropped early (e.g. `--limit`).
-struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-
-impl<T> AbortOnDrop<T> {
-    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
-        Self(Some(handle))
-    }
-
-    async fn await_result(mut self) -> Result<T, tokio::task::JoinError> {
-        // Take the handle out so Drop doesn't abort it after we've awaited.
-        self.0.take().expect("handle already consumed").await
-    }
-}
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-use crate::feather as feather_codec;
 use crate::error::LiminalDsError;
+use crate::feather as feather_codec;
 use crate::json_codec;
 use crate::layer::Layer;
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
@@ -47,8 +21,19 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
     PrefixEntry,
 };
+use crate::storage::s3::S3Storage;
+use crate::storage::{Storage, StorageEntry, StorageError};
 use crate::timestamp::LdsTimestamp;
-use crate::uri::{reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri};
+use crate::uri::{
+    reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri,
+};
+
+fn storage_error(error: StorageError) -> LiminalDsError {
+    match error {
+        StorageError::NotFound => LiminalDsError::Storage("object not found".to_string()),
+        StorageError::Other(message) => LiminalDsError::Storage(message),
+    }
+}
 
 /// A node in a lineage graph returned by [`get_lineage`].
 #[derive(Debug, Clone)]
@@ -159,14 +144,14 @@ fn instrumented_list_stream<'a, T: Send + 'a>(
     )
 }
 
-/// An S3-backed append-only distributed data store.
+/// An append-only distributed data store.
 ///
-/// A `LiminalDS` consists of one or more `Layer`s (S3 roots). Writes always go to
-/// the last layer. Reads and listings merge all layers, with last-writer-wins
-/// semantics based on LDS timestamp.
+/// A `LiminalDS` consists of `Layer`s: storage roots served by a backend.
+/// Writes always go to the last layer. Reads and listings merge all layers,
+/// with last-writer-wins semantics based on LDS timestamp.
 #[derive(Clone)]
 pub struct LiminalDS {
-    pub(crate) client: aws_sdk_s3::Client,
+    storages: Vec<Arc<dyn Storage>>,
     layers: Vec<Layer>,
 }
 
@@ -176,17 +161,17 @@ impl LiminalDS {
     /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
-        let client = aws_sdk_s3::Client::new(&config);
-        let store = Self::with_client(client, layers);
+        let layers: Vec<_> = layers.into_iter().map(Layer::new).collect();
+        let storages = S3Storage::new(&layers).await.map_err(storage_error)?
+            .into_iter().map(|storage| Arc::new(storage) as Arc<dyn Storage>).collect();
+        let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
         Ok(store)
     }
 
-    /// Creates a `LiminalDS` with a pre-built client (useful for testing).
-    pub fn with_client(client: aws_sdk_s3::Client, layers: Vec<String>) -> Self {
-        let layers = layers.into_iter().map(Layer::new).collect();
-        LiminalDS { client, layers }
+    fn from_storages(layers: Vec<Layer>, storages: Vec<Arc<dyn Storage>>) -> Self {
+        assert_eq!(layers.len(), storages.len());
+        LiminalDS { storages, layers }
     }
 
     /// Writes a new version of `name` with the given data payload.
@@ -204,17 +189,13 @@ impl LiminalDS {
         let layer = self
             .layers
             .last()
-            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
+            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
 
         let name = validate_write_target(name, layer)?;
         validate_parent_uris(&user_metadata)?;
         let id = Uuid::new_v4();
 
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        // Own the bucket string so borrows on `layer` can be reused below.
-        let bucket = bucket.to_string();
+        let storage = self.storages.last().expect("write layer has storage");
 
         let version = LdsTimestamp::now();
         let metadata = SystemMetadata {
@@ -232,96 +213,37 @@ impl LiminalDS {
         let put_start = Instant::now();
 
         // Step 1: write data blob.
-        let t = Instant::now();
-        self.client
-            .put_object()
-            .bucket(&bucket)
-            .key(layer.full_key(&data_key(&id)))
-            .body(ByteStream::from(data))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (data blob)");
-                LiminalDsError::S3(e.to_string())
-            })?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put data blob");
+        storage.put(&data_key(&id), data).await.map_err(storage_error)?;
 
         // Step 2: write metadata blob.
-        let t = Instant::now();
-        self.client
-            .put_object()
-            .bucket(&bucket)
-            .key(layer.full_key(&metadata_key(&id)))
-            .body(ByteStream::from(metadata_bytes))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (metadata blob)");
-                LiminalDsError::S3(e.to_string())
-            })?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put metadata blob");
+        storage.put(&metadata_key(&id), metadata_bytes).await.map_err(storage_error)?;
 
         // Step 3: write 0-size object index key (commit point).
-        let t = Instant::now();
-        self.client
-            .put_object()
-            .bucket(&bucket)
-            .key(layer.full_key(&object_key(&name, &version, &id)))
-            .body(ByteStream::from(Bytes::new()))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "S3 PutObject failed (object index)");
-                LiminalDsError::S3(e.to_string())
-            })?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "s3 put object index");
+        storage.put(&object_key(&name, &version, &id), Bytes::new()).await.map_err(storage_error)?;
 
         info!(%name, %version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
-    /// Fetches an S3 object and returns its body bytes.
+    /// Fetches an object using a layer-relative key and returns its body bytes.
     ///
-    /// Maps `NoSuchKey` → `LiminalDsError::ItemNotFound`; everything else
-    /// maps to `LiminalDsError::S3`.
-    #[instrument(level = "debug", skip(self, name), fields(bucket, key))]
+    /// Maps `StorageError::NotFound` to `LiminalDsError::ItemNotFound`;
+    /// everything else maps to `LiminalDsError::Storage`.
+    #[instrument(level = "debug", skip(self, name), fields(layer_idx, key))]
     async fn get_object_bytes(
         &self,
-        bucket: &str,
+        layer_idx: usize,
         key: &str,
         name: &str,
     ) -> Result<Bytes, LiminalDsError> {
-        use aws_sdk_s3::error::SdkError;
-        use aws_sdk_s3::operation::get_object::GetObjectError;
-
-        let t_send = Instant::now();
-        let resp = self
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| match &e {
-                SdkError::ServiceError(se)
-                    if matches!(se.err(), GetObjectError::NoSuchKey(_)) =>
-                {
-                    LiminalDsError::ItemNotFound {
-                        name: name.to_string(),
-                    }
-                }
-                _ => LiminalDsError::S3(e.to_string()),
-            })?;
-        let send_ms = t_send.elapsed().as_millis() as u64;
-
-        let t_collect = Instant::now();
-        let data = resp.body
-            .collect()
-            .await
-            .map(|data| data.into_bytes())
-            .map_err(|e| LiminalDsError::S3(e.to_string()))?;
-        let collect_ms = t_collect.elapsed().as_millis() as u64;
-        debug!(send_ms, collect_ms, "get_object_bytes");
+        let t = Instant::now();
+        let data = self.storages[layer_idx].get(key).await.map_err(|error| match error {
+            StorageError::NotFound => LiminalDsError::ItemNotFound {
+                name: name.to_string(),
+            },
+            other => storage_error(other),
+        })?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_object_bytes");
         Ok(data)
     }
 
@@ -378,13 +300,8 @@ impl LiminalDS {
         }
 
         // Fetch the metadata blob for the winning entry.
-        let layer = &self.layers[layer_idx];
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        let meta_full_key = layer.full_key(&metadata_key(&entry.id));
         let metadata_bytes =
-            self.get_object_bytes(bucket, &meta_full_key, &name).await?;
+            self.get_object_bytes(layer_idx, &metadata_key(&entry.id), &name).await?;
         let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata resolved");
         Ok((metadata, layer_idx))
@@ -407,211 +324,51 @@ impl LiminalDS {
         let (meta, layer_idx) = self.get_metadata(name, version).await?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata");
 
-        let layer = &self.layers[layer_idx];
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-        let bucket = bucket.to_string();
-        let t = Instant::now();
         let data = self
-            .get_object_bytes(&bucket, &layer.full_key(&data_key(&meta.id)), name)
+            .get_object_bytes(layer_idx, &data_key(&meta.id), name)
             .await?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, data_size = data.len(), "s3 get data blob");
 
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
         Ok((data, meta, layer_idx))
     }
 
-    /// Lists all `ParsedObjectKey`s under a given relative key prefix in a single layer.
-    /// Handles S3 pagination internally, yielding each `ParsedObjectKey` individually.
+    /// Lists parsed object keys under a layer-relative prefix.
     fn list_objects_prefix(
         &self,
-        layer: &Layer,
+        layer_idx: usize,
         prefix: &str,
     ) -> Pin<Box<dyn Stream<Item = Result<ParsedObjectKey, LiminalDsError>> + Send + '_>> {
-        let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
-            Some(bp) => bp,
-            None => return Box::pin(stream::empty()),
-        };
-        let bucket = bucket_ref.to_string();
-        let key_prefix = key_prefix_ref.to_string();
-        let full_prefix = layer.full_key(prefix);
-        let key_prefix_slash = format!("{key_prefix}/");
-
-        Box::pin(stream! {
-            let mut total_keys: usize = 0;
-            debug!(%bucket, %full_prefix, "list_objects_prefix started");
-
-            // Fetch the first page.
-            let first = self
-                .client
-                .list_objects_v2()
-                .bucket(&bucket)
-                .prefix(&full_prefix)
-                .send()
-                .await
-                .map_err(|e| {
-                    warn!(error = %e, "S3 ListObjectsV2 failed");
-                    LiminalDsError::S3(e.to_string())
-                })?;
-
-            let mut resp = first;
-            loop {
-                // If there is a next page, start fetching it now in a
-                // background task so the network round-trip overlaps with
-                // the consumer processing the current page.
-                let prefetch = if resp.is_truncated().unwrap_or(false) {
-                    let token = match resp.next_continuation_token() {
-                        Some(token) => token.to_string(),
-                        None => {
-                            warn!(
-                                %bucket,
-                                %full_prefix,
-                                "S3 ListObjectsV2 response was truncated but missing next continuation token"
-                            );
-                            yield Err(LiminalDsError::S3(
-                                "S3 ListObjectsV2 response was truncated but missing next continuation token".to_string()
-                            ));
-                            break;
-                        }
-                    };
-                    let client = self.client.clone();
-                    let b = bucket.clone();
-                    let p = full_prefix.clone();
-                    Some(AbortOnDrop::new(tokio::spawn(async move {
-                        client
-                            .list_objects_v2()
-                            .bucket(&b)
-                            .prefix(&p)
-                            .continuation_token(&token)
-                            .send()
-                            .await
-                    })))
-                } else {
-                    None
-                };
-
-                // Yield items from the current page while the next page
-                // is being fetched in the background.
-                for obj in resp.contents() {
-                    if let Some(key) = obj.key() {
-                        let rel = if key_prefix.is_empty() {
-                            key.to_string()
-                        } else {
-                            key.strip_prefix(&key_prefix_slash)
-                                .unwrap_or(key)
-                                .to_string()
-                        };
-                        if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                            total_keys += 1;
-                            yield Ok(parsed);
-                        }
-                    }
-                }
-
-                // Await the pre-fetched next page, or break if there
-                // are no more pages.
-                match prefetch {
-                    Some(handle) => {
-                        resp = handle.await_result().await.map_err(|e| {
-                            warn!(error = %e, "S3 ListObjectsV2 prefetch task failed");
-                            LiminalDsError::S3(format!("S3 ListObjectsV2 prefetch task failed: {e}"))
-                        })?.map_err(|e| {
-                            warn!(error = %e, "S3 ListObjectsV2 failed");
-                            LiminalDsError::S3(e.to_string())
-                        })?;
-                    }
-                    None => break,
+        let prefix = prefix.to_string();
+        Box::pin(try_stream! {
+            let mut keys = self.storages[layer_idx].list(&prefix);
+            while let Some(key) = keys.next().await {
+                let key = key.map_err(storage_error)?;
+                if let Some(parsed) = ParsedObjectKey::parse(&key) {
+                    yield parsed;
                 }
             }
-            debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_prefix completed");
         })
     }
 
-    /// Like [`list_objects_prefix`] but with `Delimiter="/"` for
-    /// hierarchical listing. Yields leaf `(ListEntry, layer_idx)` from
-    /// `Contents` and inserts directory prefixes from `CommonPrefixes`
-    /// into `dir_sink`.
+    /// Lists leaf entries and collects directory prefixes for one layer.
     fn list_objects_delimiter(
         &self,
-        layer: &Layer,
-        prefix: &str,
         layer_idx: usize,
+        prefix: &str,
         dir_sink: Arc<Mutex<HashSet<String>>>,
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
-        let (bucket_ref, key_prefix_ref) = match layer.bucket_and_prefix() {
-            Some(bp) => bp,
-            None => return Box::pin(stream::empty()),
-        };
-        let bucket = bucket_ref.to_string();
-        let key_prefix = key_prefix_ref.to_string();
-        let full_prefix = layer.full_key(prefix);
-        let key_prefix_slash = format!("{key_prefix}/");
-
-        Box::pin(stream! {
-            let mut total_keys: usize = 0;
-            debug!(%bucket, %full_prefix, "list_objects_delimiter started");
-
-            // Fetch the first page.
-            let first = self
-                .client
-                .list_objects_v2()
-                .bucket(&bucket)
-                .prefix(&full_prefix)
-                .delimiter("/")
-                .send()
-                .await
-                .map_err(|e| {
-                    warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
-                    LiminalDsError::S3(e.to_string())
-                })?;
-
-            let mut resp = first;
-            loop {
-                // Pre-fetch the next page in the background.
-                let prefetch = if resp.is_truncated().unwrap_or(false) {
-                    let token = match resp.next_continuation_token() {
-                        Some(token) => token.to_string(),
-                        None => {
-                            warn!(
-                                %bucket,
-                                %full_prefix,
-                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token"
-                            );
-                            yield Err(LiminalDsError::S3(
-                                "S3 ListObjectsV2 (delimiter) response was truncated but missing next continuation token".to_string()
-                            ));
-                            break;
+        let prefix = prefix.to_string();
+        Box::pin(try_stream! {
+            let mut entries = self.storages[layer_idx].list_delimited(&prefix);
+            while let Some(entry) = entries.next().await {
+                match entry.map_err(storage_error)? {
+                    StorageEntry::Key(key) => {
+                        if let Some(parsed) = ParsedObjectKey::parse(&key) {
+                            yield (ListEntry::from(parsed), layer_idx);
                         }
-                    };
-                    let client = self.client.clone();
-                    let b = bucket.clone();
-                    let p = full_prefix.clone();
-                    Some(AbortOnDrop::new(tokio::spawn(async move {
-                        client
-                            .list_objects_v2()
-                            .bucket(&b)
-                            .prefix(&p)
-                            .delimiter("/")
-                            .continuation_token(&token)
-                            .send()
-                            .await
-                    })))
-                } else {
-                    None
-                };
-
-                // Directory prefixes — insert into shared set.
-                for cp in resp.common_prefixes() {
-                    if let Some(p) = cp.prefix() {
-                        let rel = if key_prefix.is_empty() {
-                            p.to_string()
-                        } else {
-                            p.strip_prefix(&key_prefix_slash)
-                                .unwrap_or(p)
-                                .to_string()
-                        };
-                        if let Some(item_prefix) = rel.strip_prefix("objects/") {
+                    }
+                    StorageEntry::Prefix(prefix) => {
+                        if let Some(item_prefix) = prefix.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
                                 let mut dir_set = match dir_sink.lock() {
                                     Ok(guard) => guard,
@@ -625,39 +382,7 @@ impl LiminalDS {
                         }
                     }
                 }
-
-                // Leaf objects.
-                for obj in resp.contents() {
-                    if let Some(key) = obj.key() {
-                        let rel = if key_prefix.is_empty() {
-                            key.to_string()
-                        } else {
-                            key.strip_prefix(&key_prefix_slash)
-                                .unwrap_or(key)
-                                .to_string()
-                        };
-                        if let Some(parsed) = ParsedObjectKey::parse(&rel) {
-                            total_keys += 1;
-                            yield Ok((ListEntry::from(parsed), layer_idx));
-                        }
-                    }
-                }
-
-                // Await the pre-fetched next page, or break.
-                match prefetch {
-                    Some(handle) => {
-                        resp = handle.await_result().await.map_err(|e| {
-                            warn!(error = %e, "S3 ListObjectsV2 (delimiter) prefetch task failed");
-                            LiminalDsError::S3(format!("S3 ListObjectsV2 (delimiter) prefetch task failed: {e}"))
-                        })?.map_err(|e| {
-                            warn!(error = %e, "S3 ListObjectsV2 (delimiter) failed");
-                            LiminalDsError::S3(e.to_string())
-                        })?;
-                    }
-                    None => break,
-                }
             }
-            debug!(%bucket, %full_prefix, key_count = total_keys, "list_objects_delimiter completed");
         })
     }
 
@@ -672,7 +397,6 @@ impl LiminalDS {
         entry: &ListEntry,
         layer_idx: usize,
     ) -> Result<SystemMetadata, LiminalDsError> {
-        let layer = &self.layers[layer_idx];
         if entry.is_deleted {
             Ok(SystemMetadata {
                 metadata_version: 1,
@@ -685,12 +409,7 @@ impl LiminalDS {
                 user_metadata: serde_json::Value::Null,
             })
         } else {
-            let (bucket, _) = layer
-                .bucket_and_prefix()
-                .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-            let bucket = bucket.to_string();
-            let full_key = layer.full_key(&metadata_key(&entry.id));
-            let bytes = self.get_object_bytes(&bucket, &full_key, &entry.name).await?;
+            let bytes = self.get_object_bytes(layer_idx, &metadata_key(&entry.id), &entry.name).await?;
             let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
             Ok(metadata)
         }
@@ -716,8 +435,8 @@ impl LiminalDS {
             .layers
             .iter()
             .enumerate()
-            .map(|(layer_idx, layer)| {
-                let s = self.list_objects_prefix(layer, &s3_prefix);
+            .map(|(layer_idx, _)| {
+                let s = self.list_objects_prefix(layer_idx, &s3_prefix);
                 Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
                     as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
             })
@@ -748,11 +467,10 @@ impl LiminalDS {
             .layers
             .iter()
             .enumerate()
-            .map(|(layer_idx, layer)| {
+            .map(|(layer_idx, _)| {
                 self.list_objects_delimiter(
-                    layer,
-                    &s3_prefix,
                     layer_idx,
+                    &s3_prefix,
                     Arc::clone(&dir_set),
                 ) as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
             })
@@ -940,9 +658,9 @@ impl LiminalDS {
             .layers
             .iter()
             .enumerate()
-            .map(|(layer_idx, layer)| {
+            .map(|(layer_idx, _)| {
                 let name = name.clone();
-                let s = self.list_objects_prefix(layer, &s3_prefix);
+                let s = self.list_objects_prefix(layer_idx, &s3_prefix);
                 // The S3 prefix may match longer names (e.g. prefix "foo"
                 // matches "foobar"), so we still need an exact-name filter.
                 Box::pin(s.filter_map(move |r| {
@@ -1103,44 +821,24 @@ impl LiminalDS {
         version: &LdsTimestamp,
         id: &Uuid,
     ) -> Result<(), LiminalDsError> {
-        let layer = self
-            .layers
-            .last()
-            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
-
-        let (bucket, _) = layer
-            .bucket_and_prefix()
-            .ok_or_else(|| LiminalDsError::S3("invalid layer root URL".to_string()))?;
-
-        self.write_deletion_marker_to(name, version, id, layer, bucket).await
+        let layer_idx = self.storages.len().checked_sub(1)
+            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
+        self.write_deletion_marker_to(name, version, id, layer_idx).await
     }
 
-    /// Write a deletion marker to a pre-resolved layer and bucket.
+    /// Write a deletion marker to a pre-resolved layer index.
     ///
-    /// This avoids redundant layer/bucket resolution when called in a loop
+    /// This avoids redundant write-layer resolution when called in a loop
     /// (e.g. from [`batch_delete`]).
     async fn write_deletion_marker_to(
         &self,
         name: &str,
         version: &LdsTimestamp,
         id: &Uuid,
-        layer: &Layer,
-        bucket: &str,
+        layer_idx: usize,
     ) -> Result<(), LiminalDsError> {
         let del_key = deletion_key(name, version, id);
-        let full_key = layer.full_key(&del_key);
-
-        self.client
-            .put_object()
-            .bucket(bucket)
-            .key(full_key.clone())
-            .body(ByteStream::from(Bytes::new()))
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(error = %e, %name, %version, %id, key = %full_key, "S3 PutObject failed (deletion marker)");
-                LiminalDsError::S3(e.to_string())
-            })?;
+        self.storages[layer_idx].put(&del_key, Bytes::new()).await.map_err(storage_error)?;
 
         Ok(())
     }
@@ -1168,7 +866,7 @@ impl LiminalDS {
         let layer = self
             .layers
             .last()
-            .ok_or_else(|| LiminalDsError::S3("no layers configured".to_string()))?;
+            .ok_or_else(|| LiminalDsError::Storage("no layers configured".to_string()))?;
 
         let (name, effective_version) = resolve_delete_target(name, version, layer)?;
 
@@ -1244,20 +942,12 @@ impl LiminalDS {
             Some(l) => l,
             None => {
                 let msg = "no layers configured".to_string();
-                result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
+                result.errors.push(("batch_delete".to_string(), LiminalDsError::Storage(msg)));
                 return result;
             }
         };
 
-        let (bucket, _) = match layer.bucket_and_prefix() {
-            Some(bp) => bp,
-            None => {
-                let msg = "invalid layer root URL".to_string();
-                result.errors.push(("batch_delete".to_string(), LiminalDsError::S3(msg)));
-                return result;
-            }
-        };
-        let bucket = bucket.to_string();
+        let layer_idx = self.layers.len() - 1;
 
         // Collect all targets keyed by (canonical_name, version) to
         // deduplicate across fields while allowing multiple versions of
@@ -1426,17 +1116,14 @@ impl LiminalDS {
             .collect();
 
         // Write deletion markers concurrently, reusing the pre-resolved
-        // layer and bucket to avoid redundant parsing per iteration.
+        // layer index to avoid redundant resolution per iteration.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let store = self.clone();
-        let layer = layer.clone();
 
         let mut handles = Vec::with_capacity(valid_targets.len());
         for (name, version, id) in valid_targets {
             let sem = semaphore.clone();
             let store = store.clone();
-            let layer = layer.clone();
-            let bucket = bucket.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = sem
@@ -1444,7 +1131,7 @@ impl LiminalDS {
                     .await
                     .expect("batch_delete semaphore closed unexpectedly");
 
-                match store.write_deletion_marker_to(&name, &version, &id, &layer, &bucket).await {
+                match store.write_deletion_marker_to(&name, &version, &id, layer_idx).await {
                     Ok(()) => Ok(name),
                     Err(e) => Err((name, e)),
                 }
@@ -1455,7 +1142,7 @@ impl LiminalDS {
             match handle.await {
                 Ok(Ok(name)) => result.deleted.push(name),
                 Ok(Err((name, err))) => result.errors.push((name, err)),
-                Err(e) => result.errors.push(("(unknown)".to_string(), LiminalDsError::S3(format!("batch task panicked: {e}")))),
+                Err(e) => result.errors.push(("(unknown)".to_string(), LiminalDsError::Storage(format!("batch task panicked: {e}")))),
             }
         }
 
@@ -1496,7 +1183,7 @@ impl LiminalDS {
         }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // LiminalDS::clone is cheap: storage backends are Arc-backed,
         // and layers is a small Vec of lightweight Layer structs.
         let store = Arc::new(self.clone());
 
@@ -1521,7 +1208,7 @@ impl LiminalDS {
         for handle in handles {
             out.push(match handle.await {
                 Ok(result) => result,
-                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+                Err(e) => Err(LiminalDsError::Storage(format!("batch task panicked: {e}"))),
             });
         }
         info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_metadata succeeded");
@@ -1554,7 +1241,7 @@ impl LiminalDS {
         }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // LiminalDS::clone is cheap: storage backends are Arc-backed,
         // and layers is a small Vec of lightweight Layer structs.
         let store = Arc::new(self.clone());
 
@@ -1579,7 +1266,7 @@ impl LiminalDS {
         for handle in handles {
             out.push(match handle.await {
                 Ok(result) => result,
-                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+                Err(e) => Err(LiminalDsError::Storage(format!("batch task panicked: {e}"))),
             });
         }
         info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_feather succeeded");
@@ -1609,7 +1296,7 @@ impl LiminalDS {
         }
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        // LiminalDS::clone is cheap: the S3 client is Arc-backed internally,
+        // LiminalDS::clone is cheap: storage backends are Arc-backed,
         // and layers is a small Vec of lightweight Layer structs.
         let store = Arc::new(self.clone());
 
@@ -1637,7 +1324,7 @@ impl LiminalDS {
         for handle in handles {
             out.push(match handle.await {
                 Ok(result) => result,
-                Err(e) => Err(LiminalDsError::S3(format!("batch task panicked: {e}"))),
+                Err(e) => Err(LiminalDsError::Storage(format!("batch task panicked: {e}"))),
             });
         }
         info!(batch_size = out.len(), concurrency = concurrency, total_ms = t.elapsed().as_millis() as u64, "batch_get_raw succeeded");
@@ -2188,7 +1875,7 @@ pub async fn get_lineage(
                 }
 
                 let (meta, layer_idx) = result.map_err(|e| {
-                    LiminalDsError::S3(format!(
+                    LiminalDsError::Storage(format!(
                         "failed to fetch metadata for parent '{}': {}",
                         parent_uri, e
                     ))
@@ -2279,7 +1966,7 @@ pub async fn get_lineage(
         // Flatten into a stream of futures, bounded by buffer_unordered.
         // This avoids tokio::spawn and the Semaphore that the old approach used.
         // Each future owns a clone of its store (LiminalDS::clone is cheap —
-        // the S3 client is Arc-backed internally).
+        // storage backends are Arc-backed).
         let concurrency_limit = concurrency.unwrap_or(64);
 
         let version_tasks: Vec<_> = unique_items
@@ -2326,44 +2013,38 @@ pub async fn get_lineage(
 mod tests {
     use super::*;
 
-    /// Create a dummy client for unit tests that don't make S3 calls.
-    fn dummy_client() -> aws_sdk_s3::Client {
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version_latest()
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .build();
-        aws_sdk_s3::Client::from_conf(config)
+    /// Build a store for unit tests that don't perform storage I/O.
+    fn store(roots: Vec<String>) -> LiminalDS {
+        let layers: Vec<_> = roots.into_iter().map(Layer::new).collect();
+        let storages = layers.iter()
+            .map(|layer| Arc::new(S3Storage::for_test(layer)) as Arc<dyn Storage>)
+            .collect();
+        LiminalDS::from_storages(layers, storages)
     }
 
     #[test]
     fn write_layer_returns_last() {
-        let store = LiminalDS::with_client(
-            dummy_client(),
-            vec!["s3://a/x".into(), "s3://b/y".into()],
-        );
+        let store = store(vec!["s3://a/x".into(), "s3://b/y".into()]);
         let wl = store.write_layer().unwrap();
         assert_eq!(wl.root, "s3://b/y");
     }
 
     #[test]
     fn write_layer_single_layer() {
-        let store = LiminalDS::with_client(dummy_client(), vec!["s3://bucket/prefix".into()]);
+        let store = store(vec!["s3://bucket/prefix".into()]);
         let wl = store.write_layer().unwrap();
         assert_eq!(wl.root, "s3://bucket/prefix");
     }
 
     #[test]
     fn write_layer_empty_returns_none() {
-        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        let store = store(vec![]);
         assert!(store.write_layer().is_none());
     }
 
     #[test]
     fn layer_by_index() {
-        let store = LiminalDS::with_client(
-            dummy_client(),
-            vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()],
-        );
+        let store = store(vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()]);
         assert_eq!(store.layer(0).unwrap().root, "s3://a/x");
         assert_eq!(store.layer(1).unwrap().root, "s3://b/y");
         assert_eq!(store.layer(2).unwrap().root, "s3://c/z");
@@ -2372,22 +2053,19 @@ mod tests {
 
     #[test]
     fn layer_by_index_empty_returns_none() {
-        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        let store = store(vec![]);
         assert!(store.layer(0).is_none());
     }
 
     #[test]
     fn layer_roots_returns_all_roots() {
-        let store = LiminalDS::with_client(
-            dummy_client(),
-            vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()],
-        );
+        let store = store(vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()]);
         assert_eq!(store.layer_roots(), vec!["s3://a/x", "s3://b/y", "s3://c/z"]);
     }
 
     #[test]
     fn layer_roots_empty() {
-        let store = LiminalDS::with_client(dummy_client(), vec![]);
+        let store = store(vec![]);
         assert!(store.layer_roots().is_empty());
     }
 
@@ -2564,7 +2242,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_lineage_rejects_zero_concurrency() {
-        let store = LiminalDS::with_client(dummy_client(), vec!["s3://a/x".into()]);
+        let store = store(vec!["s3://a/x".into()]);
         let err = get_lineage(&[&store], "any/item", None, None, false, Some(0))
             .await
             .unwrap_err();

@@ -732,7 +732,7 @@ impl PyLiminalDS {
     fn new(py: Python<'_>, layers: Vec<String>) -> PyResult<Self> {
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| LiminalDsError::S3(format!("failed to create tokio runtime: {e}")))?;
+                .map_err(|e| LiminalDsError::Storage(format!("failed to create tokio runtime: {e}")))?;
             rt.block_on(LiminalDS::new(layers))
         });
         // Release the GIL while waiting for the spawned thread.
