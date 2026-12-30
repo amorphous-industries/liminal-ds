@@ -9,6 +9,9 @@ use async_stream::try_stream;
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
+use liminal_ds_local_backend::LocalStorage;
+use liminal_ds_s3_backend::S3Storage;
+use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 use tracing::{debug, info, instrument, warn, Span};
 use uuid::Uuid;
 
@@ -21,9 +24,6 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
     PrefixEntry,
 };
-use crate::storage::local::LocalStorage;
-use crate::storage::s3::S3Storage;
-use crate::storage::{Storage, StorageEntry, StorageError};
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{
     reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri,
@@ -2010,11 +2010,36 @@ pub async fn get_lineage(
 mod tests {
     use super::*;
 
+    use futures_util::{future::BoxFuture, stream::BoxStream};
+
+    struct StubStorage;
+
+    impl Storage for StubStorage {
+        fn put<'a>(&'a self, _key: &'a str, _data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn list<'a>(&'a self, _prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn list_delimited<'a>(
+            &'a self,
+            _prefix: &'a str,
+        ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+    }
+
     /// Build a store for unit tests that don't perform storage I/O.
     fn store(roots: Vec<String>) -> LiminalDS {
         let layers: Vec<_> = roots.into_iter().map(|root| Layer::parse(&root).unwrap()).collect();
         let storages = layers.iter()
-            .map(|layer| Arc::new(S3Storage::for_test(layer)) as Arc<dyn Storage>)
+            .map(|_| Arc::new(StubStorage) as Arc<dyn Storage>)
             .collect();
         LiminalDS::from_storages(layers, storages)
     }

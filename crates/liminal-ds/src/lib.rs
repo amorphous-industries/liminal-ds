@@ -5,7 +5,6 @@ pub mod layer;
 pub mod metadata;
 pub mod object_key;
 pub mod store;
-mod storage;
 pub mod timestamp;
 pub mod uri;
 

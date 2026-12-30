@@ -4,6 +4,9 @@ members = [
     "crates/liminal-ds-py",
     "crates/liminal-ds-deleter",
     "crates/liminal-ds-cli",
+    "crates/storage",
+    "crates/s3-backend",
+    "crates/local-backend",
 ]
 resolver = "2"
 

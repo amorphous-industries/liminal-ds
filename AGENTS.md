@@ -9,6 +9,9 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 | Directory | Scope and instructions |
 | --- | --- |
 | [`crates/liminal-ds/`](crates/liminal-ds/AGENTS.md) | Core Rust library |
+| [`crates/storage/`](crates/storage/AGENTS.md) | Backend-neutral storage trait and types |
+| [`crates/s3-backend/`](crates/s3-backend/AGENTS.md) | S3 storage backend |
+| [`crates/local-backend/`](crates/local-backend/AGENTS.md) | Local filesystem storage backend |
 | [`crates/liminal-ds-py/`](crates/liminal-ds-py/AGENTS.md) | Python bindings and typed API |
 | [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Rust hard-delete crate |
 | [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | Rust `lds` command-line interface |
@@ -37,7 +40,7 @@ Run recipes from the root. Python tests and notebook execution need an installed
 | `make check` | Ruff lint and format checks for Python packages and notebooks, plus pyright in the bindings package |
 | `make fmt-fix` | Ruff formatting and auto-fixes over the same Python sources |
 | `make test` | Rust and bindings unit-test targets; needs the built extension |
-| `make rust-test` | Core library, hard-delete crate and CLI unit tests |
+| `make rust-test` | Core, storage, backend, hard-delete and CLI unit tests, plus local store and hard-delete tests |
 | `make python-test` | Bindings unit tests; needs the built extension |
 | `make dev` | Build/install the debug Python extension with maturin |
 | `make integration-test` | Ignored Rust integration tests and parallel bindings integration tests; needs extension and S3 access |

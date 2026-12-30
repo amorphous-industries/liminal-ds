@@ -6,9 +6,9 @@ use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream};
 use uuid::Uuid;
 
-use super::{Storage, StorageEntry, StorageError};
+use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 
-pub(crate) struct LocalStorage {
+pub struct LocalStorage {
     root: PathBuf,
 }
 
@@ -28,7 +28,7 @@ fn sync_directory(path: &Path) -> Result<(), StorageError> {
 }
 
 impl LocalStorage {
-    pub(crate) fn new(path: &str) -> Self {
+    pub fn new(path: &str) -> Self {
         Self {
             root: PathBuf::from(path),
         }

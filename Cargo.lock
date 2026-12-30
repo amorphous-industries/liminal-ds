@@ -1914,6 +1914,9 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "liminal-ds-local-backend",
+ "liminal-ds-s3-backend",
+ "liminal-ds-storage",
  "lz4_flex",
  "serde",
  "serde_json",
@@ -1961,6 +1964,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "liminal-ds-local-backend"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "futures-util",
+ "liminal-ds-storage",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "liminal-ds-py"
 version = "0.0.0"
 dependencies = [
@@ -1976,6 +1992,29 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "liminal-ds-s3-backend"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "aws-config",
+ "aws-sdk-s3",
+ "bytes",
+ "futures-util",
+ "liminal-ds-storage",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "liminal-ds-storage"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "thiserror",
 ]
 
 [[package]]
