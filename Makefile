@@ -34,17 +34,13 @@ check: lint fmt typecheck ## Run all linters and type-checks
 # ---------------------------------------------------------------------------
 
 rust-test: ## Run Rust unit tests
-	cargo test -p liminal-ds --lib
-	cargo test -p liminal-ds-deleter --lib
-	cargo test -p liminal-ds-cli --bin lds
+	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli --lib --bins
 
 python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
 
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
-	cargo test -p liminal-ds --tests -- --ignored
-	cargo test -p liminal-ds-deleter --tests -- --ignored
-	cargo test -p liminal-ds-cli --test end_to_end -- --ignored
+	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli --tests -- --ignored
 	cd $(PYTHON_DIR) && python -m pytest tests/test_integration.py -v -n auto
 
 notebook-test: ## Execute notebooks via jupytext
