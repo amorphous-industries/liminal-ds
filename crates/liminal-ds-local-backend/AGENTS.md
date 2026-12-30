@@ -34,6 +34,8 @@ feature-gated free functions.
   stream, and recursive listings hold one directory per level, not the whole
   tree. The backend is for development and modest stores; scale lives in
   cloud storage. Keep no index, database or other derived state.
+- Delimited prefixes exist only while a regular file lies beneath them; on macOS,
+  reads and listings require exact-case paths, and writes reject directory case conflicts.
 - Listings use string-prefix matching and bytewise lexicographic ordering.
   Compare directories with their trailing `/`, not their bare names: `a-`
   sorts before `a/`, which sorts before `a0`. Recursive traversal and delimited

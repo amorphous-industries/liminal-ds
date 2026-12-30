@@ -27,6 +27,92 @@ fn sync_directory(path: &Path) -> Result<(), StorageError> {
         .map_err(|error| io_error(path, error))
 }
 
+#[cfg(target_os = "macos")]
+fn true_path(file: &impl std::os::fd::AsRawFd) -> io::Result<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buffer = [0 as libc::c_char; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a NUL-terminated path into a PATH_MAX-sized buffer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful F_GETPATH call initialized the NUL-terminated path.
+    let path = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+}
+
+#[cfg(target_os = "macos")]
+fn true_relative_path(
+    root: &Path,
+    file: &impl std::os::fd::AsRawFd,
+) -> Result<PathBuf, StorageError> {
+    let root_file = std::fs::File::open(root).map_err(|error| io_error(root, error))?;
+    let root_path = true_path(&root_file).map_err(|error| io_error(root, error))?;
+    let path = true_path(file).map_err(|error| io_error(root, error))?;
+    path.strip_prefix(&root_path)
+        .map(Path::to_path_buf)
+        .map_err(|error| StorageError::Other(format!("{}: {error}", path.display())))
+}
+
+#[cfg(target_os = "macos")]
+fn open_exact(
+    root: &Path,
+    path: &Path,
+    requested: &Path,
+) -> Result<Option<std::fs::File>, StorageError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(path, error)),
+    };
+    if true_relative_path(root, &file)? == requested {
+        Ok(Some(file))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn read_dir_if_present(path: &Path) -> Result<Option<tokio::fs::ReadDir>, StorageError> {
+    match tokio::fs::read_dir(path).await {
+        Ok(reader) => Ok(Some(reader)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+/// Search depth-first without retaining an entire subtree, stopping at its first file.
+async fn contains_file(path: &Path) -> Result<bool, StorageError> {
+    let Some(reader) = read_dir_if_present(path).await? else {
+        return Ok(false);
+    };
+    let mut stack = vec![(path.to_path_buf(), reader)];
+    while let Some((directory, reader)) = stack.last_mut() {
+        let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|error| io_error(directory, error))?
+        else {
+            stack.pop();
+            continue;
+        };
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .await
+            .map_err(|error| io_error(&path, error))?;
+        if kind.is_file() {
+            return Ok(true);
+        }
+        if kind.is_dir() {
+            if let Some(reader) = read_dir_if_present(&path).await? {
+                stack.push((path, reader));
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl LocalStorage {
     pub fn new(path: &str) -> Self {
         Self {
@@ -53,10 +139,22 @@ impl LocalStorage {
             None => (String::new(), prefix),
         };
         let path = self.root.join(&directory);
-        let mut reader = match tokio::fs::read_dir(&path).await {
-            Ok(reader) => reader,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error(&path, error)),
+        #[cfg(target_os = "macos")]
+        {
+            let root = self.root.clone();
+            let path = path.clone();
+            let requested = PathBuf::from(&directory);
+            let present = tokio::task::spawn_blocking(move || {
+                open_exact(&root, &path, &requested).map(|file| file.is_some())
+            })
+            .await
+            .map_err(|error| StorageError::Other(error.to_string()))??;
+            if !present {
+                return Ok(Vec::new());
+            }
+        }
+        let Some(mut reader) = read_dir_if_present(&path).await? else {
+            return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         while let Some(entry) = reader
@@ -95,9 +193,26 @@ impl Storage for LocalStorage {
         Box::pin(async move {
             let path = self.key_path(key)?;
             let temporary_directory = self.root.join(".tmp");
+            #[cfg(target_os = "macos")]
+            let root = self.root.clone();
+            #[cfg(target_os = "macos")]
+            let requested_key = key.to_owned();
             tokio::task::spawn_blocking(move || {
                 let parent = path.parent().expect("key has a parent directory");
                 std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+                #[cfg(target_os = "macos")]
+                {
+                    let directory = std::fs::File::open(parent)
+                        .map_err(|error| io_error(parent, error))?;
+                    let existing = true_relative_path(&root, &directory)?;
+                    let requested = Path::new(&requested_key).parent().expect("key has a parent");
+                    if existing != requested {
+                        return Err(StorageError::Other(format!(
+                            "key {requested_key:?}: existing directory spelling is {:?}",
+                            existing.display()
+                        )));
+                    }
+                }
                 std::fs::create_dir_all(&temporary_directory)
                     .map_err(|error| io_error(&temporary_directory, error))?;
                 let temporary = temporary_directory.join(Uuid::new_v4().simple().to_string());
@@ -129,12 +244,32 @@ impl Storage for LocalStorage {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
         Box::pin(async move {
             let path = self.key_path(key)?;
-            match tokio::fs::read(&path).await {
-                Ok(data) => Ok(Bytes::from(data)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Err(StorageError::NotFound)
+            #[cfg(not(target_os = "macos"))]
+            {
+                match tokio::fs::read(&path).await {
+                    Ok(data) => Ok(Bytes::from(data)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Err(StorageError::NotFound)
+                    }
+                    Err(error) => Err(io_error(&path, error)),
                 }
-                Err(error) => Err(io_error(&path, error)),
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let root = self.root.clone();
+                let requested = PathBuf::from(key);
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Read;
+
+                    let mut file = open_exact(&root, &path, &requested)?
+                        .ok_or(StorageError::NotFound)?;
+                    let mut data = Vec::new();
+                    file.read_to_end(&mut data)
+                        .map_err(|error| io_error(&path, error))?;
+                    Ok(Bytes::from(data))
+                })
+                .await
+                .map_err(|error| StorageError::Other(error.to_string()))?
             }
         })
     }
@@ -161,6 +296,11 @@ impl Storage for LocalStorage {
     ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
         Box::pin(try_stream! {
             for entry in self.entries(prefix).await? {
+                if let StorageEntry::Prefix(directory) = &entry {
+                    if !contains_file(&self.root.join(directory)).await? {
+                        continue;
+                    }
+                }
                 yield entry;
             }
         })
@@ -212,10 +352,66 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn keys_require_exact_directory_case() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(root.path().to_str().unwrap());
+        let key = "objects/sensors/a.LDS1";
+        storage
+            .put(key, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage
+                .put("objects/Sensors/b.LDS1", Bytes::from_static(b"other"))
+                .await,
+            Err(StorageError::Other(_))
+        ));
+        assert!(matches!(
+            storage.get("objects/Sensors/a.LDS1").await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(storage
+            .list("objects/Sensors/")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .list_delimited("objects/Sensors/")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(storage.get(key).await.unwrap(), Bytes::from_static(b"payload"));
+        assert_eq!(
+            storage.list("objects/sensors/").try_collect::<Vec<_>>().await.unwrap(),
+            vec![key]
+        );
+        assert_eq!(
+            storage
+                .list_delimited("objects/sensors/")
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![StorageEntry::Key(key.into())]
+        );
+    }
+
     #[tokio::test]
     async fn listings_follow_key_order_and_string_prefixes() {
         let root = tempfile::tempdir().unwrap();
         let storage = LocalStorage::new(root.path().to_str().unwrap());
+        std::fs::create_dir_all(root.path().join("objects/a")).unwrap();
+        std::fs::create_dir_all(root.path().join("objects/empty")).unwrap();
+        std::fs::create_dir_all(root.path().join("objects/nested/empty")).unwrap();
+        assert!(storage
+            .list_delimited("objects/")
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
         let keys = [
             "objects/a.LDS1",
             "objects/a/b.LDS1",
