@@ -231,7 +231,7 @@ async fn history(store: &LiminalDS, options: &HistoryOptions, json: bool) -> Res
                 }),
         )
     };
-    let mut emit = output::history(json, options.long, options.include_deleted);
+    let mut output = output::history(json, options.long, options.include_deleted);
     if let Some(last) = options.last {
         let mut items = VecDeque::new();
         while let Some(entry) = entries.next().await {
@@ -242,18 +242,19 @@ async fn history(store: &LiminalDS, options: &HistoryOptions, json: bool) -> Res
             items.push_back(entry);
         }
         for entry in items {
-            emit(entry)?;
+            output.add(entry)?;
         }
     } else {
         let mut count = 0;
         while let Some(entry) = entries.next().await {
-            emit(entry?)?;
+            output.add(entry?)?;
             count += 1;
             if options.limit.is_some_and(|limit| count >= limit.get()) {
                 break;
             }
         }
     }
+    output.finish()?;
     Ok(())
 }
 

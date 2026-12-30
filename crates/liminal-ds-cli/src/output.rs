@@ -605,7 +605,7 @@ impl Listing {
     }
 }
 
-pub fn history(json: bool, long: bool, include_deleted: bool) -> impl FnMut(Value) -> io::Result<()> {
+pub fn history(json: bool, long: bool, include_deleted: bool) -> Listing {
     let mut columns = columns(long);
     if include_deleted {
         columns.push("is_deleted");
@@ -615,11 +615,7 @@ pub fn history(json: bool, long: bool, include_deleted: bool) -> impl FnMut(Valu
     } else {
         ListingMode::Table(StreamingTable::new(columns, io::stdout()))
     };
-    let mut listing = Listing { mode };
-    move |entry| {
-        listing.add(entry)?;
-        listing.flush()
-    }
+    Listing { mode }
 }
 
 fn table_text(

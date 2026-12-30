@@ -85,7 +85,8 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         "--user-metadata",
         r#"{"author":"é"}"#,
     ]))?;
-    std::fs::write(&json_file, br#"{"revision": 3}"#)?;
+    let third_content = json!({"revision": 3, "padding": "x".repeat(10_000)});
+    std::fs::write(&json_file, serde_json::to_vec(&third_content)?)?;
     let third: Value = serde_json::from_str(&run(&[
         "--json",
         "put",
@@ -148,7 +149,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert!(long_listing.contains("{'type': 'json', 'compression': 'none'}"));
     assert!(long_listing.contains("{'type': 'json', 'compression': 'zstd'}"));
     let content: Value = serde_json::from_str(&run(&["cat", json_name]))?;
-    assert_eq!(content, json!({"revision": 3}));
+    assert_eq!(content, third_content);
     let feather_text = run(&["cat", feather_name]);
     assert!(feather_text.starts_with("rows: 2  columns: 2\n"));
     assert!(feather_text.contains("number: Int64"));
@@ -162,7 +163,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         (vec!["--limit", "2"], vec![first_version, second_version]),
         (vec!["--last", "2"], vec![second_version, third_version]),
     ] {
-        let mut args = vec!["history", json_name];
+        let mut args = vec!["history", "-l", json_name];
         args.extend(options);
         let history = run(&args);
         let text_versions: Vec<_> = history
@@ -175,6 +176,19 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         assert_eq!(text_versions, expected, "text history {args:?}");
+        let content_type_offset = history
+            .lines()
+            .next()
+            .expect("history header")
+            .find("CONTENT_TYPE")
+            .expect("content_type column");
+        for row in history.lines().skip(1) {
+            let offset = row
+                .chars()
+                .position(|ch| ch == '{')
+                .expect("content_type value");
+            assert_eq!(offset, content_type_offset, "text history {args:?}: {row}");
+        }
     }
     let records = json_lines(&run(&["--json", "history", json_name]))?;
     let json_versions: Vec<_> = records
