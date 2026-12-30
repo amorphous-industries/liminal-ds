@@ -113,7 +113,7 @@ pub struct RemoveOptions {
     /// Delete all items under NAME as a prefix.
     #[arg(short = 'R', long)]
     recursive: bool,
-    /// Hard delete (physical S3 removal).
+    /// Hard delete (physical S3 or local file removal).
     #[arg(long)]
     hard: bool,
     /// Preview hard deletion without mutating.

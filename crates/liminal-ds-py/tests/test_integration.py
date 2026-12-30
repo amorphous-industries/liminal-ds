@@ -717,7 +717,7 @@ class TestUriValidation:
     async def test_get_json_wrong_layer_uri_raises(self, store):
         """get_json with an absolute URI that doesn't match any layer should raise ValueError."""
         with pytest.raises(ValueError, match="does not match"):
-            await store.get_json("lds://nonexistent-bucket/prefix/name")
+            await store.get_json("lds://s3:nonexistent-bucket/prefix/name")
 
     async def test_delete_versioned_uri_targets_version(self, store):
         """delete with a versioned URI should target that specific version."""
@@ -1025,7 +1025,7 @@ class TestParentValidation:
                 "val/child",
                 b"data",
                 "binary",
-                user_metadata={"parents": ["lds://bucket/prefix/name"]},
+                user_metadata={"parents": ["lds://s3:bucket/prefix/name"]},
             )
 
     async def test_put_rejects_relative_parent(self, store):

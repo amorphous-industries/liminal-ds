@@ -313,7 +313,7 @@ async fn test_put_rejects_unversioned_parent_uri() {
             "items/child",
             Bytes::from_static(b"data"),
             ContentType::Json { compression: JsonCompression::None },
-            serde_json::json!({ "parents": ["lds://some-bucket/some-prefix/items/parent"] }),
+            serde_json::json!({ "parents": ["lds://s3:some-bucket/some-prefix/items/parent"] }),
         )
         .await;
 
@@ -407,8 +407,8 @@ async fn test_put_accepts_valid_parent_uris() {
             ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({
                 "parents": [
-                    "lds://some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z",
-                    "lds://some-bucket/some-prefix/items/b?version=LDS20260308.143022.518735Z"
+                    "lds://s3:some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z",
+                    "lds://s3:some-bucket/some-prefix/items/b?version=LDS20260308.143022.518735Z"
                 ]
             }),
         )

@@ -15,12 +15,13 @@ use uuid::Uuid;
 use crate::error::LiminalDsError;
 use crate::feather as feather_codec;
 use crate::json_codec;
-use crate::layer::Layer;
+use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
     PrefixEntry,
 };
+use crate::storage::local::LocalStorage;
 use crate::storage::s3::S3Storage;
 use crate::storage::{Storage, StorageEntry, StorageError};
 use crate::timestamp::LdsTimestamp;
@@ -156,14 +157,28 @@ pub struct LiminalDS {
 }
 
 impl LiminalDS {
-    /// Creates a new `LiminalDS` by loading AWS config from the environment.
+    /// Creates a new `LiminalDS` from S3 and local filesystem roots.
     ///
-    /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
+    /// Roots are validated before creating backends. AWS configuration is loaded
+    /// from the environment only when S3 roots are present, with a shared client.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let layers: Vec<_> = layers.into_iter().map(Layer::new).collect();
-        let storages = S3Storage::new(&layers).await.map_err(storage_error)?
-            .into_iter().map(|storage| Arc::new(storage) as Arc<dyn Storage>).collect();
+        let layers: Vec<_> = layers.iter().map(|root| Layer::parse(root)).collect::<Result<_, _>>()?;
+        let roots: Vec<_> = layers.iter().filter_map(|layer| match layer.location() {
+            Location::S3 { bucket, prefix } => Some((bucket.as_str(), prefix.as_str())),
+            Location::Local { .. } => None,
+        }).collect();
+        let mut s3_storages = if roots.is_empty() {
+            Vec::new()
+        } else {
+            S3Storage::new(&roots).await
+        }.into_iter();
+        let storages = layers.iter().map(|layer| match layer.location() {
+            Location::S3 { .. } => Arc::new(
+                s3_storages.next().expect("S3 storage for each S3 root")
+            ) as Arc<dyn Storage>,
+            Location::Local { path } => Arc::new(LocalStorage::new(path)) as Arc<dyn Storage>,
+        }).collect();
         let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
         Ok(store)
@@ -483,7 +498,7 @@ impl LiminalDS {
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
-    /// globally sorted by `(name, version)`, with cross-layer dedup (highest
+    /// globally sorted by index key through the version, with cross-layer dedup (highest
     /// `layer_idx` wins) and same-layer dedup (deletion markers win).
     ///
     /// **All versions** of each item are included — callers that want only the
@@ -509,7 +524,7 @@ impl LiminalDS {
     /// hierarchy under `prefix`.
     ///
     /// Uses S3's `Delimiter` parameter for server-side grouping.
-    /// Leaf entries are yielded first (globally sorted), followed by
+    /// Leaf entries are yielded first (in index-key order through the version), followed by
     /// directory prefixes.
     pub fn list_prefixes(
         &self,
@@ -586,7 +601,7 @@ impl LiminalDS {
     }
 
     /// Returns a stream of `(SystemMetadata, layer_idx)` pairs, globally
-    /// sorted by `(name, version)`, with cross-layer dedup applied.
+    /// sorted by index key through the version, with cross-layer dedup applied.
     ///
     /// Metadata fetches are pipelined with up to
     /// [`LIST_METADATA_CONCURRENCY`] in-flight, using `buffered()` (not
@@ -1336,7 +1351,7 @@ impl LiminalDS {
 
     /// Returns the S3 root URLs for all layers.
     pub fn layer_roots(&self) -> Vec<&str> {
-        self.layers.iter().map(|l| l.root.as_str()).collect()
+        self.layers.iter().map(Layer::root).collect()
     }
 
     // -- Flat typed methods ---------------------------------------------------
@@ -1345,8 +1360,7 @@ impl LiminalDS {
     ///
     /// Serializes `data` to bytes, optionally compresses with the given
     /// `compression` codec, and stores with `ContentType::Json`.
-    /// `JsonCompression::None` stores uncompressed (backward-compatible
-    /// with the legacy `{"content_type":"json"}` metadata format).
+    /// `JsonCompression::None` stores uncompressed.
     /// Accepts bare item names or absolute `lds://` URIs.
     #[instrument(level = "debug", skip(self, data, user_metadata), fields(name))]
     pub async fn put_json(
@@ -1399,8 +1413,8 @@ impl LiminalDS {
     }
 }
 
-/// Wrapper for the min-heap: ordered by `ListEntry` with a reversed `Ord`
-/// impl so `BinaryHeap` (a max-heap) yields the smallest entry first.
+/// Wrapper for the min-heap: reversed index-key order through the version
+/// so `BinaryHeap` (a max-heap) yields the smallest key first.
 struct HeapItem {
     entry: ListEntry,
     layer_idx: usize,
@@ -1423,12 +1437,13 @@ impl PartialOrd for HeapItem {
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse because BinaryHeap is a max-heap — we want the smallest
-        // (name, version) to come out first.  Break ties by layer_idx
-        // (higher layer wins) so adjacency_dedup sees the winner first.
-        other
-            .entry
-            .cmp(&self.entry)
+        // Reverse index-key order through the version for the max-heap.
+        // Include the delimiter so distinct names follow backend key order;
+        // it is forbidden inside names, so equal sequences mean equal names.
+        // Break ties by layer_idx (higher layer wins).
+        other.entry.name.bytes().chain(b".LDS".iter().copied())
+            .cmp(self.entry.name.bytes().chain(b".LDS".iter().copied()))
+            .then_with(|| other.entry.cmp(&self.entry))
             .then(self.layer_idx.cmp(&other.layer_idx))
     }
 }
@@ -1436,7 +1451,7 @@ impl Ord for HeapItem {
 /// K-way merge of k sorted streams into a single globally-sorted stream.
 ///
 /// Each input stream must yield `(ListEntry, layer_idx)` pairs in sorted
-/// order (by name, then version). The output is globally sorted.
+/// index-key order through the version. The output preserves that order.
 fn kway_merge<'a>(
     streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>>,
 ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
@@ -1470,8 +1485,8 @@ fn kway_merge<'a>(
 /// latest.  Both `list` and `get_history` yield every `(name, version)` pair;
 /// this function only resolves which *layer's copy* of a given pair wins.
 ///
-/// Since the input is sorted by `(name, version)`, entries sharing the same
-/// key are adjacent. For each group:
+/// Since the input is in index-key order through the version, entries sharing
+/// the same `(name, version)` are adjacent. For each group:
 /// - Highest `layer_idx` wins across layers.
 /// - Deletion markers win within the same layer.
 /// - If the winner is a deletion and `include_deleted` is false, it is skipped.
@@ -1997,7 +2012,7 @@ mod tests {
 
     /// Build a store for unit tests that don't perform storage I/O.
     fn store(roots: Vec<String>) -> LiminalDS {
-        let layers: Vec<_> = roots.into_iter().map(Layer::new).collect();
+        let layers: Vec<_> = roots.into_iter().map(|root| Layer::parse(&root).unwrap()).collect();
         let storages = layers.iter()
             .map(|layer| Arc::new(S3Storage::for_test(layer)) as Arc<dyn Storage>)
             .collect();
@@ -2008,14 +2023,14 @@ mod tests {
     fn write_layer_returns_last() {
         let store = store(vec!["s3://a/x".into(), "s3://b/y".into()]);
         let wl = store.write_layer().unwrap();
-        assert_eq!(wl.root, "s3://b/y");
+        assert_eq!(wl.root(), "s3://b/y");
     }
 
     #[test]
     fn write_layer_single_layer() {
         let store = store(vec!["s3://bucket/prefix".into()]);
         let wl = store.write_layer().unwrap();
-        assert_eq!(wl.root, "s3://bucket/prefix");
+        assert_eq!(wl.root(), "s3://bucket/prefix");
     }
 
     #[test]
@@ -2027,9 +2042,9 @@ mod tests {
     #[test]
     fn layer_by_index() {
         let store = store(vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()]);
-        assert_eq!(store.layer(0).unwrap().root, "s3://a/x");
-        assert_eq!(store.layer(1).unwrap().root, "s3://b/y");
-        assert_eq!(store.layer(2).unwrap().root, "s3://c/z");
+        assert_eq!(store.layer(0).unwrap().root(), "s3://a/x");
+        assert_eq!(store.layer(1).unwrap().root(), "s3://b/y");
+        assert_eq!(store.layer(2).unwrap().root(), "s3://c/z");
         assert!(store.layer(3).is_none());
     }
 

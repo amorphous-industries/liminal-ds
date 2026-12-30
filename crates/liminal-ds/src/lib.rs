@@ -10,7 +10,7 @@ pub mod timestamp;
 pub mod uri;
 
 pub use error::LiminalDsError;
-pub use layer::Layer;
+pub use layer::{Layer, Location};
 pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 pub use object_key::{ListEntry, PrefixEntry};
 pub use store::{get_lineage, BatchDeleteResult, BatchDeleteSpec, LineageNode, LiminalDS};

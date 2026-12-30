@@ -23,7 +23,7 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 
 - **S3 layout:** relative to each root, `objects/{name}.{version}.{uuid_hex}` is a zero-byte index; `metadata/{uuid_hex}` holds JSON metadata and `data/{uuid_hex}` holds the payload. UUID segments have 32 hexadecimal digits.
 - **Timestamps:** `LDS20260307.191028.123456Z` is fixed-width, lexicographically sortable UTC with microsecond precision.
-- **Names:** `/` and `.` are allowed; `.LDS` is forbidden because it separates the name from the timestamp in index keys.
+- **Names:** names must be nonempty and contain neither NUL nor `.LDS` (the separator between the name and timestamp in index keys). `/`-separated segments must not be empty, `.` or `..`, so leading/trailing `/` and `//` are forbidden. Dots within segments (`config.json`, `a..b`) and leading dots (`.hidden`) are allowed.
 - **Deletion markers:** `objects/{name}.{version}.{uuid_hex}.DELETED` logically deletes a version. Store deletion uses the target item's UUID. The key helper's documented convention and tests also support `Uuid::nil()` (32 zeros); it is not a requirement of the store. Within one layer, deletion wins over a live entry for the same name/version.
 - **Layering:** merge versions across S3 roots; the latest version is chosen by LDS timestamp. For the same name/version, the higher layer index wins. Writes go to the last layer.
 - **Write order:** data → metadata → zero-byte index key, which is the atomic commit point.

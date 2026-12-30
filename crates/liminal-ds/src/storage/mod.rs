@@ -1,5 +1,6 @@
 //! Backend-neutral storage of bytes under relative keys.
 
+pub(crate) mod local;
 pub(crate) mod s3;
 
 use bytes::Bytes;

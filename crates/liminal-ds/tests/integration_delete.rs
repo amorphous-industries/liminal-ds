@@ -7,7 +7,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::{BatchDeleteSpec, ContentType, FeatherCompression, LiminalDsError, LiminalDS};
-use liminal_ds::LdsTimestamp;
+use liminal_ds::{LdsTimestamp, LdsUri};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -434,8 +434,7 @@ async fn test_batch_delete_with_absolute_uri() {
         .unwrap();
 
     // Construct an absolute lds:// URI for the item.
-    let lds_root = root.replace("s3://", "lds://");
-    let abs_uri = format!("{lds_root}/uri/item");
+    let abs_uri = LdsUri::absolute_unversioned(store.write_layer().unwrap(), "uri/item").to_string();
 
     let result = store.batch_delete(&BatchDeleteSpec {
         names: vec![abs_uri.as_str()],

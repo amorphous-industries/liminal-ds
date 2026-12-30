@@ -402,11 +402,11 @@ fn hard_delete_record(result: &HardDeleteResult) -> Value {
         "items": result.items.iter().map(|item| json!({
             "name": item.name,
             "versions_found": item.versions_found,
-            "s3_keys_targeted": item.s3_keys_targeted,
+            "keys_targeted": item.keys_targeted,
             "logical_delete_performed": item.logical_delete_performed,
         })).collect::<Vec<_>>(),
-        "total_s3_keys_deleted": result.total_s3_keys_deleted,
-        "total_s3_keys_failed": result.total_s3_keys_failed,
+        "total_keys_deleted": result.total_keys_deleted,
+        "total_keys_failed": result.total_keys_failed,
         "failed_keys": result.failed_keys,
         "errors": result.errors,
     })
@@ -422,13 +422,13 @@ fn hard_delete_text(result: &HardDeleteResult) -> (String, String) {
             .map(|item| json!({
                 "name": item.name,
                 "versions": item.versions_found,
-                "s3_keys": item.s3_keys_targeted,
+                "keys": item.keys_targeted,
                 "logical_delete": item.logical_delete_performed,
             }))
             .collect();
         stdout.push_str(&table_text(
             &rows,
-            &["name", "versions", "s3_keys", "logical_delete"],
+            &["name", "versions", "keys", "logical_delete"],
             true,
             false,
             "",
@@ -436,10 +436,10 @@ fn hard_delete_text(result: &HardDeleteResult) -> (String, String) {
         ));
         stdout.push_str("\n\n");
     }
-    stdout.push_str(&format!("s3 keys deleted: {}\n", result.total_s3_keys_deleted));
+    stdout.push_str(&format!("keys deleted: {}\n", result.total_keys_deleted));
     let mut stderr = String::new();
-    if result.total_s3_keys_failed != 0 {
-        stderr.push_str(&format!("s3 keys failed: {}\n", result.total_s3_keys_failed));
+    if result.total_keys_failed != 0 {
+        stderr.push_str(&format!("keys failed: {}\n", result.total_keys_failed));
     }
     for error in &result.errors {
         stderr.push_str(&format!("error: {error}\n"));
@@ -956,17 +956,17 @@ mod tests {
         .unwrap();
         let record = metadata(
             &meta,
-            Some("lds://bucket/example?version=LDS20260415.232034.000000Z".into()),
+            Some("lds://s3:bucket/example?version=LDS20260415.232034.000000Z".into()),
         );
         let json_expected = concat!(
             "{\n  \"metadata_version\": 1,\n  \"id\": \"00000000-0000-0000-0000-000000000000\",\n",
             "  \"name\": \"example\",\n  \"version\": \"LDS20260415.232034.000000Z\",\n  \"size\": 12,\n",
             "  \"content_type\": {\n    \"type\": \"json\",\n    \"compression\": \"none\"\n  },\n",
             "  \"written_at\": \"2026-04-15T23:20:34+00:00\",\n  \"user_metadata\": {\n    \"a\": 0,\n    \"label\": \"\\u00e9\\ud83d\\ude00\",\n    \"z\": [\n      {\n        \"a\": 2,\n        \"z\": 1\n      }\n    ]\n  },\n",
-            "  \"is_deleted\": false,\n  \"uri\": \"lds://bucket/example?version=LDS20260415.232034.000000Z\"\n}"
+            "  \"is_deleted\": false,\n  \"uri\": \"lds://s3:bucket/example?version=LDS20260415.232034.000000Z\"\n}"
         );
         let metadata_expected = concat!(
-            "name: example\nversion: LDS20260415.232034.000000Z\nuri: lds://bucket/example?version=LDS20260415.232034.000000Z\n",
+            "name: example\nversion: LDS20260415.232034.000000Z\nuri: lds://s3:bucket/example?version=LDS20260415.232034.000000Z\n",
             "id: 00000000-0000-0000-0000-000000000000\nsize: 12\ncontent_type: {\"type\": \"json\", \"compression\": \"none\"}\n",
             "written_at: 2026-04-15T23:20:34+00:00\nuser_metadata: {\"a\": 0, \"label\": \"\\u00e9\\ud83d\\ude00\", \"z\": [{\"a\": 2, \"z\": 1}]}\nis_deleted: False"
         );
@@ -1017,11 +1017,11 @@ mod tests {
             items: vec![liminal_ds_deleter::ItemDeleteDetail {
                 name: "example".into(),
                 versions_found: 2,
-                s3_keys_targeted: 7,
+                keys_targeted: 7,
                 logical_delete_performed: true,
             }],
-            total_s3_keys_deleted: 6,
-            total_s3_keys_failed: 1,
+            total_keys_deleted: 6,
+            total_keys_failed: 1,
             failed_keys: vec!["s3://bucket/data/key".into()],
             errors: vec!["could not mark item".into()],
         };
@@ -1034,19 +1034,19 @@ mod tests {
             ("batch delete stderr", batch_stderr, "".into()),
             ("hard delete JSON", json_text(&hard_delete_record(&hard), true, 0), concat!(
                 "{\n  \"target\": \"example\",\n  \"dry_run\": true,\n  \"items\": [\n    {\n",
-                "      \"name\": \"example\",\n      \"versions_found\": 2,\n      \"s3_keys_targeted\": 7,\n",
-                "      \"logical_delete_performed\": true\n    }\n  ],\n  \"total_s3_keys_deleted\": 6,\n",
-                "  \"total_s3_keys_failed\": 1,\n  \"failed_keys\": [\n    \"s3://bucket/data/key\"\n  ],\n",
+                "      \"name\": \"example\",\n      \"versions_found\": 2,\n      \"keys_targeted\": 7,\n",
+                "      \"logical_delete_performed\": true\n    }\n  ],\n  \"total_keys_deleted\": 6,\n",
+                "  \"total_keys_failed\": 1,\n  \"failed_keys\": [\n    \"s3://bucket/data/key\"\n  ],\n",
                 "  \"errors\": [\n    \"could not mark item\"\n  ]\n}"
             ).to_owned()),
             ("hard delete text", hard_stdout, concat!(
                 "[DRY RUN] target: example\n\n",
-                "NAME     VERSIONS  S3_KEYS  LOGICAL_DELETE\n",
-                "example  2         7        True          \n\n",
-                "s3 keys deleted: 6\n"
+                "NAME     VERSIONS  KEYS  LOGICAL_DELETE\n",
+                "example  2         7     True          \n\n",
+                "keys deleted: 6\n"
             ).into()),
             ("hard delete stderr", hard_stderr,
-                "s3 keys failed: 1\nerror: could not mark item\n".into()),
+                "keys failed: 1\nerror: could not mark item\n".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),
             ("dict repr", python_repr(&json!({"value": "\u{2028}\u{200b}"})),

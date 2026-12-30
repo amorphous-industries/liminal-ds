@@ -1,15 +1,16 @@
 # LiminalDS
 
-LiminalDS is a distributed, append-only data store built on top of S3. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
+LiminalDS is a distributed, append-only data store built on top of S3 or local filesystem storage. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
 
 ## Table of Contents
 
 - [Concepts](#concepts)
-- [S3 Object Schema](#s3-object-schema)
+- [Storage Object Schema](#storage-object-schema)
   - [`objects/` prefix](#objects-prefix)
   - [`metadata/` prefix](#metadata-prefix)
   - [`data/` prefix](#data-prefix)
 
+- [LDS URIs](#lds-uris)
 - [LDS Timestamp Format](#lds-timestamp-format)
 - [Metadata Document Format](#metadata-document-format)
 - [Layering](#layering)
@@ -24,11 +25,13 @@ LiminalDS is a distributed, append-only data store built on top of S3. It provid
 
 ## Concepts
 
-A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo`. All keys written by the store are relative to this root.
+A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an absolute local filesystem location such as `file:///abs/path`. All keys written by the store are relative to this root. Both backends use the same `data/`, `metadata/`, and `objects/` layout; local keys map to files beneath the root.
+
+Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
 Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
 
-Every write to the store creates three S3 objects in order:
+Every write to the store creates three objects (files on the local backend) in order:
 
 1. **Data blob** — the raw payload, at `data/{UUID_HEX}`.
 2. **Metadata blob** — the JSON metadata document, at `metadata/{UUID_HEX}`.
@@ -38,9 +41,9 @@ If a failure occurs before the object index key is written, the item is invisibl
 
 ---
 
-## S3 Object Schema
+## Storage Object Schema
 
-All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/`).
+All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/` or `file:///abs/path/`).
 
 ### `objects/` prefix
 
@@ -97,6 +100,33 @@ The UUID's uniform distribution across the key space ensures objects are evenly 
 ```
 data/550e8400e29b41d4a716446655440000
 ```
+
+---
+
+## LDS URIs
+
+An LDS URI identifies an item, optionally pinned to a version. Every absolute
+URI includes a storage backend tag:
+
+| Form | Example |
+| --- | --- |
+| Absolute S3, versioned | `lds://s3:mybucket/myapp/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute S3, latest | `lds://s3:mybucket/myapp/store/a/b` |
+| Absolute file, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute file, latest | `lds://file:/data/store/a/b` |
+| Relative, versioned | `a/b?version=LDS20260308.143022.518734Z` |
+| Relative, latest | `a/b` |
+
+For S3, the path combines the store's key prefix with the item name. For a
+`File` URI, the store's absolute root path without its leading `/` plays the
+same prefix role. Parsing alone cannot identify the prefix/name boundary;
+resolving against a layer separates them, choosing the longest matching root.
+A `File` URI embeds an absolute machine path, so it resolves only where that
+path holds the store. Construct local stores with `file:///abs/path` roots;
+`lds://file:/abs/path/a/b` identifies an item within that store.
+
+Paths are literal: there is no percent-encoding, escaping or decoding. A `?`
+starts the query for both backends. Omit `version` to refer to the latest item.
 
 ---
 
@@ -196,12 +226,12 @@ JSON items may optionally include a `compression` field. When absent (or `"none"
 
 ## Layering
 
-A store can consist of multiple **layers**, each an independent S3 root (e.g. `s3://mybucket/myapp/layer1`, `s3://mybucket/myapp/layer2`).
+A store can consist of multiple **layers**, each an independent store root. Layers may mix S3 and local roots, for example `s3://mybucket/myapp/base` with `file:///abs/path/overlay` as the writable layer. All-local stores do not load AWS configuration or require AWS credentials; stores with S3 layers use the environment's AWS configuration.
 
 - **Writes** always go to the last layer.
 - **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest LDS timestamp across all layers takes precedence.
 - A deletion marker in any layer hides the item in merged views, even if live versions exist in earlier layers.
-- Layering enables copy-on-write clone patterns: a new store can point at the same S3 prefix as an existing store with an additional writable layer on top.
+- Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
 > **Note on clock skew:** Last-writer-wins is determined by LDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
 
@@ -223,7 +253,7 @@ let store = LiminalDS::new(vec!["s3://mybucket/myapp/store".to_string()]).await?
 let meta = store.put_json("config/settings", &serde_json::json!({"key": "value"}), JsonCompression::None, serde_json::json!({})).await?;
 let (data, meta, _) = store.get_json("config/settings", None).await?;
 
-// JSON with compression — lz4 or zstd reduce S3 storage for large payloads.
+// JSON with compression — lz4 or zstd reduce storage for large payloads.
 let meta = store.put_json("corpus/docs", &large_json, JsonCompression::Lz4, serde_json::json!({})).await?;
 let (data, meta, _) = store.get_json("corpus/docs", None).await?;  // decompresses automatically
 
@@ -277,7 +307,7 @@ let result = store.batch_delete(&BatchDeleteSpec {
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
 
 // All methods accept lds:// URIs in addition to bare item names.
-let meta = store.put_json("lds://mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
+let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
 
 ### Python
@@ -302,7 +332,7 @@ async def main():
     data, meta = await store.get_json("config/settings")
     data, meta = await store.get_json("config/settings", version=meta["version"])
 
-    # JSON with compression — lz4 or zstd reduce S3 storage for large payloads.
+    # JSON with compression — lz4 or zstd reduce storage for large payloads.
     meta = await store.put_json("corpus/docs", large_dict, compression="lz4")
     data, meta = await store.get_json("corpus/docs")  # decompresses automatically
 
@@ -342,13 +372,13 @@ async def main():
     async for version in store.get_history("config/settings", fetch_metadata=True):
         print(version["version"], version["written_at"])
 
-    meta = await store.get_metadata("lds://mybucket/myapp/store/config/settings")
+    meta = await store.get_metadata("lds://s3:mybucket/myapp/store/config/settings")
 
     # Batch operations — returns a list of (result) or Exception per slot, in input order.
-    results = await store.batch_get(["lds://mybucket/myapp/store/item1", "lds://mybucket/myapp/store/item2"])
+    results = await store.batch_get(["lds://s3:mybucket/myapp/store/item1", "lds://s3:mybucket/myapp/store/item2"])
     results = await store.batch_get_feather(["embeddings/v1"])
     results = await store.batch_get_raw(["item1", "item2"])
-    results = await store.batch_get_metadata(["lds://mybucket/myapp/store/item1"])
+    results = await store.batch_get_metadata(["lds://s3:mybucket/myapp/store/item1"])
 
     await store.delete("sensors/temperature/station42")                   # delete latest version
     # Assuming `v1` is a version string/datetime from a prior `put()` call:
@@ -360,7 +390,7 @@ async def main():
     lineage = await get_lineage([store], "item")
 
     # All methods accept lds:// URIs in addition to bare item names.
-    meta = await store.put_json("lds://mybucket/myapp/store/config/settings", {"key": "value"})
+    meta = await store.put_json("lds://s3:mybucket/myapp/store/config/settings", {"key": "value"})
 
     # Utility: convert between LDS strings and Python datetime objects.
     dt = lds_to_datetime("LDS20260307.191028.123456Z")
@@ -401,7 +431,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 
 ### Hard Deletion (`liminal-ds-deleter`)
 
-LiminalDS is append-only — `delete()` writes a deletion marker but never removes S3 objects. Use `lds rm --hard -R` to physically remove all S3 objects for matched items:
+LiminalDS is append-only — `delete()` writes a deletion marker but never removes stored objects. Use `lds rm --hard -R` to physically remove all stored keys (S3 objects or local files) for matched items:
 
 ```bash
 # Preview deletion without mutating anything.
@@ -411,9 +441,9 @@ lds --store s3://mybucket/myapp/store rm --hard -R --dry-run sensors/temperature
 lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 ```
 
-The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one layer. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `metadata/`, `data/`). Passing `true` for `dry_run` reports what would be deleted without making changes.
+The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It first writes a logical deletion marker for any live items, then physically removes all associated keys (`objects/`, `metadata/`, `data/`). On local storage, it also prunes empty directories beneath those layout roots, preserving the store root and the `objects/`, `metadata/`, and `data/` roots. Passing `true` for `dry_run` reports what would be deleted without making changes.
 
-The returned `HardDeleteResult` contains the number of S3 keys removed in `total_s3_keys_deleted` and per-item details in `items`. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
+The returned `HardDeleteResult` contains backend-neutral counters `total_keys_deleted` and `total_keys_failed`, plus per-item details in `items`, including `keys_targeted`. In a dry run, `total_keys_deleted` reports the planned key count rather than actual removals. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
 
 ---
 
@@ -424,7 +454,7 @@ The returned `HardDeleteResult` contains the number of S3 keys removed in `total
 - Rust (stable toolchain)
 - Python 3.9+ (for the Python bindings)
 - [Maturin](https://www.maturin.rs/) (`pip install maturin`)
-- AWS credentials configured in the environment (for integration tests)
+- AWS credentials configured in the environment (for S3 integration tests; not needed for all-local stores)
 
 ### Build
 

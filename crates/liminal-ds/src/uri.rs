@@ -2,9 +2,16 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::LiminalDsError;
-use crate::layer::Layer;
+use crate::layer::{Layer, Location};
 use crate::object_key::validate_item_name;
 use crate::timestamp::LdsTimestamp;
+
+/// The storage backend named by an absolute LDS URI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UriBackend {
+    S3 { bucket: String },
+    File,
+}
 
 /// A parsed liminal_ds URI identifying an item (optionally at a specific version).
 ///
@@ -12,10 +19,16 @@ use crate::timestamp::LdsTimestamp;
 ///
 /// | Form | Example |
 /// |------|---------|
-/// | Absolute + versioned | `lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z` |
-/// | Absolute, unversioned | `lds://my-bucket/relatrix/features/extraction` |
+/// | S3, versioned | `lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z` |
+/// | S3, unversioned | `lds://s3:my-bucket/relatrix/features/extraction` |
+/// | File, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z` |
+/// | File, unversioned | `lds://file:/data/store/a/b` |
 /// | Relative + versioned | `features/extraction?version=LDS20260308.143022.518734Z` |
 /// | Relative, unversioned | `features/extraction` |
+///
+/// A File URI embeds an absolute machine path, so it resolves only where that
+/// path holds the store. Paths are literal, without percent-encoding or decoding;
+/// `?` starts the query for both backends.
 ///
 /// ## Prefix / name boundary
 ///
@@ -24,15 +37,15 @@ use crate::timestamp::LdsTimestamp;
 /// (e.g. `"features/extraction"`).
 ///
 /// For URIs **parsed** from a string, `prefix` is `None` and `name` contains
-/// the full path after the bucket (e.g. `"relatrix/features/extraction"`).
-/// The boundary between the store's key prefix and the item name cannot be
+/// the full path without a leading `/` (e.g. `"relatrix/features/extraction"`).
+/// The boundary between the store's root prefix and the item name cannot be
 /// determined from the string alone; call [`LdsUri::resolve`] with the relevant
 /// [`Layer`] to split them correctly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LdsUri {
-    /// S3 bucket.  `None` for relative URIs.
-    pub bucket: Option<String>,
-    /// S3 key prefix (the store's root path within the bucket).
+    /// Storage backend. `None` exactly for relative URIs.
+    pub backend: Option<UriBackend>,
+    /// S3 key prefix, or the File store's absolute root path without its leading `/`.
     /// `None` for relative URIs and for absolute URIs that were parsed from
     /// a string but not yet resolved against a [`Layer`].
     pub prefix: Option<String>,
@@ -42,7 +55,7 @@ pub struct LdsUri {
     /// this is the bare item name (e.g. `"features/extraction"`).
     ///
     /// For absolute URIs *parsed* from a string this contains the full path
-    /// component after the bucket (e.g. `"relatrix/features/extraction"`).
+    /// component without a leading `/` (e.g. `"relatrix/features/extraction"`).
     /// Call [`LdsUri::resolve`] to extract the bare name.
     pub name: String,
     /// Version.  `None` means "latest" / unspecified.
@@ -62,7 +75,7 @@ impl LdsUri {
     /// Create a relative URI from an item name and version.
     pub fn relative(name: &str, version: &LdsTimestamp) -> Self {
         LdsUri {
-            bucket: None,
+            backend: None,
             prefix: None,
             name: name.to_string(),
             version: Some(*version),
@@ -72,73 +85,72 @@ impl LdsUri {
     /// Create a relative URI referring to the latest version of an item (no version pinned).
     pub fn relative_unversioned(name: &str) -> Self {
         LdsUri {
-            bucket: None,
+            backend: None,
             prefix: None,
             name: name.to_string(),
             version: None,
         }
     }
 
+    /// Map a store root to its URI backend and root-relative prefix.
+    fn layer_target(layer: &Layer) -> (UriBackend, String) {
+        match layer.location() {
+            Location::S3 { bucket, prefix } => (
+                UriBackend::S3 { bucket: bucket.to_string() },
+                prefix.to_string(),
+            ),
+            Location::Local { path } => (UriBackend::File, path[1..].to_string()),
+        }
+    }
+
     /// Create an absolute URI from a layer, item name, and version.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `layer` does not have a valid `s3://` root URL.  All
-    /// [`Layer`] values constructed from well-formed S3 roots satisfy this.
     pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp) -> Self {
-        let (bucket, prefix) = layer
-            .bucket_and_prefix()
-            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
-        LdsUri {
-            bucket: Some(bucket.to_string()),
-            prefix: Some(prefix.to_string()),
-            name: name.to_string(),
+        Self {
             version: Some(*version),
+            ..Self::absolute_unversioned(layer, name)
         }
     }
 
     /// Create an absolute URI referring to the latest version of an item (no version pinned).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `layer` does not have a valid `s3://` root URL.
     pub fn absolute_unversioned(layer: &Layer, name: &str) -> Self {
-        let (bucket, prefix) = layer
-            .bucket_and_prefix()
-            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        let (backend, prefix) = Self::layer_target(layer);
         LdsUri {
-            bucket: Some(bucket.to_string()),
-            prefix: Some(prefix.to_string()),
+            backend: Some(backend),
+            prefix: Some(prefix),
             name: name.to_string(),
             version: None,
         }
     }
 
+    /// True when this absolute URI names the layer's root exactly.
+    pub fn names_root(&self, layer: &Layer) -> bool {
+        let (backend, prefix) = Self::layer_target(layer);
+        self.backend.as_ref() == Some(&backend) && self.full_path() == prefix
+    }
+
     /// Resolve a URI against a [`Layer`].
     ///
-    /// - **Relative URI**: fills in `bucket` and `prefix` from the layer.
-    /// - **Absolute, unresolved** (`prefix == None`): if the URI's bucket
-    ///   matches the layer's bucket and the full path starts with the layer's
+    /// - **Relative URI**: fills in `backend` and `prefix` from the layer.
+    /// - **Absolute, unresolved** (`prefix == None`): if the URI's backend
+    ///   matches the layer's backend and the full path starts with the layer's
     ///   prefix, strips the prefix and sets the `prefix` field correctly.
-    ///   If the bucket or prefix does not match the layer, the URI is returned
+    ///   If the backend or prefix does not match the layer, the URI is returned
     ///   unchanged so a mismatched layer cannot corrupt the name silently.
     /// - **Already resolved**: returned unchanged.
     pub fn resolve(self, layer: &Layer) -> Self {
-        let Some((layer_bucket, layer_prefix)) = layer.bucket_and_prefix() else {
-            return self;
-        };
+        let (layer_backend, layer_prefix) = Self::layer_target(layer);
 
-        match (&self.bucket, &self.prefix) {
+        match (&self.backend, &self.prefix) {
             // Relative → absolute.
             (None, _) => LdsUri {
-                bucket: Some(layer_bucket.to_string()),
+                backend: Some(layer_backend),
                 prefix: Some(layer_prefix.to_string()),
                 ..self
             },
-            // Absolute but unresolved: verify bucket and prefix match before splitting.
-            (Some(uri_bucket), None) => {
-                if uri_bucket != layer_bucket {
-                    // Different bucket — cannot apply this layer's prefix.
+            // Absolute but unresolved: verify backend and prefix match before splitting.
+            (Some(uri_backend), None) => {
+                if *uri_backend != layer_backend {
+                    // Different backend — cannot apply this layer's prefix.
                     return self;
                 }
                 let name = if layer_prefix.is_empty() {
@@ -166,7 +178,7 @@ impl LdsUri {
     /// longest-prefix match.
     ///
     /// Returns `Some((prefix_len, bare_name))` for the best matching layer,
-    /// or `None` if no layer matches this URI's bucket/prefix.
+    /// or `None` if no layer matches this URI's backend/prefix.
     ///
     /// `prefix_len` is taken from the resolved prefix (after
     /// [`resolve`](LdsUri::resolve) strips it from the name). A longer
@@ -177,9 +189,21 @@ impl LdsUri {
         if !self.is_absolute() {
             return None;
         }
+        let unresolved;
+        let uri = if self.prefix.is_none() {
+            self
+        } else {
+            unresolved = LdsUri {
+                backend: self.backend.clone(),
+                prefix: None,
+                name: self.full_path(),
+                version: self.version,
+            };
+            &unresolved
+        };
         let mut best: Option<(usize, String)> = None;
         for layer in layers {
-            let resolved = self.clone().resolve(layer);
+            let resolved = uri.clone().resolve(layer);
             if let Some(prefix) = &resolved.prefix {
                 let prefix_len = prefix.len();
                 if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
@@ -195,9 +219,9 @@ impl LdsUri {
         self.version.is_some()
     }
 
-    /// True if this is an absolute URI (has a bucket).
+    /// True if this is an absolute URI (has a backend).
     pub fn is_absolute(&self) -> bool {
-        self.bucket.is_some()
+        self.backend.is_some()
     }
 
     /// Full path for display: `{prefix}/{name}` (or just `{name}` when prefix
@@ -229,7 +253,7 @@ pub(crate) fn reject_non_lds_scheme(input: &str) -> Result<(), LiminalDsError> {
 /// name after validation:
 /// - Non-`lds://` URI schemes are rejected (`InvalidUriScheme`)
 /// - Versioned URIs are rejected (`VersionedWriteUri`)
-/// - Absolute URIs must match the write layer's bucket/prefix (`WriteLayerMismatch`)
+/// - Absolute URIs must match the write layer's backend/prefix (`WriteLayerMismatch`)
 /// - The resulting item name is validated via `validate_item_name` (`.LDS` forbidden)
 pub fn validate_write_target(
     input: &str,
@@ -249,10 +273,10 @@ pub fn validate_write_target(
         // Absolute URI — resolve against write layer and verify match.
         let resolved = uri.resolve(write_layer);
         if resolved.prefix.is_none() {
-            // resolve() returns prefix=None when bucket or prefix didn't match.
+            // resolve() returns prefix=None when backend or prefix didn't match.
             return Err(LiminalDsError::WriteLayerMismatch {
                 uri: input.to_string(),
-                write_layer: write_layer.root.clone(),
+                write_layer: write_layer.root().to_string(),
             });
         }
         resolved.name
@@ -299,7 +323,7 @@ pub fn resolve_delete_target(
         if resolved.prefix.is_none() {
             return Err(LiminalDsError::WriteLayerMismatch {
                 uri: input.to_string(),
-                write_layer: write_layer.root.clone(),
+                write_layer: write_layer.root().to_string(),
             });
         }
         resolved.name
@@ -354,8 +378,9 @@ pub fn resolve_read_target(
 
 impl fmt::Display for LdsUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.bucket {
-            Some(bucket) => write!(f, "lds://{}/{}", bucket, self.full_path())?,
+        match &self.backend {
+            Some(UriBackend::S3 { bucket }) => write!(f, "lds://s3:{}/{}", bucket, self.full_path())?,
+            Some(UriBackend::File) => write!(f, "lds://file:/{}", self.full_path())?,
             None => write!(f, "{}", self.name)?,
         }
         if let Some(v) = &self.version {
@@ -375,23 +400,28 @@ impl FromStr for LdsUri {
         };
 
         if let Some(rest) = s.strip_prefix("lds://") {
-            // Absolute URI: lds://{bucket}/{path}[?version={v}]
-            let (bucket_str, path_with_query) = rest
-                .split_once('/')
-                .ok_or_else(|| err("absolute URI must have at least one '/' after 'lds://{bucket}'"))?;
-
-            if bucket_str.is_empty() {
-                return Err(err("bucket must not be empty"));
-            }
-
+            let forms = "absolute URI must be lds://s3:{bucket}/{path} or lds://file:/{path}, with a non-empty bucket and path";
+            let (backend, path_with_query) = if let Some(s3) = rest.strip_prefix("s3:") {
+                let (bucket, path) = s3.split_once('/').ok_or_else(|| err(forms))?;
+                if bucket.is_empty() {
+                    return Err(err(forms));
+                }
+                (UriBackend::S3 { bucket: bucket.to_string() }, path)
+            } else if let Some(path) = rest.strip_prefix("file:/") {
+                if path.starts_with('/') {
+                    return Err(err(forms));
+                }
+                (UriBackend::File, path)
+            } else {
+                return Err(err(forms));
+            };
             let (path, version) = split_path_and_query(path_with_query, &err)?;
-
             if path.is_empty() {
-                return Err(err("path must not be empty"));
+                return Err(err(forms));
             }
 
             Ok(LdsUri {
-                bucket: Some(bucket_str.to_string()),
+                backend: Some(backend),
                 prefix: None, // boundary unknown without a Layer
                 name: path,
                 version,
@@ -405,7 +435,7 @@ impl FromStr for LdsUri {
             }
 
             Ok(LdsUri {
-                bucket: None,
+                backend: None,
                 prefix: None,
                 name,
                 version,
@@ -450,7 +480,7 @@ mod tests {
     }
 
     fn layer(root: &str) -> Layer {
-        Layer::new(root)
+        Layer::parse(root).unwrap()
     }
 
     // -----------------------------------------------------------------------
@@ -468,12 +498,13 @@ mod tests {
 
     #[test]
     fn absolute_versioned_display() {
-        let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
-        assert_eq!(
-            uri.to_string(),
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-        );
+        for (root, expected) in [
+            ("s3://my-bucket/relatrix", "lds://s3:my-bucket/relatrix/a/b?version=LDS20260308.143022.518734Z"),
+            ("file:///data/store", "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z"),
+        ] {
+            let uri = LdsUri::absolute(&layer(root), "a/b", &ts("LDS20260308.143022.518734Z"));
+            assert_eq!(uri.to_string(), expected);
+        }
     }
 
     #[test]
@@ -482,7 +513,7 @@ mod tests {
         let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
         assert_eq!(
             uri.to_string(),
-            "lds://my-bucket/features/extraction?version=LDS20260308.143022.518734Z"
+            "lds://s3:my-bucket/features/extraction?version=LDS20260308.143022.518734Z"
         );
     }
 
@@ -492,7 +523,7 @@ mod tests {
         let uri = LdsUri::absolute_unversioned(&l, "features/extraction");
         assert_eq!(
             uri.to_string(),
-            "lds://my-bucket/relatrix/features/extraction"
+            "lds://s3:my-bucket/relatrix/features/extraction"
         );
     }
 
@@ -533,19 +564,19 @@ mod tests {
     #[test]
     fn parse_absolute_versioned() {
         let uri: LdsUri =
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+            "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
                 .parse()
                 .unwrap();
         assert!(uri.is_absolute());
         assert!(uri.is_versioned());
-        assert_eq!(uri.bucket.as_deref(), Some("my-bucket"));
+        assert_eq!(uri.backend, Some(UriBackend::S3 { bucket: "my-bucket".into() }));
         assert!(uri.prefix.is_none()); // not resolved yet
         assert_eq!(uri.name, "relatrix/features/extraction");
     }
 
     #[test]
     fn parse_absolute_unversioned() {
-        let uri: LdsUri = "lds://my-bucket/relatrix/features/extraction"
+        let uri: LdsUri = "lds://s3:my-bucket/relatrix/features/extraction"
             .parse()
             .unwrap();
         assert!(uri.is_absolute());
@@ -566,9 +597,21 @@ mod tests {
 
     #[test]
     fn round_trip_absolute() {
-        let s = "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z";
-        let uri: LdsUri = s.parse().unwrap();
-        assert_eq!(uri.to_string(), s);
+        for (s, path) in [
+            (
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "relatrix/features/extraction",
+            ),
+            (
+                "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z",
+                "data/store/a/b",
+            ),
+        ] {
+            let uri: LdsUri = s.parse().unwrap();
+            assert!(uri.prefix.is_none());
+            assert_eq!(uri.name, path);
+            assert_eq!(uri.to_string(), s);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -581,21 +624,22 @@ mod tests {
         let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"))
             .resolve(&l);
         assert!(uri.is_absolute());
-        assert_eq!(uri.bucket.as_deref(), Some("my-bucket"));
+        assert_eq!(uri.backend, Some(UriBackend::S3 { bucket: "my-bucket".into() }));
         assert_eq!(uri.prefix.as_deref(), Some("relatrix"));
         assert_eq!(uri.name, "features/extraction");
     }
 
     #[test]
     fn resolve_absolute_parsed_strips_prefix() {
-        let l = layer("s3://my-bucket/relatrix");
-        let uri: LdsUri =
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-                .parse()
-                .unwrap();
-        let resolved = uri.resolve(&l);
-        assert_eq!(resolved.prefix.as_deref(), Some("relatrix"));
-        assert_eq!(resolved.name, "features/extraction");
+        for (input, root, expected_prefix) in [
+            ("lds://s3:my-bucket/relatrix/a/b", "s3://my-bucket/relatrix", "relatrix"),
+            ("lds://file:/data/store/a/b", "file:///data/store", "data/store"),
+        ] {
+            let uri = LdsUri::parse(input).unwrap();
+            let resolved = uri.resolve(&layer(root));
+            assert_eq!(resolved.prefix.as_deref(), Some(expected_prefix));
+            assert_eq!(resolved.name, "a/b");
+        }
     }
 
     #[test]
@@ -611,35 +655,39 @@ mod tests {
         let l = layer("s3://my-bucket");
         let uri =
             LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z")).resolve(&l);
-        assert_eq!(uri.bucket.as_deref(), Some("my-bucket"));
+        assert_eq!(uri.backend, Some(UriBackend::S3 { bucket: "my-bucket".into() }));
         assert_eq!(uri.prefix.as_deref(), Some(""));
         assert_eq!(uri.name, "features/extraction");
     }
 
     #[test]
-    fn resolve_bucket_mismatch_is_noop() {
-        // Resolving against a layer with a different bucket must not corrupt the URI.
-        let different_layer = layer("s3://other-bucket/relatrix");
-        let uri: LdsUri =
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-                .parse()
-                .unwrap();
-        let original = uri.clone();
-        let resolved = uri.resolve(&different_layer);
-        assert_eq!(resolved, original);
+    fn resolve_mismatch_is_noop() {
+        for (input, root) in [
+            (
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "s3://other-bucket/relatrix",
+            ),
+            (
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "s3://my-bucket/other-prefix",
+            ),
+            ("lds://file:/data/store/a/b", "file:///data/other"),
+            ("lds://file:/data/store/a/b", "file:///data/stor"),
+            ("lds://file:/data/store/a/b", "s3://bucket/data/store"),
+        ] {
+            let uri = LdsUri::parse(input).unwrap();
+            assert_eq!(uri.clone().resolve(&layer(root)), uri);
+        }
     }
 
     #[test]
-    fn resolve_prefix_mismatch_is_noop() {
-        // Path doesn't start with the layer's prefix → leave unchanged.
-        let wrong_prefix_layer = layer("s3://my-bucket/other-prefix");
-        let uri: LdsUri =
-            "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-                .parse()
-                .unwrap();
-        let original = uri.clone();
-        let resolved = uri.resolve(&wrong_prefix_layer);
-        assert_eq!(resolved, original);
+    fn resolve_best_rematches_constructed_uri() {
+        let uri = LdsUri::absolute_unversioned(&layer("s3://bucket/data"), "store/x");
+        assert_eq!(uri.resolve_best(&[layer("file:///data/store")]), None);
+        assert_eq!(
+            uri.resolve_best(&[layer("s3://bucket/data/store")]).map(|(_, name)| name),
+            Some("x".into()),
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -647,15 +695,32 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn parse_error_empty_bucket() {
-        assert!("lds:///some/path?version=LDS20260308.143022.518734Z"
-            .parse::<LdsUri>()
-            .is_err());
+    fn rejected_absolute_forms() {
+        for input in [
+            "lds://bucket/x",
+            "lds://gs:b/x",
+            "lds://s3:/x",
+            "lds://file:x",
+            "lds://file://x",
+            "lds://file:/",
+            "lds://s3:my-bucket",
+            "lds:///some/path",
+        ] {
+            assert!(matches!(LdsUri::parse(input), Err(LiminalDsError::InvalidLdsUri { .. })), "{input}");
+        }
     }
 
     #[test]
-    fn parse_error_no_path_after_bucket() {
-        assert!("lds://my-bucket".parse::<LdsUri>().is_err());
+    fn names_store_root() {
+        for (input, root, expected) in [
+            ("lds://s3:bucket/data/store", "s3://bucket/data/store", true),
+            ("lds://file:/data/store", "file:///data/store", true),
+            ("lds://file:/data/store", "file:///data/other", false),
+            ("lds://file:/data/store", "s3://bucket/data/store", false),
+            ("data/store", "file:///data/store", false),
+        ] {
+            assert_eq!(LdsUri::parse(input).unwrap().names_root(&layer(root)), expected);
+        }
     }
 
     #[test]
@@ -704,7 +769,7 @@ mod tests {
     fn write_target_absolute_uri_matching_layer() {
         let l = layer("s3://my-bucket/relatrix");
         let name =
-            validate_write_target("lds://my-bucket/relatrix/config/settings", &l).unwrap();
+            validate_write_target("lds://s3:my-bucket/relatrix/config/settings", &l).unwrap();
         assert_eq!(name, "config/settings");
     }
 
@@ -712,7 +777,7 @@ mod tests {
     fn write_target_rejects_versioned_uri() {
         let l = layer("s3://my-bucket/relatrix");
         let err = validate_write_target(
-            "lds://my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
             &l,
         )
         .unwrap_err();
@@ -734,7 +799,7 @@ mod tests {
     fn write_target_rejects_wrong_bucket() {
         let l = layer("s3://my-bucket/relatrix");
         let err =
-            validate_write_target("lds://other-bucket/relatrix/config/settings", &l).unwrap_err();
+            validate_write_target("lds://s3:other-bucket/relatrix/config/settings", &l).unwrap_err();
         assert!(matches!(err, LiminalDsError::WriteLayerMismatch { .. }));
     }
 
@@ -742,7 +807,7 @@ mod tests {
     fn write_target_rejects_wrong_prefix() {
         let l = layer("s3://my-bucket/relatrix");
         let err =
-            validate_write_target("lds://my-bucket/other-prefix/config/settings", &l).unwrap_err();
+            validate_write_target("lds://s3:my-bucket/other-prefix/config/settings", &l).unwrap_err();
         assert!(matches!(err, LiminalDsError::WriteLayerMismatch { .. }));
     }
 
@@ -770,7 +835,7 @@ mod tests {
     #[test]
     fn write_target_no_prefix_layer() {
         let l = layer("s3://my-bucket");
-        let name = validate_write_target("lds://my-bucket/config/settings", &l).unwrap();
+        let name = validate_write_target("lds://s3:my-bucket/config/settings", &l).unwrap();
         assert_eq!(name, "config/settings");
     }
 
@@ -799,7 +864,7 @@ mod tests {
     fn read_target_uri_with_version() {
         let layers = vec![layer("s3://my-bucket/relatrix")];
         let (name, version) = resolve_read_target(
-            "lds://my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
             None,
             &layers,
         )
@@ -831,7 +896,7 @@ mod tests {
             layer("s3://my-bucket/relatrix"),
         ];
         let (name, _) = resolve_read_target(
-            "lds://my-bucket/relatrix/config/settings",
+            "lds://s3:my-bucket/relatrix/config/settings",
             None,
             &layers,
         )
@@ -852,7 +917,7 @@ mod tests {
     fn read_target_unmatched_absolute_uri_errors() {
         let layers = vec![layer("s3://other-bucket/other-prefix")];
         let err = resolve_read_target(
-            "lds://my-bucket/relatrix/config/settings",
+            "lds://s3:my-bucket/relatrix/config/settings",
             None,
             &layers,
         )
@@ -868,7 +933,7 @@ mod tests {
             layer("s3://my-bucket/app/nested"),
         ];
         let (name, _) = resolve_read_target(
-            "lds://my-bucket/app/nested/config/settings",
+            "lds://s3:my-bucket/app/nested/config/settings",
             None,
             &layers,
         )

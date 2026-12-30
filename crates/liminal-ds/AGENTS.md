@@ -10,10 +10,29 @@
 - `src/storage/`: crate-private backend boundary. `Storage` provides four
   operations on root-relative keys: `put`, `get`, `list` and `list_delimited`.
   It deliberately has no delete operation; physical deletion belongs to the
-  hard-delete crate. `S3Storage` is the only backend and the only code in this
-  crate that touches the AWS SDK. It owns root-prefix mapping, pagination,
-  next-page prefetch and backend errors; the store owns LDS semantics.
-- `src/layer.rs`: `Layer`, S3 root parsing and key/URL joining.
+  hard-delete crate. Both S3 and local filesystem backends implement this
+  boundary; the store owns LDS semantics. `S3Storage` is the only backend that
+  touches the AWS SDK and owns S3 root-prefix mapping, pagination and next-page
+  prefetch. The local backend maps root-relative keys to files beneath its root.
+  Local writes use a temporary file under `{root}/.tmp/`, fsync the file,
+  atomically rename it to the final path, then fsync the key's directory and
+  every directory the call created before reporting success. Preserve
+  data → metadata → index commit ordering on both backends.
+  Listings must preserve lexicographic key order on both backends. Compare
+  directories with their trailing `/`, not their bare names, so traversal and
+  delimited listings agree with S3 key ordering (for example, `a-` sorts before
+  `a/`, which sorts before `a0`).
+- `src/layer.rs`: `Layer::parse` validates and canonicalizes roots into a private
+  root string and a typed `Location` (`S3 { bucket, prefix }` or `Local { path }`).
+  Accepted forms are `s3://bucket[/prefix]` with a nonempty bucket and no empty
+  prefix segments, and `file:///absolute/path` with no empty, `.` or `..` path
+  segments. One optional trailing slash is removed; paths are literal, without
+  percent-decoding. `root()` and `location()` expose the parsed result. Local
+  `file://` roots are served by the local backend. The store chooses backends
+  per layer; S3 storage and the deleter own their S3 key joining.
+  Local stores require local disks on Unix-like systems: NFS and other network
+  filesystems, and Windows, are not supported. Use a case-sensitive filesystem
+  or avoid names (including directory components) that differ only by case.
 - `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. Put new key formats here.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
@@ -26,7 +45,10 @@
 
 `store.rs` owns these `LiminalDS` methods:
 
-- `new`: async construction from root URLs using environment AWS configuration.
+- `new`: async construction from S3 (`s3://bucket/prefix`) and local
+  (`file:///abs/path`) root URLs. Layers may mix both backends; writes go to the
+  last layer. Load environment AWS configuration only when an S3 layer exists;
+  all-local stores need neither AWS configuration nor AWS credentials.
 - `put`: stores `Bytes` with `ContentType` and JSON user metadata, returning
   `SystemMetadata`. It has no separate `mime_type` or `compression` arguments;
   those details belong to `ContentType`.
@@ -65,7 +87,8 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
 
 ## Tests
 
-Unit tests are inline `#[cfg(test)]` modules; run `make rust-test` from the root.
+Unit tests are inline `#[cfg(test)]` modules. `tests/local_store.rs` exercises
+local stores without AWS credentials. Run both with `make rust-test` from the root.
 `tests/integration_*.rs`, supported by `tests/common/`, are `#[ignore]`d S3 tests.
 Run them through `make integration-test` or individually with
 `cargo test -p liminal-ds --test <name> -- --ignored`; prerequisites are in the

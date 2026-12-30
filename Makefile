@@ -35,6 +35,8 @@ check: lint fmt typecheck ## Run all linters and type-checks
 
 rust-test: ## Run Rust unit tests
 	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli --lib --bins
+	cargo test -p liminal-ds --test local_store
+	cargo test -p liminal-ds-deleter --test local_hard_delete
 
 python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v

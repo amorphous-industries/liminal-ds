@@ -16,7 +16,7 @@ use uuid::Uuid;
 use liminal_ds::{
     FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, PrefixEntry, SystemMetadata, json_codec,
-    uri::resolve_read_target,
+    uri::{resolve_read_target, UriBackend},
 };
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,7 @@ fn map_err(e: LiminalDsError) -> PyErr {
             PyValueError::new_err(format!("Unsupported content type: '{content_type}'"))
         }
         LiminalDsError::InvalidItemName { .. }
+        | LiminalDsError::InvalidRoot { .. }
         | LiminalDsError::VersionedWriteUri { .. }
         | LiminalDsError::WriteLayerMismatch { .. }
         | LiminalDsError::InvalidUriScheme { .. }
@@ -318,7 +319,7 @@ fn lazy_import<'py>(
 /// Resolve a URI string to `(item_name, version)` against a set of layer roots.
 ///
 /// - **Relative URI**: returns the name and version directly.
-/// - **Absolute URI**: tries layers sorted by descending prefix length so that
+/// - **Absolute URI**: chooses the longest matching layer prefix so that
 ///   more-specific roots (e.g. `s3://bucket/prefix`) are preferred over
 ///   less-specific ones (e.g. `s3://bucket`) when both would match.
 ///   Returns `PyKeyError` if no layer matches.
@@ -329,23 +330,16 @@ fn resolve_uri_inner(
     let uri = LdsUri::parse(uri_str)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
+    let layers = layer_roots.iter()
+        .map(|root| Layer::parse(root).map_err(map_err))
+        .collect::<PyResult<Vec<_>>>()?;
+
     if !uri.is_absolute() {
         return Ok((uri.name, uri.version));
     }
 
-    // Sort by descending prefix length so the most-specific root wins.
-    let mut roots: Vec<&String> = layer_roots.iter().collect();
-    roots.sort_by_key(|r| {
-        let layer = Layer::new((*r).clone());
-        std::cmp::Reverse(layer.bucket_and_prefix().map_or(0, |(_, p)| p.len()))
-    });
-
-    for root in roots {
-        let layer = Layer::new(root.clone());
-        let resolved = uri.clone().resolve(&layer);
-        if resolved != uri {
-            return Ok((resolved.name, resolved.version));
-        }
+    if let Some((_, name)) = uri.resolve_best(&layers) {
+        return Ok((name, uri.version));
     }
 
     Err(PyKeyError::new_err(format!(
@@ -354,7 +348,7 @@ fn resolve_uri_inner(
 }
 
 /// Resolve a URI string to ``(item_name, version_str_or_None)`` against a list
-/// of S3 layer root URLs.  Exposed for unit-testing URI resolution logic.
+/// of store root URLs.  Exposed for unit-testing URI resolution logic.
 ///
 /// Raises ``KeyError`` if an absolute URI does not match any layer root.
 #[pyfunction]
@@ -1887,8 +1881,10 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 
 /// A parsed liminal_ds URI identifying an item (optionally at a specific version).
 ///
-/// Supports both absolute (`lds://{bucket}/{prefix}/{name}?version=...`) and
-/// relative (`{name}?version=...`) forms.
+/// Supports absolute S3 (`lds://s3:{bucket}/{prefix}/{name}?version=...`),
+/// File (`lds://file:/{path}/{name}?version=...`) and relative
+/// (`{name}?version=...`) forms. A File URI embeds an absolute machine path
+/// and resolves only where that path holds the store.
 ///
 /// ```python
 /// from liminal_ds import LdsUri
@@ -1905,7 +1901,7 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 ///
 /// # Construct absolute
 /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
-/// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+/// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
 /// ```
 #[pyclass(name = "LdsUri", module = "liminal_ds")]
 pub struct PyLdsUri {
@@ -1941,23 +1937,15 @@ impl PyLdsUri {
         }
     }
 
-    /// Create an absolute URI from an S3 root URL, item name, and version.
+    /// Create an absolute URI from a store root URL, item name, and version.
     ///
     /// ```python
     /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
-    /// str(uri)  # "lds://my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+    /// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
     /// ```
     #[staticmethod]
-    fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
-        let layer = liminal_ds::Layer::new(s3_root);
-        match layer.bucket_and_prefix() {
-            Some((bucket, _)) if !bucket.is_empty() => {}
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
-                )));
-            }
-        }
+    fn absolute(root: &str, name: &str, version: &str) -> PyResult<Self> {
+        let layer = Layer::parse(root).map_err(map_err)?;
         let ts = version
             .parse::<LdsTimestamp>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -1966,18 +1954,10 @@ impl PyLdsUri {
         })
     }
 
-    /// Create an absolute URI referring to the latest version (no version pinned).
+    /// Create an absolute URI from a store root, referring to the latest version.
     #[staticmethod]
-    fn absolute_unversioned(s3_root: &str, name: &str) -> PyResult<Self> {
-        let layer = liminal_ds::Layer::new(s3_root);
-        match layer.bucket_and_prefix() {
-            Some((bucket, _)) if !bucket.is_empty() => {}
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
-                )));
-            }
-        }
+    fn absolute_unversioned(root: &str, name: &str) -> PyResult<Self> {
+        let layer = Layer::parse(root).map_err(map_err)?;
         Ok(PyLdsUri {
             inner: LdsUri::absolute_unversioned(&layer, name),
         })
@@ -1995,13 +1975,17 @@ impl PyLdsUri {
         self.inner.version.map(|v| v.to_string())
     }
 
-    /// S3 bucket, or None for relative URIs.
+    /// S3 bucket, or None for relative and File URIs.
     #[getter]
     fn bucket(&self) -> Option<&str> {
-        self.inner.bucket.as_deref()
+        match &self.inner.backend {
+            Some(UriBackend::S3 { bucket }) => Some(bucket),
+            _ => None,
+        }
     }
 
-    /// S3 key prefix, or None for relative/unresolved URIs.
+    /// S3 key prefix or File store root path without its leading `/`.
+    /// None for relative or unresolved absolute URIs.
     #[getter]
     fn prefix(&self) -> Option<&str> {
         self.inner.prefix.as_deref()
@@ -2013,7 +1997,7 @@ impl PyLdsUri {
         self.inner.is_versioned()
     }
 
-    /// True if this is an absolute URI (has a bucket).
+    /// True if this is an absolute URI (names a backend).
     #[getter]
     fn is_absolute(&self) -> bool {
         self.inner.is_absolute()
