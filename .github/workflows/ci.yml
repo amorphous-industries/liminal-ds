@@ -132,12 +132,6 @@ jobs:
       - name: Python unit tests
         run: make python-test
 
-      - name: Install deleter and test deps
-        run: pip install --find-links target/wheels -e crates/liminal-ds-deleter
-
-      - name: Deleter unit tests
-        run: make deleter-test
-
   integration-tests:
     runs-on: ubuntu-latest
     needs: build-wheel
@@ -189,9 +183,6 @@ jobs:
 
       - name: Install wheel and test deps
         run: pip install --find-links target/wheels 'liminal-ds[arrow]' pytest pytest-asyncio pytest-xdist pandas
-
-      - name: Install deleter
-        run: pip install --find-links target/wheels -e crates/liminal-ds-deleter
 
       - name: Integration tests
         run: make integration-test
@@ -287,15 +278,11 @@ jobs:
   # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   prerelease:
-    name: ${{ matrix.deleter-only && 'prerelease (pure-python)' || format('prerelease ({0})', matrix.os) }}
+    name: prerelease (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-14]
-        deleter-only: [false]
-        include:
-          - os: ubuntu-latest
-            deleter-only: true
     runs-on: ${{ matrix.os }}
     needs: [python-lint, rust-unit-tests, python-unit-tests, integration-tests, notebook-tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -310,12 +297,10 @@ jobs:
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
-        if: matrix.deleter-only != true
         with:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
-        if: matrix.deleter-only != true
 
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -323,11 +308,9 @@ jobs:
           aws-region: us-west-2
 
       - name: Install sccache
-        if: matrix.deleter-only != true
         uses: mozilla-actions/sccache-action@d651010b8da762cde178750d8eda7b5febfe147a # v0.0.9
 
       - name: Configure sccache S3 backend
-        if: matrix.deleter-only != true
         run: |
           echo "SCCACHE_BUCKET=test-liminal-ds" >> "$GITHUB_ENV"
           echo "SCCACHE_REGION=us-west-2" >> "$GITHUB_ENV"
@@ -369,51 +352,17 @@ jobs:
             crates/liminal-ds-py/pyproject.toml > "$tmp"
           mv "$tmp" crates/liminal-ds-py/pyproject.toml
 
-          # Stamp liminal-ds-deleter version and pin its liminal-ds dependency
-          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
-          sed -e "s/^version = \"0.0.0\".*$/version = \"${PY_VERSION}\"/" \
-              -e "s/\"liminal-ds\"/\"liminal-ds==${PY_VERSION}\"/" \
-            crates/liminal-ds-deleter/pyproject.toml > "$tmp"
-          mv "$tmp" crates/liminal-ds-deleter/pyproject.toml
-
           echo "--- Stamped versions ---"
           grep '^version' crates/liminal-ds-py/pyproject.toml
-          grep '^version' crates/liminal-ds-deleter/pyproject.toml
 
       - name: Build liminal-ds wheel
-        if: matrix.deleter-only != true
         working-directory: crates/liminal-ds-py
         run: maturin build --release
 
-      - name: Build liminal-ds-deleter wheel
-        if: matrix.deleter-only == true
-        run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
-
       - name: Smoke test wheel
         run: |
-          if [ "${{ matrix.deleter-only }}" = "true" ]; then
-            python - <<'PY'
-          from pathlib import Path
-          from zipfile import ZipFile
-          from email import message_from_bytes
-
-          wheels = sorted(Path("target/wheels").glob("liminal_ds_deleter-*.whl"))
-          assert wheels, "No liminal_ds_deleter wheel found in target/wheels"
-
-          with ZipFile(wheels[0]) as wheel:
-            metadata_name = next(
-              name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")
-            )
-            metadata = message_from_bytes(wheel.read(metadata_name))
-
-          assert metadata["Name"] == "liminal-ds-deleter", metadata["Name"]
-          assert metadata["Version"], "Wheel metadata is missing a version"
-          print(metadata["Version"])
-          PY
-          else
-            pip install target/wheels/*.whl
-            python -c "import liminal_ds; print(liminal_ds.__version__)"
-          fi
+          pip install target/wheels/*.whl
+          python -c "import liminal_ds; print(liminal_ds.__version__)"
 
       - name: Publish prerelease to CodeArtifact
         run: |
@@ -424,7 +373,7 @@ jobs:
           twine upload --repository codeartifact target/wheels/*
 
       - name: Show sccache stats
-        if: always() && matrix.deleter-only != true
+        if: always()
         run: sccache --show-stats
 
   # ---------------------------------------------------------------------------
@@ -433,15 +382,11 @@ jobs:
   # Builds for linux (x86_64) and macOS (arm64) so M1 users can install.
   # ---------------------------------------------------------------------------
   release:
-    name: ${{ matrix.deleter-only && 'release (pure-python)' || format('release ({0})', matrix.os) }}
+    name: release (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-14]
-        deleter-only: [false]
-        include:
-          - os: ubuntu-latest
-            deleter-only: true
     runs-on: ${{ matrix.os }}
     needs: [python-lint, rust-unit-tests, python-unit-tests, integration-tests, notebook-tests]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -464,12 +409,10 @@ jobs:
           fi
 
       - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
-        if: matrix.deleter-only != true
         with:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
-        if: matrix.deleter-only != true
 
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -477,11 +420,9 @@ jobs:
           aws-region: us-west-2
 
       - name: Install sccache
-        if: matrix.deleter-only != true
         uses: mozilla-actions/sccache-action@d651010b8da762cde178750d8eda7b5febfe147a # v0.0.9
 
       - name: Configure sccache S3 backend
-        if: matrix.deleter-only != true
         run: |
           echo "SCCACHE_BUCKET=test-liminal-ds" >> "$GITHUB_ENV"
           echo "SCCACHE_REGION=us-west-2" >> "$GITHUB_ENV"
@@ -508,34 +449,21 @@ jobs:
           for f in \
             crates/liminal-ds/Cargo.toml \
             crates/liminal-ds-py/Cargo.toml \
-            crates/liminal-ds-py/pyproject.toml \
-            crates/liminal-ds-deleter/pyproject.toml
+            crates/liminal-ds-py/pyproject.toml
           do
             tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
             sed "s/^version = \"0.0.0\".*$/version = \"${VERSION}\"/" "$f" > "$tmp"
             mv "$tmp" "$f"
           done
 
-          # Pin deleter's liminal-ds dependency to the exact release version
-          tmp=$(mktemp "${RUNNER_TEMP}/stamp.XXXXXX")
-          sed "s/\"liminal-ds\"/\"liminal-ds==${VERSION}\"/" \
-            crates/liminal-ds-deleter/pyproject.toml > "$tmp"
-          mv "$tmp" crates/liminal-ds-deleter/pyproject.toml
-
           echo "--- Stamped versions ---"
           grep '^version' crates/liminal-ds/Cargo.toml
           grep '^version' crates/liminal-ds-py/Cargo.toml
           grep '^version' crates/liminal-ds-py/pyproject.toml
-          grep '^version' crates/liminal-ds-deleter/pyproject.toml
 
       - name: Build liminal-ds wheel
-        if: matrix.deleter-only != true
         working-directory: crates/liminal-ds-py
         run: maturin build --release
-
-      - name: Build liminal-ds-deleter wheel
-        if: matrix.deleter-only == true
-        run: python -m build --wheel crates/liminal-ds-deleter --outdir target/wheels/
 
       - name: Publish to CodeArtifact
         run: |
@@ -546,5 +474,5 @@ jobs:
           twine upload --repository codeartifact target/wheels/*
 
       - name: Show sccache stats
-        if: always() && matrix.deleter-only != true
+        if: always()
         run: sccache --show-stats

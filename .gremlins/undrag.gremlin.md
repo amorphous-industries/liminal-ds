@@ -72,9 +72,9 @@ prompt-files[]: plan.md
 # @use implement-and-qa
 
 ```config
+options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: cargo check -q --workspace --all-targets
-options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 test
 ```
 
@@ -381,9 +381,9 @@ is warranted. drag-combine-diff still runs: commit-message needs it.
 ## @use implement-and-qa
 
 ```config
+options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: cargo check -q --workspace --all-targets
-options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 test
 options.diff_base: artifact://drag/drag_base_sha.txt
 options.artifact_ns: drag/

@@ -26,8 +26,8 @@ prompt-files[]: dev-env-howto.md
 
 Implement every required item in the plan below.
 
-A dedicated verify stage runs `make check`, `cargo check --workspace
---all-targets`, `py_dev_env` and `make test` after this stage finishes. Do
+A dedicated verify stage runs `py_dev_env`, `make check`, `cargo check
+--workspace --all-targets` and `make test` after this stage finishes. Do
 **not** run `make test` or `make check` yourself, or their workspace-wide
 equivalents. Use targeted tests or `cargo check` for the code you changed;
 run `py_dev_env` before a targeted Python test if you changed Rust code.

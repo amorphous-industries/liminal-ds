@@ -2,6 +2,8 @@
 members = [
     "crates/liminal-ds",
     "crates/liminal-ds-py",
+    "crates/liminal-ds-deleter",
+    "crates/liminal-ds-cli",
 ]
 resolver = "2"
 

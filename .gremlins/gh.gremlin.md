@@ -76,7 +76,7 @@ Describe the changes at the level of crates, packages, and modules — not indiv
 Each change names a crate, package, or module and describes the general transformation:
 
 - **Good:** "Add a `get_history` method to `LiminalDS` in the `liminal-ds` crate. Expose it through the `liminal-ds-py` bindings and their type stubs. The `lds history` command in `liminal-ds-cli` calls it instead of filtering `list` output itself."
-- **Avoid:** "Edit `crates/liminal-ds-cli/python/liminal_ds_cli/_commands.py` line 31: replace the `list` call with `get_history`."
+- **Avoid:** "Edit `crates/liminal-ds-cli/src/commands.rs` line 31: replace the `list` call with `get_history`."
 
 The gremlin reads the code and discovers which specific files need editing. Giving it a file-by-file script is both wasteful and counterproductive.
 
@@ -115,9 +115,9 @@ If the plan references an existing issue or PR, mention it early in the body (e.
 # @use implement-and-qa
 
 ```config
+options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: cargo check -q --workspace --all-targets
-options.verify_cmds[]: py_dev_env
 options.verify_cmds[]: make -j8 test
 ```
 
@@ -166,9 +166,9 @@ options.findings: artifact://github-review-content.md
 
 ```config
 options.artifact_ns: github/
+options.cmds[]: py_dev_env
 options.cmds[]: make -j8 check
 options.cmds[]: cargo check -q --workspace --all-targets
-options.cmds[]: py_dev_env
 options.cmds[]: make -j8 test
 ```
 

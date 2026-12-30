@@ -65,7 +65,8 @@ Seams to look for in this project (confirm each against the code before citing i
 | `LdsTimestamp`, `LdsUri` | Version strings and `lds://` URIs. Callers pass these types, not strings they parse themselves. |
 | `metadata`, `feather`, `json_codec` | The metadata document and payload encodings. The store asks them to encode and decode; it doesn't know the formats. |
 | `liminal-ds-py` bindings | Conversion between Python and Rust, asyncio and error mapping only. No store logic, and the `.pyi` stubs match the bindings. |
-| `liminal_ds` Python API | `liminal_ds_cli` and `liminal_ds_deleter` use only the public Python API (`_liminal_ds.pyi`), not the extension's internals. The deleter is the only Python code that reaches S3 directly, and only to physically remove objects. |
+| `liminal_ds` Python API | Python callers use only the public Python API (`_liminal_ds.pyi`), not the extension's internals. |
+| `liminal_ds_deleter` Rust crate | The hard-delete crate is the only code besides `liminal-ds` that reaches S3, and only to physically remove objects. |
 
 ### Design rules
 

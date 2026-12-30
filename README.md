@@ -401,32 +401,19 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 
 ### Hard Deletion (`liminal-ds-deleter`)
 
-LiminalDS is append-only — `delete()` writes a deletion marker but never removes S3 objects. The `liminal-ds-deleter` package provides a `hard_delete` utility that physically removes all S3 objects for matched items.
+LiminalDS is append-only — `delete()` writes a deletion marker but never removes S3 objects. Use `lds rm --hard -R` to physically remove all S3 objects for matched items:
 
 ```bash
-pip install liminal-ds-deleter
+# Preview deletion without mutating anything.
+lds --store s3://mybucket/myapp/store rm --hard -R --dry-run sensors/temperature
+
+# Write logical deletion markers, then physically remove the matching objects.
+lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 ```
 
-```python
-from liminal_ds import LiminalDS
-from liminal_ds_deleter import hard_delete
+The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one layer. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `metadata/`, `data/`). Passing `true` for `dry_run` reports what would be deleted without making changes.
 
-store = await LiminalDS.create(["s3://mybucket/myapp/store"])
-
-# Hard-delete all items under a prefix (logical delete + physical S3 removal).
-result = await hard_delete(store, "sensors/temperature")
-
-# Hard-delete a single item by exact name.
-result = await hard_delete(store, "config/old-settings")
-
-# Dry run — report what would be deleted without mutating anything.
-result = await hard_delete(store, "sensors", dry_run=True)
-
-print(result.total_s3_keys_deleted)  # number of S3 keys removed
-print(result.items)                  # per-item details
-```
-
-`hard_delete` accepts a prefix, exact item name, or `lds://` URI. It first writes a logical deletion marker for any live items, then physically removes all associated S3 keys (`objects/`, `metadata/`, `data/`) via boto3. Partial failures are reported in `result.failed_keys`.
+The returned `HardDeleteResult` contains the number of S3 keys removed in `total_s3_keys_deleted` and per-item details in `items`. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
 
 ---
 

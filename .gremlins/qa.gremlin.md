@@ -100,7 +100,7 @@ timeout: 900
 ```
 
 ```run
-(make -j8 check && cargo check -q --workspace --all-targets && py_dev_env && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
+(py_dev_env && make -j8 check && cargo check -q --workspace --all-targets && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
 ## @agent fix
@@ -227,9 +227,8 @@ Two sources are available:
 2. **The structural report** — the `cargo-modules` analysis: changed
    modules, module trees, and module-level dependency adjacency (edges
    collapsed to `module -> dep1, dep2, …`).
-   It covers only the Rust crates. For the Python packages
-   (`liminal_ds`, `liminal_ds_cli`, `liminal_ds_deleter`) and the
-   notebooks, judge structure from the diff and their imports.
+   It covers only the Rust crates. For the Python bindings package
+   (`liminal_ds`) and the notebooks, judge structure from the diff and their imports.
 
 The report's "Dependency changes" section compares this change with its
 base: new and removed dependencies, downcasts, visibility, fields and
@@ -396,7 +395,7 @@ timeout: 900
 ```
 
 ```run
-(make -j8 check && cargo check -q --workspace --all-targets && py_dev_env && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
+(py_dev_env && make -j8 check && cargo check -q --workspace --all-targets && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
 ## @agent fix

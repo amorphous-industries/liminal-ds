@@ -1,0 +1,21 @@
+[package]
+name = "liminal-ds-cli"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "lds"
+path = "src/main.rs"
+
+[dependencies]
+liminal-ds = { path = "../liminal-ds" }
+liminal-ds-deleter = { path = "../liminal-ds-deleter" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+futures-util = "0.3"
+chrono = "0.4"
+icu_properties = "2.1"
+arrow = { version = "54", features = ["ipc"] }
