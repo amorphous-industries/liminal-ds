@@ -16,6 +16,13 @@ backend-neutral.
 - `src/lib.rs`: public modules and API re-exports.
 - `src/store.rs`: `LiminalDS`, merged reads/listings, batch operations and lineage traversal.
 - Storage boundary: the store uses `Storage` from `liminal-ds-storage`; `LiminalDS::new` selects the backend per layer.
+- Streaming merges (see "Scale" in the [root instructions](../../AGENTS.md#key-concepts)):
+  - `kway_merge` holds one head entry per layer in a `BinaryHeap`.
+  - `adjacency_dedup` holds only the current `(name, version)` group.
+  - A latest-version lookup consumes the merged stream and keeps only the last live winner. Deleted versions never count as latest.
+  - Build new listing operations from these and keep them streaming.
+  - `list_prefixes` yields leaves and directory prefixes merged in byte order, without accumulating directories.
+  - `batch_delete` expands `prefixes` and `all_versions` as it streams, in bounded batches, and its result doesn't grow with the listing.
 - `src/layer.rs`: `Layer::parse` validates and canonicalizes roots into a private
   root string and a typed `Location` (`S3 { bucket, prefix }` or `Local { path }`).
   Accepted forms are `s3://bucket[/prefix]` with a nonempty bucket and no empty
@@ -61,10 +68,9 @@ Physical deletion belongs to the hard-delete crate.
 - `get_history` / `get_history_with_metadata`: fallible stream construction for
   one item's full history, oldest first, with lightweight entries / metadata
   and layer indices. Listing/history methods take `include_deleted`.
-- `delete`: logical deletion of an explicit version, or the latest if unspecified.
+- `delete`: logical deletion of exactly one version, named explicitly. Deleting "the latest" or a whole name is not supported (see "Deletion markers" in the [root instructions](../../AGENTS.md#key-concepts)).
 - `batch_delete`: accepts `BatchDeleteSpec`; returns `BatchDeleteResult` with
-  `deleted` names and per-item `errors`. Spec fields are additive: `names`
-  targets latest versions; `versions` contains `(name, version, Option<Uuid>)`
+  `deleted` names and per-item `errors`. Spec fields are additive: `versions` contains `(name, version, Option<Uuid>)`
   triples (a supplied ID avoids lookup); `all_versions` targets every live
   version of each name; `prefixes` discovers live versions by prefix;
   `concurrency` caps writes (default 16). Expansion is not atomic.

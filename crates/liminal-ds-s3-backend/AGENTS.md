@@ -20,6 +20,8 @@ Do not add AWS SDK types to the storage trait or core public API.
   a next token is an error, not the end of a successful listing.
 - Prefetch the next page while consumers process the current page. Dropping a
   stream must abort its outstanding prefetch task.
+- Stream pages: hold at most the current page and one prefetched page, never
+  the whole listing.
 - Preserve bytewise key order across all pages. Delimited listings merge keys
   and common prefixes in byte order, retaining trailing `/` on prefixes.
 - Map missing objects to `StorageError::NotFound`; propagate other SDK and body

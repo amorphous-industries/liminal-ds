@@ -18,7 +18,7 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 | [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | Rust `lds` command-line interface |
 | [`notebooks/`](notebooks/AGENTS.md) | Executable demonstrations |
 
-- `liminal_ds_design.md`: design spec.
+- `DESIGN.md`: system design: why the key layout, merge, streaming rule, backends and deletion boundary are the way they are.
 - `README.md`: S3 object schema, metadata format and user-facing API examples.
 - `Makefile`: shared build, lint and test recipes.
 - `.github/`: CI workflows and release-note configuration.
@@ -28,9 +28,18 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 - **S3 layout:** relative to each root, `objects/{name}.{version}.{uuid_hex}` is a zero-byte index; `metadata/{uuid_hex}` holds JSON metadata and `data/{uuid_hex}` holds the payload. UUID segments have 32 hexadecimal digits.
 - **Timestamps:** `LDS20260307.191028.123456Z` is fixed-width, lexicographically sortable UTC with microsecond precision.
 - **Names:** names must be nonempty and contain neither NUL nor `.LDS` (the separator between the name and timestamp in index keys). `/`-separated segments must not be empty, `.` or `..`, so leading/trailing `/` and `//` are forbidden. Dots within segments (`config.json`, `a..b`) and leading dots (`.hidden`) are allowed.
-- **Deletion markers:** `objects/{name}.{version}.{uuid_hex}.DELETED` logically deletes a version. Store deletion uses the target item's UUID. The key helper's documented convention and tests also support `Uuid::nil()` (32 zeros); it is not a requirement of the store. Within one layer, deletion wins over a live entry for the same name/version.
+- **Deletion markers:** `objects/{name}.{version}.{uuid_hex}.DELETED` logically deletes a version. Store deletion uses the target item's UUID. The key helper's documented convention and tests also support `Uuid::nil()` (32 zeros); it is not a requirement of the store. Within one layer, deletion wins over a live entry for the same name/version. Deletion always targets one version, by name and version or by UUID. LDS never deletes a name or "the latest version". Deleting every version of a name, or everything under a prefix, needs an explicit request (`batch_delete`'s `all_versions` or `prefixes`, or a CLI flag).
+- **Latest version:** the newest live version after the merge. Deleting the newest version makes the previous live version the latest. An item is missing only when no version is live.
 - **Layering:** merge versions across S3 roots; the latest version is chosen by LDS timestamp. For the same name/version, the higher layer index wins. Writes go to the last layer.
 - **Write order:** data → metadata → zero-byte index key, which is the atomic commit point.
+- **Scale: stream, never collect.** A store may hold billions of objects. Anything that walks a listing processes it as a stream:
+  - storage `list`/`list_delimited`, the k-way merge across layers, `list`, `list_prefixes`, `get_history`, latest-version lookups, `batch_delete` prefix and all-version expansion, and hard deletion.
+  - Memory stays bounded by the number of layers plus one storage page or one fixed-size batch. The local backend alone may read and sort one directory in memory per listing level; nothing above the `Storage` trait may. It never grows with the number of objects, versions, items or directory entries under a prefix.
+  - Never collect a listing into a `Vec`, `HashMap`, `HashSet` or `BTreeMap`, and never sort one in memory. Order comes from storage listing order and the k-way merge.
+  - An operation's result must not grow with the listing either: stream per-item results, or report counts and a bounded sample.
+  - Group consecutive entries instead of collecting them. An item's versions are adjacent in listing order, because names cannot contain `.LDS`.
+  - Code that collects a listing is a defect to fix, not a precedent. Plans and reviews treat a new collection as a finding.
+  - The reasoning is in [`DESIGN.md`](DESIGN.md#5-scale-stream-never-collect).
 
 ## Build and test
 
@@ -100,8 +109,8 @@ Directory instructions give test paths and package-specific commands. Install th
 
 ## Design references
 
-- `liminal_ds_design.md`: design rationale.
+- `DESIGN.md`: design rationale. Read it before changing the key layout, the merge, listings, backends or deletion.
 - `README.md`: user documentation.
 - `../plans/liminal_ds-*.md`: implementation plans in the shared plans directory.
 
-Check implementation facts against code, manifests, `Makefile` and CI rather than assuming design documents describe current behavior.
+Check implementation facts against code, manifests, `Makefile` and CI. `DESIGN.md` must describe the code as it is; a contradiction between them is a defect in one or the other.

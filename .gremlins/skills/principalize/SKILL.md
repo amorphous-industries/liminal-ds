@@ -60,7 +60,7 @@ Some defects only show across units. Do this pass yourself while the units run, 
 - **Seams.** For each seam named in the `AGENTS.md` files (`StateStore`, `Conversation`, `GremlinDefinition`, `Backend` and `ToolHandler`, `DaemonSession`, the message bus, the layers in `executor/`), run `.gremlins/bin/dependency_graph show <name>` from the repository root. Read every edge into the seam's internals from outside it.
 - **Ownership.** Find state or policy with more than one owner: the same decision made in two modules, two types that describe one thing, a field copied so two layers can each decide.
 - **Duplicated mechanisms.** Two parsers, two caches, two retry loops or two ways to name the same thing.
-- **Docs against code.** Each `AGENTS.md`, `liminal_ds_design.md` and `README.md` section in scope must describe the code as it is today. Report claims the code contradicts, and narrative about earlier designs.
+- **Docs against code.** Each `AGENTS.md`, `DESIGN.md` and `README.md` section in scope must describe the code as it is today. Report claims the code contradicts, and narrative about earlier designs.
 - **Double coverage across files.** From the coverage reports, read every cross-file containment between tests in scope and decide whether the promises match.
 
 ## 5. Merge and verify
