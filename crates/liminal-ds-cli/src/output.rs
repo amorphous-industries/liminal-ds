@@ -6,7 +6,8 @@ use arrow::datatypes::*;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
-use liminal_ds::{ContentType, ListEntry, SystemMetadata};
+use liminal_ds::{BatchDeleteResult, ContentType, ListEntry, SystemMetadata};
+use liminal_ds_deleter::HardDeleteResult;
 use serde_json::{json, Map, Value};
 
 fn content_type(content: &ContentType) -> Value {
@@ -201,6 +202,17 @@ pub fn error(message: &str) -> io::Result<()> {
     writeln!(io::stderr().lock(), "Error: {message}")
 }
 
+pub fn missing_path(file: &str) -> io::Result<()> {
+    error(&format!(
+        "Invalid value for 'FILE': Path '{file}' does not exist."
+    ))
+}
+
+pub fn invalid_json(file: Option<&str>) -> io::Result<()> {
+    let source = file.map_or_else(|| "stdin".to_owned(), |file| format!("file '{file}'"));
+    error(&format!("Invalid JSON from {source}."))
+}
+
 fn repr_string(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
         '"'
@@ -305,6 +317,134 @@ pub fn emit_metadata(meta: &Value, json_output: bool) -> io::Result<()> {
         emit_json(meta)
     } else {
         line(&metadata_text(meta))
+    }
+}
+
+/// JSON downloads use the same pretty, ASCII-escaped representation as stdout.
+pub fn json_document(mut data: Value) -> String {
+    data.sort_all_objects();
+    json_text(&data, true, 0)
+}
+
+pub fn get(path: &str, meta: &Value, json_output: bool) -> io::Result<()> {
+    if json_output {
+        emit_json(&json!({"file": path, "metadata": meta}))
+    } else {
+        line(&format!("wrote {path} ({} bytes)", cell(&meta["size"])))
+    }
+}
+
+pub fn stdin_prompt() -> io::Result<()> {
+    writeln!(
+        io::stderr().lock(),
+        "Reading from stdin (press Ctrl-D when done)..."
+    )
+}
+
+pub fn deleted(name: &str, version: Option<&str>, json_output: bool) -> io::Result<()> {
+    if json_output {
+        emit_json(&json!({"deleted": name, "version": version}))
+    } else {
+        let suffix = version
+            .map(|v| format!(" (version {v})"))
+            .unwrap_or_default();
+        line(&format!("deleted: {name}{suffix}"))
+    }
+}
+
+fn batch_delete_record(result: &BatchDeleteResult) -> Value {
+    json!({
+        "deleted": result.deleted,
+        "errors": result.errors.iter().map(|(name, error)| (name, error.to_string())).collect::<Vec<_>>(),
+    })
+}
+
+fn batch_delete_text(result: &BatchDeleteResult) -> (String, String) {
+    let stdout = result
+        .deleted
+        .iter()
+        .map(|name| format!("deleted: {name}\n"))
+        .collect();
+    let stderr = result
+        .errors
+        .iter()
+        .map(|(name, error)| format!("error: {name}: {error}\n"))
+        .collect();
+    (stdout, stderr)
+}
+
+fn emit_streams((stdout, stderr): (String, String)) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(stdout.as_bytes())?;
+    out.flush()?;
+    io::stderr().lock().write_all(stderr.as_bytes())
+}
+
+pub fn batch_delete(result: &BatchDeleteResult, json_output: bool) -> io::Result<()> {
+    if json_output {
+        emit_json(&batch_delete_record(result))
+    } else {
+        emit_streams(batch_delete_text(result))
+    }
+}
+
+fn hard_delete_record(result: &HardDeleteResult) -> Value {
+    json!({
+        "target": result.target,
+        "dry_run": result.dry_run,
+        "items": result.items.iter().map(|item| json!({
+            "name": item.name,
+            "versions_found": item.versions_found,
+            "s3_keys_targeted": item.s3_keys_targeted,
+            "logical_delete_performed": item.logical_delete_performed,
+        })).collect::<Vec<_>>(),
+        "total_s3_keys_deleted": result.total_s3_keys_deleted,
+        "total_s3_keys_failed": result.total_s3_keys_failed,
+        "failed_keys": result.failed_keys,
+        "errors": result.errors,
+    })
+}
+
+fn hard_delete_text(result: &HardDeleteResult) -> (String, String) {
+    let prefix = if result.dry_run { "[DRY RUN] " } else { "" };
+    let mut stdout = format!("{prefix}target: {}\n\n", result.target);
+    if !result.items.is_empty() {
+        let rows: Vec<_> = result
+            .items
+            .iter()
+            .map(|item| json!({
+                "name": item.name,
+                "versions": item.versions_found,
+                "s3_keys": item.s3_keys_targeted,
+                "logical_delete": item.logical_delete_performed,
+            }))
+            .collect();
+        stdout.push_str(&table_text(
+            &rows,
+            &["name", "versions", "s3_keys", "logical_delete"],
+            true,
+            false,
+            "",
+            0,
+        ));
+        stdout.push_str("\n\n");
+    }
+    stdout.push_str(&format!("s3 keys deleted: {}\n", result.total_s3_keys_deleted));
+    let mut stderr = String::new();
+    if result.total_s3_keys_failed != 0 {
+        stderr.push_str(&format!("s3 keys failed: {}\n", result.total_s3_keys_failed));
+    }
+    for error in &result.errors {
+        stderr.push_str(&format!("error: {error}\n"));
+    }
+    (stdout, stderr)
+}
+
+pub fn hard_delete(result: &HardDeleteResult, json_output: bool) -> io::Result<()> {
+    if json_output {
+        emit_json(&hard_delete_record(result))
+    } else {
+        emit_streams(hard_delete_text(result))
     }
 }
 
@@ -860,7 +1000,46 @@ mod tests {
             summary["head"],
             json!([{"list": [1, 2], "struct": {"value": null, "literal": "[1,2]"}, "binary": "<3 bytes>"}])
         );
+        let deleted = BatchDeleteResult {
+            deleted: vec!["example".into()],
+            errors: Vec::new(),
+        };
+        let hard = HardDeleteResult {
+            target: "example".into(),
+            dry_run: true,
+            items: vec![liminal_ds_deleter::ItemDeleteDetail {
+                name: "example".into(),
+                versions_found: 2,
+                s3_keys_targeted: 7,
+                logical_delete_performed: true,
+            }],
+            total_s3_keys_deleted: 6,
+            total_s3_keys_failed: 1,
+            failed_keys: vec!["s3://bucket/data/key".into()],
+            errors: vec!["could not mark item".into()],
+        };
+        let (batch_stdout, batch_stderr) = batch_delete_text(&deleted);
+        let (hard_stdout, hard_stderr) = hard_delete_text(&hard);
         let cases = vec![
+            ("batch delete JSON", json_text(&batch_delete_record(&deleted), true, 0),
+                "{\n  \"deleted\": [\n    \"example\"\n  ],\n  \"errors\": []\n}".to_owned()),
+            ("batch delete text", batch_stdout, "deleted: example\n".into()),
+            ("batch delete stderr", batch_stderr, "".into()),
+            ("hard delete JSON", json_text(&hard_delete_record(&hard), true, 0), concat!(
+                "{\n  \"target\": \"example\",\n  \"dry_run\": true,\n  \"items\": [\n    {\n",
+                "      \"name\": \"example\",\n      \"versions_found\": 2,\n      \"s3_keys_targeted\": 7,\n",
+                "      \"logical_delete_performed\": true\n    }\n  ],\n  \"total_s3_keys_deleted\": 6,\n",
+                "  \"total_s3_keys_failed\": 1,\n  \"failed_keys\": [\n    \"s3://bucket/data/key\"\n  ],\n",
+                "  \"errors\": [\n    \"could not mark item\"\n  ]\n}"
+            ).to_owned()),
+            ("hard delete text", hard_stdout, concat!(
+                "[DRY RUN] target: example\n\n",
+                "NAME     VERSIONS  S3_KEYS  LOGICAL_DELETE\n",
+                "example  2         7        True          \n\n",
+                "s3 keys deleted: 6\n"
+            ).into()),
+            ("hard delete stderr", hard_stderr,
+                "s3 keys failed: 1\nerror: could not mark item\n".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),
             ("dict repr", python_repr(&json!({"value": "\u{2028}\u{200b}"})),

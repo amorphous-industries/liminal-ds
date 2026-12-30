@@ -32,7 +32,7 @@ fi
 if [ ! -f "$STAMP" ]; then
     info "installing test dependencies"
     uv pip install --quiet --python "$PY" \
-        pytest pytest-asyncio pytest-xdist boto3 'click>=8.1'
+        pytest pytest-asyncio pytest-xdist
 fi
 
 info "building liminal_ds into the venv"

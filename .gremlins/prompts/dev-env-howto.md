@@ -6,8 +6,8 @@ A Rust workspace with Python packages on top:
 |---|---|---|
 | `crates/liminal-ds` | Rust | Core library. Rust crate name `liminal_ds`. |
 | `crates/liminal-ds-py` | Rust + Python | PyO3/maturin bindings (`src/lib.rs`, also built as a crate named `liminal_ds`), the Python package `python/liminal_ds/` with its type stubs `_liminal_ds.pyi`, and Python tests. |
-| `crates/liminal-ds-deleter` | Python | `liminal_ds_deleter`, hard deletion of S3 objects. |
-| `crates/liminal-ds-cli` | Python | `liminal_ds_cli`, the `lds` command. |
+| `crates/liminal-ds-deleter` | Rust | `liminal_ds_deleter`, hard deletion of S3 objects. |
+| `crates/liminal-ds-cli` | Rust | The `lds` binary. |
 | `notebooks/` | Python | jupytext demo notebooks, linted with the bindings. |
 
 A change to the Rust API that Python exposes usually touches `liminal-ds`,
@@ -27,16 +27,15 @@ environments.
 |---|---|---|
 | `make check` | `lint` + `fmt` + `typecheck`: ruff check, ruff format --check and pyright over the Python packages and notebooks. | Python lint gate. |
 | `make fmt-fix` | ruff format + ruff check --fix. | After messy Python edits. |
-| `make test` | `rust-test` + `python-test` + `deleter-test`: core crate unit tests and the Python unit tests. | The full unit suite. Needs `py_dev_env` first. |
-| `make rust-test` | `cargo test -p liminal-ds --lib`. | Rust unit tests only. |
+| `make test` | `rust-test` + `python-test`: Rust crate unit tests and the Python bindings unit tests. | The full unit suite. Needs `py_dev_env` first. |
+| `make rust-test` | Unit tests for the core library, hard-delete crate and CLI. | Rust unit tests only. |
 | `make python-test` | pytest on `crates/liminal-ds-py/tests/test_unit.py`. | Binding unit tests. |
-| `make deleter-test` | pytest on `crates/liminal-ds-deleter/tests/test_unit.py`. | Deleter unit tests. |
 
 The verify stage runs `make check`, `cargo check --workspace --all-targets`
 (which also compiles the bindings and the integration tests), `py_dev_env` and
 `make test`.
 
-Do **not** run `make integration-test`, `make deleter-integration-test`,
+Do **not** run `make integration-test`,
 `make notebook-test`, `cargo test -- --ignored` or the `test_integration.py`
 files: they need AWS credentials and a real S3 bucket. Keep integration tests
 compiling, and update them when you change an API they use. Don't run

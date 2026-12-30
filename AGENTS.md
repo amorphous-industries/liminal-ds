@@ -10,8 +10,8 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 | --- | --- |
 | [`crates/liminal-ds/`](crates/liminal-ds/AGENTS.md) | Core Rust library |
 | [`crates/liminal-ds-py/`](crates/liminal-ds-py/AGENTS.md) | Python bindings and typed API |
-| [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Rust hard-delete crate and Python hard-deletion package |
-| [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | `lds` command-line interface |
+| [`crates/liminal-ds-deleter/`](crates/liminal-ds-deleter/AGENTS.md) | Rust hard-delete crate |
+| [`crates/liminal-ds-cli/`](crates/liminal-ds-cli/AGENTS.md) | Rust `lds` command-line interface |
 | [`notebooks/`](notebooks/AGENTS.md) | Executable demonstrations |
 
 - `liminal_ds_design.md`: design spec.
@@ -36,23 +36,21 @@ Run recipes from the root. Python tests and notebook execution need an installed
 | --- | --- |
 | `make check` | Ruff lint and format checks for Python packages and notebooks, plus pyright in the bindings package |
 | `make fmt-fix` | Ruff formatting and auto-fixes over the same Python sources |
-| `make test` | Rust, bindings and deleter unit-test targets; needs the built extension |
-| `make rust-test` | Core Rust library unit tests |
+| `make test` | Rust and bindings unit-test targets; needs the built extension |
+| `make rust-test` | Core library, hard-delete crate and CLI unit tests |
 | `make python-test` | Bindings unit tests; needs the built extension |
-| `make deleter-test` | Deleter unit tests; needs the installed bindings package |
 | `make dev` | Build/install the debug Python extension with maturin |
-| `make integration-test` | Ignored Rust integration tests, parallel Python integration tests and the deleter integration target; needs extension and S3 access |
-| `make deleter-integration-test` | Deleter S3 integration tests; needs installed bindings and S3 access |
+| `make integration-test` | Ignored Rust integration tests and parallel bindings integration tests; needs extension and S3 access |
 | `make notebook-test` | Execute the notebook sources; needs extension, notebook dependencies and S3 access |
 
-Directory instructions give test paths and package-specific commands.
+Directory instructions give test paths and package-specific commands. Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`.
 
 ## Versioning and releases
 
 - Git tags are the release-version source of truth; manifests contain `0.0.0` placeholders.
 - On every push to `main`, CI's prerelease job derives the next patch from the latest tag and stamps Python package versions as `<next patch>.dev<run number>`, e.g. `0.3.2.dev42`. Cargo versions remain placeholders for prereleases.
-- Create a GitHub Release with a `v{VERSION}` tag. A `v*` tag push triggers release publication; CI verifies that the tagged commit is on `main`, then stamps the release version into the two Rust manifests and the two published Python manifests.
-- After the required checks pass, both publication jobs build `liminal-ds` wheels for Linux x86_64 and macOS arm64, plus a pure-Python `liminal-ds-deleter` wheel, and upload them to CodeArtifact. Rust crates and `liminal-ds-cli` are not published.
+- Create a GitHub Release with a `v{VERSION}` tag. A `v*` tag push triggers release publication; CI verifies that the tagged commit is on `main`, then stamps the release version into the two Rust manifests and the bindings' Python manifest.
+- After the required checks pass, both publication jobs build `liminal-ds` wheels for Linux x86_64 and macOS arm64 and upload them to CodeArtifact. Rust crates and `liminal-ds-cli` are not published.
 - Label PRs `enhancement`, `bug` or `breaking` for categorized release notes, configured in `.github/release.yml`.
 
 ## Development workflow

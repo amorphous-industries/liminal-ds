@@ -19,7 +19,7 @@ Drag score optimizer — single-pass refactoring driven by gremlins-drag.
 Usage:
   gremlins launch drag-optimizer --target crates/liminal-ds/src/store.rs
   gremlins launch drag-optimizer --target crates/liminal-ds/src/ --drag-model openai/gpt-4o
-  gremlins launch drag-optimizer --target crates/liminal-ds-cli/python/liminal_ds_cli/ --instructions "focus on cyclomatic complexity"
+  gremlins launch drag-optimizer --target crates/liminal-ds-cli/src/ --instructions "focus on cyclomatic complexity"
   gremlins launch drag-optimizer --base_ref main
   gremlins launch drag-optimizer --base_ref main --instructions "focus on cyclomatic complexity"
   gremlins launch drag-optimizer --diff ../some-branch --instructions "focus on the diff"

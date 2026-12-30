@@ -1935,6 +1935,7 @@ dependencies = [
  "clap",
  "futures-util",
  "liminal-ds",
+ "liminal-ds-deleter",
  "serde",
  "serde_json",
  "tokio",

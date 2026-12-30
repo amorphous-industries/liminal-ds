@@ -1,11 +1,15 @@
 //! Command options, validation, and store operations. Rendering belongs to output.
 use std::error::Error;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use futures_util::{Stream, StreamExt};
-use liminal_ds::{get_lineage, ContentType, LdsTimestamp, LdsUri, LiminalDS, PrefixEntry};
+use liminal_ds::{
+    get_lineage, BatchDeleteSpec, ContentType, LdsTimestamp, LdsUri, LiminalDS, PrefixEntry,
+};
 use serde_json::Value;
 
 use crate::{output, store_choice::StoreChoice};
@@ -23,6 +27,12 @@ pub enum Command {
     Info(ItemOptions),
     /// Print item content to stdout.
     Cat(ItemOptions),
+    /// Download item data to a file.
+    Get(GetOptions),
+    /// Store data from FILE or stdin.
+    Put(PutOptions),
+    /// Delete items from the store.
+    Rm(RemoveOptions),
     /// Show configured store layers.
     Layers,
     /// Trace data provenance via parent metadata.
@@ -66,6 +76,52 @@ pub struct ItemOptions {
     /// LDS timestamp.
     #[arg(long)]
     version: Option<String>,
+}
+
+#[derive(Args)]
+pub struct GetOptions {
+    name: String,
+    /// LDS timestamp.
+    #[arg(long)]
+    version: Option<String>,
+    /// Output file path.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+pub struct PutOptions {
+    name: String,
+    file: Option<String>,
+    /// Content type. Inferred from file extension if omitted.
+    #[arg(long, value_parser = ["json", "feather", "binary"])]
+    content_type: Option<String>,
+    /// Compression codec.
+    #[arg(long, value_parser = ["none", "lz4", "zstd"])]
+    compression: Option<String>,
+    /// JSON string for user_metadata.
+    #[arg(long)]
+    user_metadata: Option<String>,
+}
+
+#[derive(Args)]
+pub struct RemoveOptions {
+    name: Option<String>,
+    /// LDS timestamp.
+    #[arg(long)]
+    version: Option<String>,
+    /// Delete all items under NAME as a prefix.
+    #[arg(short = 'R', long)]
+    recursive: bool,
+    /// Hard delete (physical S3 removal).
+    #[arg(long)]
+    hard: bool,
+    /// Preview hard deletion without mutating.
+    #[arg(long)]
+    dry_run: bool,
+    /// Concurrency for recursive delete.
+    #[arg(long, allow_hyphen_values = true)]
+    concurrency: Option<i64>,
 }
 
 #[derive(Args)]
@@ -187,6 +243,223 @@ async fn history(store: &LiminalDS, options: &HistoryOptions, json: bool) -> Res
     Ok(())
 }
 
+async fn get(store: &LiminalDS, options: GetOptions, json: bool) -> Result<()> {
+    let version = options
+        .version
+        .as_deref()
+        .map(str::parse::<LdsTimestamp>)
+        .transpose()?;
+    let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
+    let absolute = uri(store, index, &meta.name, &meta.version)?;
+    let record = output::metadata(&meta, Some(absolute));
+    let path: PathBuf = options
+        .output
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .collect();
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path.as_path()
+    };
+    if let ContentType::Json { compression } = meta.content_type {
+        let decoded = liminal_ds::json_codec::decompress(bytes, compression)?;
+        let data = serde_json::from_slice(&decoded)?;
+        std::fs::write(path, output::json_document(data))?;
+    } else {
+        std::fs::write(path, bytes)?;
+    }
+    output::get(&path.to_string_lossy(), &record, json)?;
+    Ok(())
+}
+
+// JSON byte inputs follow the BOM and zero-pattern encoding detection used by json.loads.
+fn parse_json_input(raw: &[u8]) -> Option<Value> {
+    let (bytes, width, little_endian) = match raw {
+        [0, 0, 0xfe, 0xff, rest @ ..] => (rest, 4, false),
+        [0xff, 0xfe, 0, 0, rest @ ..] => (rest, 4, true),
+        [0xfe, 0xff, rest @ ..] => (rest, 2, false),
+        [0xff, 0xfe, rest @ ..] => (rest, 2, true),
+        [0xef, 0xbb, 0xbf, rest @ ..] => return serde_json::from_slice(rest).ok(),
+        [0, 0, _, _, ..] => (raw, 4, false),
+        [0, _, _, _, ..] => (raw, 2, false),
+        [_, 0, 0, 0, ..] => (raw, 4, true),
+        [_, 0, _, _, ..] => (raw, 2, true),
+        [0, _] => (raw, 2, false),
+        [_, 0] => (raw, 2, true),
+        _ => return serde_json::from_slice(raw).ok(),
+    };
+    if bytes.len() % width != 0 {
+        return None;
+    }
+    let text = if width == 2 {
+        let units = bytes.chunks_exact(2).map(|unit| {
+            let unit = [unit[0], unit[1]];
+            if little_endian {
+                u16::from_le_bytes(unit)
+            } else {
+                u16::from_be_bytes(unit)
+            }
+        });
+        char::decode_utf16(units)
+            .collect::<std::result::Result<String, _>>()
+            .ok()?
+    } else {
+        bytes
+            .chunks_exact(4)
+            .map(|unit| {
+                let unit = [unit[0], unit[1], unit[2], unit[3]];
+                char::from_u32(if little_endian {
+                    u32::from_le_bytes(unit)
+                } else {
+                    u32::from_be_bytes(unit)
+                })
+            })
+            .collect::<Option<String>>()?
+    };
+    serde_json::from_str(&text).ok()
+}
+
+async fn put(choice: &mut StoreChoice, options: PutOptions, json: bool) -> Result<ExitCode> {
+    let file = options.file.as_deref().filter(|file| *file != "-");
+    let extension = file
+        .and_then(|file| Path::new(file).extension())
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let content_type = options
+        .content_type
+        .as_deref()
+        .unwrap_or(match extension.as_str() {
+            "json" => "json",
+            "feather" | "arrow" => "feather",
+            _ => "binary",
+        });
+    if content_type == "binary" && options.compression.is_some() {
+        output::error("--compression cannot be used with binary input.")?;
+        return Ok(ExitCode::from(2));
+    }
+    let store = choice.for_name(&options.name).await?;
+    let raw = if let Some(file) = file {
+        if !Path::new(file).exists() {
+            output::missing_path(file)?;
+            return Ok(ExitCode::from(2));
+        }
+        std::fs::read(file)?
+    } else {
+        if options.file.is_none() && io::stdin().is_terminal() {
+            output::stdin_prompt()?;
+        }
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        bytes
+    };
+    let user_metadata = match options
+        .user_metadata
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(_) => {
+                output::error("Invalid value: Invalid JSON for --user-metadata.")?;
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => Value::Null,
+    };
+    let meta = match content_type {
+        "json" => {
+            let Some(data) = parse_json_input(&raw) else {
+                output::invalid_json(file)?;
+                return Ok(ExitCode::FAILURE);
+            };
+            let compression = options.compression.as_deref().unwrap_or("none").parse()?;
+            store
+                .put_json(&options.name, &data, compression, user_metadata)
+                .await?
+        }
+        "feather" => {
+            let batch = liminal_ds::feather::decode(&raw)?;
+            let compression = options.compression.as_deref().unwrap_or("lz4").parse()?;
+            store
+                .put_feather(&options.name, &batch, compression, user_metadata)
+                .await?
+        }
+        _ => {
+            store
+                .put(
+                    &options.name,
+                    raw.into(),
+                    ContentType::Binary {
+                        mime_type: "application/octet-stream".into(),
+                    },
+                    user_metadata,
+                )
+                .await?
+        }
+    };
+    let layer = store.write_layer().ok_or("no layers configured")?;
+    let absolute = LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
+    output::emit_metadata(&output::metadata(&meta, Some(absolute)), json)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Result<ExitCode> {
+    let error = if options.name.is_none() {
+        Some("NAME is required.")
+    } else if options.dry_run && !options.hard {
+        Some("--dry-run can only be used with --hard.")
+    } else if options.hard && !options.recursive {
+        Some("--hard requires -R/--recursive (hard delete operates as a prefix match).")
+    } else if options
+        .version
+        .as_ref()
+        .is_some_and(|version| !version.is_empty())
+        && (options.recursive || options.hard)
+    {
+        Some("--version cannot be combined with -R/--recursive or --hard.")
+    } else {
+        None
+    };
+    if let Some(message) = error {
+        output::error(message)?;
+        return Ok(ExitCode::from(2));
+    }
+    let name = options.name.as_deref().expect("NAME was validated");
+    let store = choice.for_name(name).await?;
+    if options.hard {
+        let result = liminal_ds_deleter::hard_delete(store, name, options.dry_run).await?;
+        output::hard_delete(&result, json)?;
+    } else if options.recursive {
+        let concurrency = options
+            .concurrency
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| "can't convert negative int to unsigned")?;
+        if concurrency == Some(0) {
+            return Err("`concurrency` must be >= 1; got 0".into());
+        }
+        let result = store
+            .batch_delete(&BatchDeleteSpec {
+                prefixes: vec![name],
+                concurrency,
+                ..Default::default()
+            })
+            .await;
+        output::batch_delete(&result, json)?;
+    } else {
+        let version = options
+            .version
+            .as_deref()
+            .map(str::parse::<LdsTimestamp>)
+            .transpose()?;
+        store.delete(name, version.as_ref()).await?;
+        output::deleted(name, options.version.as_deref(), json)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Result<ExitCode> {
     match command {
         Command::Ls(options) => {
@@ -242,6 +515,12 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
                 _ => output::cat_binary(&bytes, &record, json)?,
             }
         }
+        Command::Get(options) => {
+            let store = choice.for_name(&options.name).await?;
+            get(store, options, json).await?;
+        }
+        Command::Put(options) => return put(choice, options, json).await,
+        Command::Rm(options) => return rm(choice, options, json).await,
         Command::Layers => {
             let store = choice.default().await?;
             let roots = store

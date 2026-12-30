@@ -28,7 +28,7 @@ Describe the changes at the level of crates, packages, and modules — not indiv
 Each change names a crate, package, or module and describes the general transformation:
 
 - **Good:** "Add a `get_history` method to `LiminalDS` in the `liminal-ds` crate. Expose it through the `liminal-ds-py` bindings and their type stubs. The `lds history` command in `liminal-ds-cli` calls it instead of filtering `list` output itself."
-- **Avoid:** "Edit `crates/liminal-ds-cli/python/liminal_ds_cli/_commands.py` line 31: replace the `list` call with `get_history`."
+- **Avoid:** "Edit `crates/liminal-ds-cli/src/commands.rs` line 31: replace the `list` call with `get_history`."
 
 The gremlin reads the code and discovers which specific files need editing. Giving it a file-by-file script is both wasteful and counterproductive.
 
