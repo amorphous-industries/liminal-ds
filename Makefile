@@ -1,5 +1,5 @@
 .PHONY: help lint fmt fmt-fix typecheck check \
-       rust-test python-test \
+       rust-test feature-check python-test \
        integration-test notebook-test test \
        dev install clean
 
@@ -37,6 +37,17 @@ rust-test: ## Run Rust unit tests
 	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli -p liminal-ds-storage -p liminal-ds-s3-backend -p liminal-ds-local-backend --lib --bins
 	cargo test -p liminal-ds --test local_store
 	cargo test -p liminal-ds-deleter --test local_hard_delete
+
+feature-check: ## Check Python feature isolation and the local-only CLI build
+	@tree=$$(cargo tree -p liminal-ds-py -e features) || exit $$?; \
+	if printf '%s\n' "$$tree" | grep -F 'hard-delete'; then \
+		echo 'Error: Python dependencies enable hard-delete' >&2; exit 1; \
+	fi
+	@tree=$$(cargo tree -p liminal-ds-cli --no-default-features -e normal) || exit $$?; \
+	if printf '%s\n' "$$tree" | grep -E '(^|[^[:alnum:]_-])aws-[[:alnum:]_-]+ v'; then \
+		echo 'Error: local-only CLI dependencies include AWS crates' >&2; exit 1; \
+	fi
+	cargo check -p liminal-ds-cli --no-default-features
 
 python-test: ## Run Python unit tests (requires `make dev` first)
 	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v

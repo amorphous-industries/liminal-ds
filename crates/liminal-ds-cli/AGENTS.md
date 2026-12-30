@@ -2,7 +2,8 @@
 
 The Rust `lds` binary supports `ls`, `history`, `info`, `cat`, `layers`,
 `lineage`, `get`, `put` and `rm`. Install it with
-`cargo install --path crates/liminal-ds-cli`. See the
+`cargo install --path crates/liminal-ds-cli`. Add `--no-default-features` to
+build `lds` without S3 or the AWS SDK. See the
 [root instructions](../../AGENTS.md) for repository-wide workflow.
 
 ## Layout and boundaries

@@ -105,6 +105,9 @@ jobs:
       - name: Rust unit tests
         run: make rust-test
 
+      - name: Feature isolation and local-only CLI build
+        run: make feature-check
+
   python-unit-tests:
     runs-on: ubuntu-latest
     needs: build-wheel

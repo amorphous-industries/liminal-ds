@@ -4,6 +4,14 @@ The Rust library `liminal_ds_deleter` provides physical deletion for
 single-layer stores. See the [root instructions](../../AGENTS.md) for
 repository-wide workflow.
 
+## Features
+
+The default `s3` feature enables S3 support in the core and hard-delete backend.
+Disable default features for local-only deletion without the AWS SDK. Without
+`s3`, dispatching hard deletion to an S3 layer returns
+`HardDeleteError::BackendNotBuilt` with the message
+`this build does not include the S3 backend`.
+
 ## API and boundaries
 
 Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteResult`,

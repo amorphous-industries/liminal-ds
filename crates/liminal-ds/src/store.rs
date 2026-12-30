@@ -10,6 +10,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use liminal_ds_local_backend::LocalStorage;
+#[cfg(feature = "s3")]
 use liminal_ds_s3_backend::S3Storage;
 use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 use tracing::{debug, info, instrument, warn, Span};
@@ -163,17 +164,32 @@ impl LiminalDS {
     /// from the environment only when S3 roots are present, with a shared client.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let layers: Vec<_> = layers.iter().map(|root| Layer::parse(root)).collect::<Result<_, _>>()?;
+        let layers = layers.into_iter().map(|root| -> Result<_, LiminalDsError> {
+            let layer = Layer::parse(&root)?;
+            #[cfg(not(feature = "s3"))]
+            if matches!(layer.location(), Location::S3 { .. }) {
+                return Err(LiminalDsError::InvalidRoot {
+                    root,
+                    reason: "this build does not include the S3 backend".to_string(),
+                });
+            }
+            Ok(layer)
+        }).collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "s3")]
         let roots: Vec<_> = layers.iter().filter_map(|layer| match layer.location() {
             Location::S3 { bucket, prefix } => Some((bucket.as_str(), prefix.as_str())),
             Location::Local { .. } => None,
         }).collect();
+        #[cfg(feature = "s3")]
         let mut s3_storages = if roots.is_empty() {
             Vec::new()
         } else {
             S3Storage::new(&roots).await
         }.into_iter();
         let storages = layers.iter().map(|layer| match layer.location() {
+            #[cfg(not(feature = "s3"))]
+            Location::S3 { .. } => unreachable!("S3 roots rejected before building backends"),
+            #[cfg(feature = "s3")]
             Location::S3 { .. } => Arc::new(
                 s3_storages.next().expect("S3 storage for each S3 root")
             ) as Arc<dyn Storage>,

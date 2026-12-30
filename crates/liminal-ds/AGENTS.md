@@ -3,6 +3,14 @@
 `liminal-ds` is the core library, imported as `liminal_ds`. See the
 [root instructions](../../AGENTS.md) for repository-wide concepts and workflow.
 
+## Features
+
+The default `s3` feature enables the S3 backend and AWS SDK. Disable default
+features for a local-only build. Without `s3`, constructing a store with an S3
+root returns `LiminalDsError::InvalidRoot` with the message
+`this build does not include the S3 backend`. Root and URI parsing remain
+backend-neutral.
+
 ## Modules
 
 - `src/lib.rs`: public modules and API re-exports.

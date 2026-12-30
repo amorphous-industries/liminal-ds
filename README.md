@@ -467,6 +467,11 @@ cd crates/liminal-ds-py
 maturin develop
 ```
 
+### CLI installation
+
+Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`.
+Add `--no-default-features` to build `lds` without S3 or the AWS SDK.
+
 ### Notebooks
 
 Example notebooks live in `notebooks/` and are written as [Jupytext](https://jupytext.readthedocs.io/) percent-format `.py` files. To run them locally:

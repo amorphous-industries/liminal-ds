@@ -41,12 +41,13 @@ Run recipes from the root. Python tests and notebook execution need an installed
 | `make fmt-fix` | Ruff formatting and auto-fixes over the same Python sources |
 | `make test` | Rust and bindings unit-test targets; needs the built extension |
 | `make rust-test` | Core, storage, backend, hard-delete and CLI unit tests, plus local store and hard-delete tests |
+| `make feature-check` | Verify Python excludes hard-delete, the local-only CLI excludes AWS crates, and the CLI builds without default features |
 | `make python-test` | Bindings unit tests; needs the built extension |
 | `make dev` | Build/install the debug Python extension with maturin |
 | `make integration-test` | Ignored Rust integration tests and parallel bindings integration tests; needs extension and S3 access |
 | `make notebook-test` | Execute the notebook sources; needs extension, notebook dependencies and S3 access |
 
-Directory instructions give test paths and package-specific commands. Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`.
+Directory instructions give test paths and package-specific commands. Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`. Add `--no-default-features` to build `lds` without S3 or the AWS SDK.
 
 ## Versioning and releases
 

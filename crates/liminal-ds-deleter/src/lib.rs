@@ -41,6 +41,8 @@ pub struct ItemDeleteDetail {
 pub enum HardDeleteError {
     #[error("hard deletion requires exactly one layer, found {0}")]
     LayerCount(usize),
+    #[error("this build does not include the S3 backend")]
+    BackendNotBuilt,
     #[error("invalid hard-delete target: {0}")]
     InvalidTarget(String),
     #[error("listing failed: {0}")]
@@ -67,6 +69,10 @@ pub async fn hard_delete(
         return Err(HardDeleteError::LayerCount(layers.len()));
     }
     let layer = &layers[0];
+    #[cfg(not(feature = "s3"))]
+    if matches!(layer.location(), Location::S3 { .. }) {
+        return Err(HardDeleteError::BackendNotBuilt);
+    }
     let prefix = if target.starts_with("lds://") || target.contains('?') {
         let uri =
             LdsUri::parse(target).map_err(|e| HardDeleteError::InvalidTarget(e.to_string()))?;
@@ -159,6 +165,9 @@ pub async fn hard_delete(
     }
 
     match layer.location() {
+        #[cfg(not(feature = "s3"))]
+        Location::S3 { .. } => Err(HardDeleteError::BackendNotBuilt),
+        #[cfg(feature = "s3")]
         Location::S3 { bucket, prefix } => {
             for (entry, group) in groups.values().flatten().zip(keys.iter_mut()) {
                 if entry.is_deleted && entry.id != Uuid::nil() {
