@@ -7,6 +7,12 @@
 
 - `src/lib.rs`: public modules and API re-exports.
 - `src/store.rs`: `LiminalDS`, merged reads/listings, batch operations and lineage traversal.
+- `src/storage/`: crate-private backend boundary. `Storage` provides four
+  operations on root-relative keys: `put`, `get`, `list` and `list_delimited`.
+  It deliberately has no delete operation; physical deletion belongs to the
+  hard-delete crate. `S3Storage` is the only backend and the only code in this
+  crate that touches the AWS SDK. It owns root-prefix mapping, pagination,
+  next-page prefetch and backend errors; the store owns LDS semantics.
 - `src/layer.rs`: `Layer`, S3 root parsing and key/URL joining.
 - `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. Put new key formats here.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization.
@@ -20,8 +26,7 @@
 
 `store.rs` owns these `LiminalDS` methods:
 
-- `new`: async construction from root URLs using environment AWS configuration;
-  `with_client`: construction with a supplied S3 client.
+- `new`: async construction from root URLs using environment AWS configuration.
 - `put`: stores `Bytes` with `ContentType` and JSON user metadata, returning
   `SystemMetadata`. It has no separate `mime_type` or `compression` arguments;
   those details belong to `ContentType`.

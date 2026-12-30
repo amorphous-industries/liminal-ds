@@ -2,8 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LiminalDsError {
-    #[error("S3 error: {0}")]
-    S3(String),
+    #[error("Storage error: {0}")]
+    Storage(String),
 
     #[error("Serialization error: {0}")]
     Serialization(String),
