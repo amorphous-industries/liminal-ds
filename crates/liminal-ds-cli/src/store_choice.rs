@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-use liminal_ds::{Layer, LdsUri, LiminalDS};
+use liminal_ds::{Layer, LdsUri, LiminalDS, Location};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -83,7 +83,7 @@ impl StoreChoice {
     pub async fn for_name(&mut self, name: &str) -> Result<&LiminalDS> {
         if let Some(uri) = LdsUri::parse(name).ok().filter(LdsUri::is_absolute) {
             let config = self.config_roots()?.to_vec();
-            if let Some(root) = matching_root(&uri, &config, &self.flags) {
+            if let Some(root) = matching_root(&uri, &config, &self.flags)? {
                 if !self.uri_stores.contains_key(&root) {
                     let store = LiminalDS::new(vec![root.clone()]).await?;
                     self.uri_stores.insert(root.clone(), store);
@@ -99,17 +99,21 @@ impl StoreChoice {
 }
 
 /// Resolve each candidate independently so ties preserve configuration-first order.
-fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Option<String> {
+fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Result<Option<String>> {
+    let candidates = config
+        .iter()
+        .chain(flags)
+        .map(|root| Layer::parse(root).map(|layer| (root, layer)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut seen = std::collections::HashSet::new();
     let mut best: Option<(usize, &String)> = None;
-    for root in config.iter().chain(flags) {
+    for (root, layer) in candidates {
         if !seen.insert(root) {
             continue;
         }
-        let layer = Layer::new(root.clone());
-        if let Some((bucket, prefix)) = layer.bucket_and_prefix() {
-            if Some(bucket) == uri.bucket.as_deref() && prefix == uri.name {
-                return Some(root.clone());
+        if let Location::S3 { bucket, prefix } = layer.location() {
+            if Some(bucket.as_str()) == uri.bucket.as_deref() && prefix == &uri.name {
+                return Ok(Some(root.clone()));
             }
         }
         if let Some((length, _)) = uri.resolve_best(&[layer]) {
@@ -121,7 +125,7 @@ fn matching_root(uri: &LdsUri, config: &[String], flags: &[String]) -> Option<St
             }
         }
     }
-    best.map(|(_, root)| root.clone())
+    Ok(best.map(|(_, root)| root.clone()))
 }
 
 #[cfg(test)]

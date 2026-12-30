@@ -10,7 +10,8 @@ use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
 use tracing::{debug, warn};
 
 use super::{Storage, StorageEntry, StorageError};
-use crate::layer::Layer;
+#[cfg(test)]
+use crate::layer::{Layer, Location};
 
 /// Cancels a pending page request when its stream is dropped.
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
@@ -38,26 +39,15 @@ pub(crate) struct S3Storage {
 }
 
 impl S3Storage {
-    pub(crate) async fn new(layers: &[Layer]) -> Result<Vec<Self>, StorageError> {
-        // Reject every malformed root before consulting the environment.
-        let roots: Vec<_> = layers
-            .iter()
-            .map(Self::parse_root)
-            .collect::<Result<_, _>>()?;
+    pub(crate) async fn new(roots: &[(&str, &str)]) -> Vec<Self> {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .load()
             .await;
         let client = Client::new(&config);
-        Ok(roots
-            .into_iter()
+        roots
+            .iter()
             .map(|(bucket, prefix)| Self::from_parts(client.clone(), bucket, prefix))
-            .collect())
-    }
-
-    fn parse_root(layer: &Layer) -> Result<(&str, &str), StorageError> {
-        layer
-            .bucket_and_prefix()
-            .ok_or_else(|| StorageError::Other(format!("invalid S3 root: {}", layer.root)))
+            .collect()
     }
 
     fn from_parts(client: Client, bucket: &str, prefix: &str) -> Self {
@@ -78,11 +68,13 @@ impl S3Storage {
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
             .build();
-        let (bucket, prefix) = Self::parse_root(layer).expect("valid test root");
+        let Location::S3 { bucket, prefix } = layer.location() else {
+            panic!("expected S3 test root");
+        };
         Self::from_parts(Client::from_conf(config), bucket, prefix)
     }
 
-    fn full_key(&self, key: &str) -> String {
+    fn join_key(&self, key: &str) -> String {
         format!("{}{key}", self.root_prefix)
     }
 
@@ -99,7 +91,7 @@ impl S3Storage {
     ) -> BoxStream<'a, Result<ListObjectsV2Output, StorageError>> {
         Box::pin(try_stream! {
             let started = Instant::now();
-            let full_prefix = self.full_key(prefix);
+            let full_prefix = self.join_key(prefix);
             debug!(bucket = %self.bucket, %full_prefix, ?delimiter, "S3 list started");
             let mut page = self.client.list_objects_v2()
                 .bucket(&self.bucket)
@@ -159,7 +151,7 @@ impl Storage for S3Storage {
             let started = Instant::now();
             self.client.put_object()
                 .bucket(&self.bucket)
-                .key(self.full_key(key))
+                .key(self.join_key(key))
                 .body(ByteStream::from(data))
                 .send().await.map_err(|e| {
                     warn!(error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 put failed");
@@ -178,7 +170,7 @@ impl Storage for S3Storage {
             let started = Instant::now();
             let response = self.client.get_object()
                 .bucket(&self.bucket)
-                .key(self.full_key(key))
+                .key(self.join_key(key))
                 .send().await.map_err(|e| {
                     warn!(error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get failed");
                     match &e {
@@ -247,7 +239,7 @@ mod tests {
 
     #[test]
     fn relative_key_mapping() {
-        for (root, full_key, full_prefix) in [
+        for (root, joined_key, full_prefix) in [
             (
                 "s3://bucket/nested/root",
                 "nested/root/file",
@@ -255,10 +247,10 @@ mod tests {
             ),
             ("s3://bucket", "file", "dir/"),
         ] {
-            let storage = S3Storage::for_test(&Layer::new(root));
-            assert_eq!(storage.full_key("file"), full_key);
-            assert_eq!(storage.relative_key(full_key), "file");
-            assert_eq!(storage.full_key("dir/"), full_prefix);
+            let storage = S3Storage::for_test(&Layer::parse(root).unwrap());
+            assert_eq!(storage.join_key("file"), joined_key);
+            assert_eq!(storage.relative_key(joined_key), "file");
+            assert_eq!(storage.join_key("dir/"), full_prefix);
             assert_eq!(storage.relative_key(full_prefix), "dir/");
         }
     }

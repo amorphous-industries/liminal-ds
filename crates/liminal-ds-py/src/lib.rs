@@ -14,7 +14,7 @@ use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, 
 use uuid::Uuid;
 
 use liminal_ds::{
-    FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
+    FeatherCompression, JsonCompression, ContentType, Layer, Location, LdsTimestamp, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, PrefixEntry, SystemMetadata, json_codec,
     uri::resolve_read_target,
 };
@@ -45,6 +45,7 @@ fn map_err(e: LiminalDsError) -> PyErr {
             PyValueError::new_err(format!("Unsupported content type: '{content_type}'"))
         }
         LiminalDsError::InvalidItemName { .. }
+        | LiminalDsError::InvalidRoot { .. }
         | LiminalDsError::VersionedWriteUri { .. }
         | LiminalDsError::WriteLayerMismatch { .. }
         | LiminalDsError::InvalidUriScheme { .. }
@@ -329,19 +330,21 @@ fn resolve_uri_inner(
     let uri = LdsUri::parse(uri_str)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
+    let mut layers = layer_roots.iter()
+        .map(|root| Layer::parse(root).map_err(map_err))
+        .collect::<PyResult<Vec<_>>>()?;
+
     if !uri.is_absolute() {
         return Ok((uri.name, uri.version));
     }
 
     // Sort by descending prefix length so the most-specific root wins.
-    let mut roots: Vec<&String> = layer_roots.iter().collect();
-    roots.sort_by_key(|r| {
-        let layer = Layer::new((*r).clone());
-        std::cmp::Reverse(layer.bucket_and_prefix().map_or(0, |(_, p)| p.len()))
+    layers.sort_by_key(|layer| match layer.location() {
+        Location::S3 { prefix, .. } => (false, std::cmp::Reverse(prefix.len())),
+        Location::Local { .. } => (true, std::cmp::Reverse(0)),
     });
 
-    for root in roots {
-        let layer = Layer::new(root.clone());
+    for layer in layers {
         let resolved = uri.clone().resolve(&layer);
         if resolved != uri {
             return Ok((resolved.name, resolved.version));
@@ -1949,14 +1952,11 @@ impl PyLdsUri {
     /// ```
     #[staticmethod]
     fn absolute(s3_root: &str, name: &str, version: &str) -> PyResult<Self> {
-        let layer = liminal_ds::Layer::new(s3_root);
-        match layer.bucket_and_prefix() {
-            Some((bucket, _)) if !bucket.is_empty() => {}
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
-                )));
-            }
+        let layer = Layer::parse(s3_root).map_err(map_err)?;
+        if !matches!(layer.location(), Location::S3 { .. }) {
+            return Err(PyValueError::new_err(format!(
+                "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+            )));
         }
         let ts = version
             .parse::<LdsTimestamp>()
@@ -1969,14 +1969,11 @@ impl PyLdsUri {
     /// Create an absolute URI referring to the latest version (no version pinned).
     #[staticmethod]
     fn absolute_unversioned(s3_root: &str, name: &str) -> PyResult<Self> {
-        let layer = liminal_ds::Layer::new(s3_root);
-        match layer.bucket_and_prefix() {
-            Some((bucket, _)) if !bucket.is_empty() => {}
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
-                )));
-            }
+        let layer = Layer::parse(s3_root).map_err(map_err)?;
+        if !matches!(layer.location(), Location::S3 { .. }) {
+            return Err(PyValueError::new_err(format!(
+                "Invalid S3 root URL: '{s3_root}' (must be 's3://{{bucket}}[/{{prefix}}]' with a non-empty bucket)"
+            )));
         }
         Ok(PyLdsUri {
             inner: LdsUri::absolute_unversioned(&layer, name),

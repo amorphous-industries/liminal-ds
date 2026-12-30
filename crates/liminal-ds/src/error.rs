@@ -8,6 +8,9 @@ pub enum LiminalDsError {
     #[error("Serialization error: {0}")]
     Serialization(String),
 
+    #[error("Invalid store root '{root}': {reason}")]
+    InvalidRoot { root: String, reason: String },
+
     #[error("Invalid item name '{name}': {reason}")]
     InvalidItemName { name: String, reason: String },
 

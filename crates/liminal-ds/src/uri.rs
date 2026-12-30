@@ -2,7 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::LiminalDsError;
-use crate::layer::Layer;
+use crate::layer::{Layer, Location};
 use crate::object_key::validate_item_name;
 use crate::timestamp::LdsTimestamp;
 
@@ -86,9 +86,9 @@ impl LdsUri {
     /// Panics if `layer` does not have a valid `s3://` root URL.  All
     /// [`Layer`] values constructed from well-formed S3 roots satisfy this.
     pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp) -> Self {
-        let (bucket, prefix) = layer
-            .bucket_and_prefix()
-            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        let Location::S3 { bucket, prefix } = layer.location() else {
+            panic!("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        };
         LdsUri {
             bucket: Some(bucket.to_string()),
             prefix: Some(prefix.to_string()),
@@ -103,9 +103,9 @@ impl LdsUri {
     ///
     /// Panics if `layer` does not have a valid `s3://` root URL.
     pub fn absolute_unversioned(layer: &Layer, name: &str) -> Self {
-        let (bucket, prefix) = layer
-            .bucket_and_prefix()
-            .expect("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        let Location::S3 { bucket, prefix } = layer.location() else {
+            panic!("Layer must have a valid s3:// root URL to construct an absolute LdsUri");
+        };
         LdsUri {
             bucket: Some(bucket.to_string()),
             prefix: Some(prefix.to_string()),
@@ -124,7 +124,10 @@ impl LdsUri {
     ///   unchanged so a mismatched layer cannot corrupt the name silently.
     /// - **Already resolved**: returned unchanged.
     pub fn resolve(self, layer: &Layer) -> Self {
-        let Some((layer_bucket, layer_prefix)) = layer.bucket_and_prefix() else {
+        let Location::S3 {
+            bucket: layer_bucket,
+            prefix: layer_prefix,
+        } = layer.location() else {
             return self;
         };
 
@@ -179,6 +182,9 @@ impl LdsUri {
         }
         let mut best: Option<(usize, String)> = None;
         for layer in layers {
+            if !matches!(layer.location(), Location::S3 { .. }) {
+                continue;
+            }
             let resolved = self.clone().resolve(layer);
             if let Some(prefix) = &resolved.prefix {
                 let prefix_len = prefix.len();
@@ -252,7 +258,7 @@ pub fn validate_write_target(
             // resolve() returns prefix=None when bucket or prefix didn't match.
             return Err(LiminalDsError::WriteLayerMismatch {
                 uri: input.to_string(),
-                write_layer: write_layer.root.clone(),
+                write_layer: write_layer.root().to_string(),
             });
         }
         resolved.name
@@ -299,7 +305,7 @@ pub fn resolve_delete_target(
         if resolved.prefix.is_none() {
             return Err(LiminalDsError::WriteLayerMismatch {
                 uri: input.to_string(),
-                write_layer: write_layer.root.clone(),
+                write_layer: write_layer.root().to_string(),
             });
         }
         resolved.name
@@ -450,7 +456,7 @@ mod tests {
     }
 
     fn layer(root: &str) -> Layer {
-        Layer::new(root)
+        Layer::parse(root).unwrap()
     }
 
     // -----------------------------------------------------------------------

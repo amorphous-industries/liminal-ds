@@ -76,11 +76,11 @@ class TestLdsUri:
         assert uri.is_versioned is False
 
     def test_absolute_invalid_s3_root_raises(self):
-        with pytest.raises(ValueError, match="Invalid S3 root URL"):
+        with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
             LdsUri.absolute("not-s3://foo", "name", "LDS20260308.143022.518734Z")
 
     def test_absolute_unversioned_invalid_s3_root_raises(self):
-        with pytest.raises(ValueError, match="Invalid S3 root URL"):
+        with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
             LdsUri.absolute_unversioned("not-s3://foo", "name")
 
     def test_repr(self):

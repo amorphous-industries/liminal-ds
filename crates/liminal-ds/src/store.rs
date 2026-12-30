@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::error::LiminalDsError;
 use crate::feather as feather_codec;
 use crate::json_codec;
-use crate::layer::Layer;
+use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
@@ -158,11 +158,18 @@ pub struct LiminalDS {
 impl LiminalDS {
     /// Creates a new `LiminalDS` by loading AWS config from the environment.
     ///
-    /// Each string in `layers` is an S3 root URL, e.g. `s3://mybucket/myprefix`.
+    /// Roots are validated before loading configuration. Only S3 locations
+    /// currently have a backend, e.g. `s3://mybucket/myprefix`.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
-        let layers: Vec<_> = layers.into_iter().map(Layer::new).collect();
-        let storages = S3Storage::new(&layers).await.map_err(storage_error)?
+        let layers: Vec<_> = layers.iter().map(|root| Layer::parse(root)).collect::<Result<_, _>>()?;
+        let roots: Vec<_> = layers.iter().map(|layer| match layer.location() {
+            Location::S3 { bucket, prefix } => Ok((bucket.as_str(), prefix.as_str())),
+            Location::Local { .. } => Err(LiminalDsError::Storage(format!(
+                "no storage backend for root '{}'", layer.root()
+            ))),
+        }).collect::<Result<_, _>>()?;
+        let storages = S3Storage::new(&roots).await
             .into_iter().map(|storage| Arc::new(storage) as Arc<dyn Storage>).collect();
         let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
@@ -1336,7 +1343,7 @@ impl LiminalDS {
 
     /// Returns the S3 root URLs for all layers.
     pub fn layer_roots(&self) -> Vec<&str> {
-        self.layers.iter().map(|l| l.root.as_str()).collect()
+        self.layers.iter().map(Layer::root).collect()
     }
 
     // -- Flat typed methods ---------------------------------------------------
@@ -1997,7 +2004,7 @@ mod tests {
 
     /// Build a store for unit tests that don't perform storage I/O.
     fn store(roots: Vec<String>) -> LiminalDS {
-        let layers: Vec<_> = roots.into_iter().map(Layer::new).collect();
+        let layers: Vec<_> = roots.into_iter().map(|root| Layer::parse(&root).unwrap()).collect();
         let storages = layers.iter()
             .map(|layer| Arc::new(S3Storage::for_test(layer)) as Arc<dyn Storage>)
             .collect();
@@ -2008,14 +2015,14 @@ mod tests {
     fn write_layer_returns_last() {
         let store = store(vec!["s3://a/x".into(), "s3://b/y".into()]);
         let wl = store.write_layer().unwrap();
-        assert_eq!(wl.root, "s3://b/y");
+        assert_eq!(wl.root(), "s3://b/y");
     }
 
     #[test]
     fn write_layer_single_layer() {
         let store = store(vec!["s3://bucket/prefix".into()]);
         let wl = store.write_layer().unwrap();
-        assert_eq!(wl.root, "s3://bucket/prefix");
+        assert_eq!(wl.root(), "s3://bucket/prefix");
     }
 
     #[test]
@@ -2027,9 +2034,9 @@ mod tests {
     #[test]
     fn layer_by_index() {
         let store = store(vec!["s3://a/x".into(), "s3://b/y".into(), "s3://c/z".into()]);
-        assert_eq!(store.layer(0).unwrap().root, "s3://a/x");
-        assert_eq!(store.layer(1).unwrap().root, "s3://b/y");
-        assert_eq!(store.layer(2).unwrap().root, "s3://c/z");
+        assert_eq!(store.layer(0).unwrap().root(), "s3://a/x");
+        assert_eq!(store.layer(1).unwrap().root(), "s3://b/y");
+        assert_eq!(store.layer(2).unwrap().root(), "s3://c/z");
         assert!(store.layer(3).is_none());
     }
 

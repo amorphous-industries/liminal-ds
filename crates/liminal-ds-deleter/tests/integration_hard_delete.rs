@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::object_key::{data_key, metadata_key};
-use liminal_ds::{ContentType, LiminalDS};
+use liminal_ds::{ContentType, LiminalDS, Location};
 use liminal_ds_deleter::hard_delete;
 use uuid::Uuid;
 
@@ -30,7 +30,19 @@ async fn hard_delete_removes_all_versions_and_markers() {
     }
     store.delete(&second, None).await.unwrap();
     let layer = &store.layers()[0];
-    let (bucket, _) = layer.bucket_and_prefix().unwrap();
+    let Location::S3 {
+        bucket,
+        prefix: key_prefix,
+    } = layer.location() else {
+        panic!("expected S3 location");
+    };
+    let join_key = |key: &str| {
+        if key_prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{key_prefix}/{key}")
+        }
+    };
     let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .load()
         .await;
@@ -38,10 +50,10 @@ async fn hard_delete_removes_all_versions_and_markers() {
     let before: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
     assert_eq!(before.len(), 3);
 
-    let mut prefixes = vec![format!("{}{prefix}", layer.full_key("objects/"))];
+    let mut prefixes = vec![format!("{}{prefix}", join_key("objects/"))];
     for metadata in &written {
-        prefixes.push(layer.full_key(&data_key(&metadata.id)));
-        prefixes.push(layer.full_key(&metadata_key(&metadata.id)));
+        prefixes.push(join_key(&data_key(&metadata.id)));
+        prefixes.push(join_key(&metadata_key(&metadata.id)));
     }
     let snapshot_keys = || async {
         let mut keys = Vec::new();

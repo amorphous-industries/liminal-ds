@@ -13,7 +13,14 @@
   hard-delete crate. `S3Storage` is the only backend and the only code in this
   crate that touches the AWS SDK. It owns root-prefix mapping, pagination,
   next-page prefetch and backend errors; the store owns LDS semantics.
-- `src/layer.rs`: `Layer`, S3 root parsing and key/URL joining.
+- `src/layer.rs`: `Layer::parse` validates and canonicalizes roots into a private
+  root string and a typed `Location` (`S3 { bucket, prefix }` or `Local { path }`).
+  Accepted forms are `s3://bucket[/prefix]` with a nonempty bucket and no empty
+  prefix segments, and `file:///absolute/path` with no empty, `.` or `..` path
+  segments. One optional trailing slash is removed; paths are literal, without
+  percent-decoding. `root()` and `location()` expose the parsed result. Local
+  `file://` roots parse, but no backend serves them yet. The store chooses
+  backends; S3 storage and the deleter own their S3 key joining.
 - `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. Put new key formats here.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
