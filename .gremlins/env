@@ -1,0 +1,25 @@
+# Sourced by every gremlin's env fence.
+
+# One shared cargo target dir for all gremlin worktrees, kept apart from the
+# operator's own builds. It sits under the main checkout's gitignored target/.
+# A relative CARGO_TARGET_DIR (e.g. `target`) is ignored: cargo resolves it
+# against each command's cwd, so `maturin develop` in crates/liminal-ds-py
+# would build into an untracked crates/liminal-ds-py/target that `git add -A`
+# then commits.
+case "${CARGO_TARGET_DIR:-}" in
+    /*) ;;
+    *) export CARGO_TARGET_DIR="${GREMLINS_PROJECT_ROOT}/target/gremlins" ;;
+esac
+if command -v sccache &>/dev/null; then
+    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+fi
+
+# Each worktree gets its own Python venv under its gitignored target/, so the
+# liminal_ds extension that `make test` imports is built from that worktree's
+# code. `py_dev_env` creates and populates it; this only points at it, and
+# replaces any venv inherited from the operator's shell.
+if [ -n "${GREMLIN_WORKDIR:-}" ]; then
+    export VIRTUAL_ENV="${GREMLIN_WORKDIR}/target/venv"
+    export PATH="${VIRTUAL_ENV}/bin:${PATH}"
+    unset CONDA_PREFIX PYTHONHOME
+fi
