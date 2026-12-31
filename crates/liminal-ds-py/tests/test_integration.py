@@ -111,6 +111,13 @@ class TestPutGet:
         data, _ = await store.get("v/item", version=meta_v1["version"])
         assert data == b"v1"
 
+    async def test_get_metadata_specific_version(self, store):
+        meta_v1 = await store.put("v/meta", b"v1", "binary")
+        await store.put("v/meta", b"v2", "binary")
+
+        meta = await store.get_metadata("v/meta", version=meta_v1["version"])
+        assert meta["version"] == meta_v1["version"]
+
     async def test_get_not_found_raises_key_error(self, store):
         with pytest.raises(KeyError):
             await store.get("nonexistent/item")

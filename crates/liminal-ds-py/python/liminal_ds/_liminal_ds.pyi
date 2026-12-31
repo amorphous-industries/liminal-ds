@@ -283,12 +283,16 @@ class LiminalDS:
         """
         ...
 
-    async def get_metadata(self, uri: str) -> MetadataDict:
-        """Fetch metadata for *uri* without downloading the data blob.
+    async def get_metadata(
+        self,
+        name: str,
+        version: str | None = None,
+    ) -> MetadataDict:
+        """Fetch metadata for *name*, optionally at *version*, without
+        downloading the data blob.
 
-        *uri* may be a relative URI (``"name"`` or ``"name?version=..."``) or
-        an absolute ``lds://`` URI.  Absolute URIs are resolved against the
-        store's configured layers to strip the layer prefix.
+        *name* may be a bare item name or an ``lds://`` URI. A version may
+        come from *version* or from the URI's ``?version=``, not both.
 
         Returns a metadata dict identical in shape to the one returned by
         :meth:`get`.  Raises ``KeyError`` if the item is not found.

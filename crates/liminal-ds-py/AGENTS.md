@@ -35,7 +35,7 @@ and the async iterators returned by listing/history and batch deletion.
   pandas DataFrame and has `preserve_index=False`. Both default to
   `compression="lz4"` and accept `user_metadata`. `get_feather` and
   Python-only `get_dataframe` return `(value, metadata)`.
-- `get_metadata(uri)` fetches metadata without the data blob. Getters with a
+- `get_metadata(name, version=None)` fetches metadata without the data blob. Getters with a
   `version` argument accept a full 59-character LDS version string: timestamp,
   `.`, and a random UUIDv4 tail encoded as 32 lowercase hex digits. Bare
   timestamps are rejected; malformed versions raise `ValueError`.

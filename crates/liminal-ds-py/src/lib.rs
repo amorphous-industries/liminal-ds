@@ -930,20 +930,27 @@ impl PyLiminalDS {
         })
     }
 
-    /// Fetch metadata for `uri` without downloading the data blob.
+    /// Fetch metadata for `name`, optionally at `version`, without downloading
+    /// the data blob.
     ///
-    /// `uri` may be a relative URI (``"name"`` or ``"name?version=..."``) or an
-    /// absolute ``lds://`` URI.  Absolute URIs are resolved against the store's
-    /// configured layers to strip the layer prefix.
+    /// `name` may be a bare item name or an `lds://` URI. A version may come
+    /// from `version` or from the URI's ``?version=``, not both.
     ///
     /// Returns a metadata dict identical in shape to the one returned by
     /// :meth:`get`.  Raises ``KeyError`` if the item is not found.
-    fn get_metadata<'py>(&self, py: Python<'py>, uri: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (name, version=None))]
+    fn get_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let layer_roots: Vec<String> =
-            inner.layer_roots().iter().map(|s| s.to_string()).collect();
 
-        let (name, version_ts) = resolve_uri_inner(&uri, &layer_roots)?;
+        let version_ts: Option<LdsVersion> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_version(v)?),
+        };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (meta, layer_idx) = inner
