@@ -32,6 +32,9 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 - **Latest version:** the newest live version after the merge. Deleting the newest version makes the previous live version the latest. An item is missing only when no version is live.
 - **Layering:** merge versions across S3 roots; the latest version is chosen by timestamp, then tail. For the same name/version, the higher layer index wins. Writes go to the last layer.
 - **Write order:** data → metadata → zero-byte index key, which is the atomic commit point.
+- **Streams:** Rust append streams have one writer on one root and an absolute, versioned URI. `append` buffers bytes, `sync` makes nonempty segments durable, and `commit` composes them into an ordinary version before writing metadata and the index. Readers can follow durable bytes before publication.
+- **`events/`:** persistent facts about versions, keyed by name and version, with one event type per prefix. `events/stream/{name}.{version}` records stream creation; commit and logical deletion never hide or remove it. Physical removal belongs to the deleter.
+- **`staging/`:** scratch space outside the store: `staging/{tail}/{end:020}` holds segments keyed by exclusive end offset, and `staging/{tail}.head` holds identity and a length hint. LDS never deletes staging; commit tags it for cleanup best-effort. The deleter's `purge_staging` removes committed/orphaned staging, keeping uncommitted streams; `abandon_stream` requires the caller to know the writer is gone.
 - **Scale: stream, never collect.** A store may hold billions of objects. Anything that walks a listing processes it as a stream:
   - storage `list`/`list_delimited`, the k-way merge across layers, `list`, `list_prefixes`, `get_history`, latest-version lookups, `batch_delete` prefix and all-version expansion, and hard deletion.
   - Memory stays bounded by the number of layers plus one storage page or one fixed-size batch. The local backend alone may read and sort one directory in memory per listing level; nothing above the `Storage` trait may. It never grows with the number of objects, versions, items or directory entries under a prefix.
@@ -44,6 +47,8 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 ## Build and test
 
 Run recipes from the root. Python tests and notebook execution need an installed extension; build it with `make dev` and rebuild after Rust changes. Install the relevant package/test dependencies in your virtual environment too. S3 integration tests and notebooks require AWS credentials and the `test-liminal-ds` bucket; unit tests do not.
+
+Code that starts using a new S3 action must add it to the [S3 permissions](README.md#s3-permissions) table and to CI's IAM role `github-actions-integration-tests` (inline policy `s3-test-liminal-ds`). CI's role lists actions explicitly, so a missing one fails only in CI; gremlins never run S3 tests.
 
 | Target | Runs |
 | --- | --- |

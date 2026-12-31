@@ -15,8 +15,17 @@ feature-gated free functions.
 
 ## Durability and listings
 
-- Write to a unique temporary file beneath `{root}/.tmp/`, fsync the file, then
-  atomically rename it to the final key path.
+- `put` and `compose` share one atomic-write implementation: write to a unique
+  temporary file beneath `{root}/.tmp/`, fsync the file, then atomically rename
+  it to the final key path. Failed or cancelled writes clean up staging files.
+  `compose` consumes source objects as a stream in supplied order, copying one
+  file at a time with bounded memory; it never collects sources or their bytes.
+  Failures before rename leave the destination unchanged, and an empty source
+  stream uses `put` to write an empty file.
+- `get_range` seeks and reads exactly the half-open byte range, rejecting short
+  reads, with the same key validation, exact-case checks and missing-key errors
+  as `get`. Empty ranges return empty bytes without I/O.
+  `tag_disposable` does nothing locally and returns success.
 - Before reporting success, fsync the temporary directory and the destination
   directory and every ancestor through `/`, including the store root and its
   parents. Syncing only directories created by this call is insufficient:
@@ -36,6 +45,10 @@ feature-gated free functions.
   cloud storage. Keep no index, database or other derived state.
 - Delimited prefixes exist only while a regular file lies beneath them; on macOS,
   reads and listings require exact-case paths, and writes reject directory case conflicts.
+- Recursive `list` returns `StorageObject` values with file byte sizes and
+  honors an exclusive `start_after` bound. Prune subdirectories wholly before
+  the bound, but still descend when the bound starts with the directory's
+  slash-terminated prefix. Never traverse skipped subtrees just to filter them.
 - Listings use string-prefix matching and bytewise lexicographic ordering.
   Compare directories with their trailing `/`, not their bare names: `a-`
   sorts before `a/`, which sorts before `a0`. Recursive traversal and delimited

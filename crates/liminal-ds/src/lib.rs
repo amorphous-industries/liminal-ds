@@ -5,6 +5,7 @@ pub mod layer;
 pub mod metadata;
 pub mod object_key;
 pub mod store;
+pub mod stream;
 pub mod timestamp;
 pub mod uri;
 pub mod version;
@@ -13,7 +14,11 @@ pub use error::LiminalDsError;
 pub use layer::{Layer, Location};
 pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 pub use object_key::{ListEntry, PrefixEntry};
-pub use store::{get_lineage, BatchDeleteSpec, DeleteOutcome, LineageNode, LiminalDS};
+pub use store::{
+    get_lineage, BatchDeleteSpec, DeleteOutcome, LineageNode, LiminalDS,
+    StagedStream, StagedStreamState, StreamStatus, UncommittedStream,
+};
+pub use stream::{FollowEvent, StreamFollower, StreamReader, StreamWriter};
 pub use timestamp::LdsTimestamp;
 pub use version::LdsVersion;
 pub use uri::LdsUri;

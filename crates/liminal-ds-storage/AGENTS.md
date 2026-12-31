@@ -6,13 +6,19 @@ repository-wide concepts and workflow.
 
 ## API and boundaries
 
-`src/lib.rs` defines `Storage`, `StorageEntry` and `StorageError`.
-`Storage: Send + Sync` provides four async/streaming operations on keys and
+`src/lib.rs` defines `Storage`, `StorageObject`, `StorageEntry` and `StorageError`.
+`Storage: Send + Sync` provides async/streaming operations on keys and
 prefixes relative to a backend root:
 
 - `put`: write bytes, replacing any existing value at the key.
 - `get`: read bytes; return `StorageError::NotFound` for a missing key.
-- `list`: stream every key starting with the prefix, across all pages.
+- `get_range`: read an exact half-open byte range; empty ranges do no I/O,
+  and ranges ending beyond the object fail rather than returning short data.
+- `compose`: atomically and durably concatenate sources in stream order, without
+  collecting them; missing sources fail with `NotFound`, and no sources writes empty bytes.
+- `tag_disposable`: mark an existing object for operator cleanup; may be a no-op.
+- `list`: stream `StorageObject` keys and byte sizes under the prefix, across all
+  pages, strictly bytewise after `start_after` when supplied.
 - `list_delimited`: stream keys and common prefixes using `/` as the delimiter;
   common prefixes end in `/`.
 

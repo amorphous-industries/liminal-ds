@@ -5,6 +5,11 @@ use uuid::Uuid;
 
 use crate::{error::LiminalDsError, timestamp::LdsTimestamp};
 
+/// Whether a tail is exactly 32 lowercase ASCII hexadecimal bytes.
+pub(crate) fn is_valid_tail(tail: &str) -> bool {
+    tail.len() == 32 && tail.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A full, canonical LDS version: `{timestamp}.{tail}`.
 ///
 /// Example: `LDS20260307.191028.123456Z.0123456789abcdef0123456789abcdef`.
@@ -56,10 +61,7 @@ impl FromStr for LdsVersion {
         }
         let timestamp = LdsTimestamp::parse(&value[..26]).map_err(|reason| err(&reason))?;
         let tail = &value[27..];
-        if !tail
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !is_valid_tail(tail) {
             return Err(err(
                 "tail must contain exactly 32 lowercase hexadecimal digits",
             ));

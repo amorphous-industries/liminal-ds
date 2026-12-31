@@ -2,8 +2,57 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::object_key::{data_key, metadata_key};
 use liminal_ds::{ContentType, LiminalDS, Location};
-use liminal_ds_deleter::{hard_delete, HardDeleteStatus};
+use liminal_ds_deleter::{hard_delete, purge_staging, HardDeleteStatus, StagingStatus};
 use uuid::Uuid;
+
+#[tokio::test]
+#[ignore = "requires AWS credentials and the test-liminal-ds S3 bucket"]
+async fn purge_staging_removes_only_committed_stream_staging() {
+    let root = format!("s3://test-liminal-ds/{}", Uuid::new_v4());
+    let store = LiminalDS::new(vec![root]).await.unwrap();
+    let mut streams = Vec::new();
+    for name in ["open", "committed"] {
+        let (mut writer, _reader) = store.create_stream(
+            name,
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        ).await.unwrap();
+        writer.append(b"first");
+        writer.sync().await.unwrap();
+        writer.append(b"second");
+        writer.sync().await.unwrap();
+        streams.push(writer);
+    }
+    let committed = streams.pop().unwrap();
+    let open = streams.pop().unwrap();
+    let committed_version = *committed.version();
+    let open_version = *open.version();
+    let open_uri = open.uri().to_string();
+    committed.commit().await.unwrap();
+    let mut outcomes = purge_staging(&store, false).await.unwrap();
+    let mut count = 0;
+    while let Some(outcome) = outcomes.try_next().await.unwrap() {
+        count += 1;
+        if outcome.version == Some(open_version) {
+            assert!(matches!(outcome.result, StagingStatus::Kept));
+        } else {
+            assert_eq!(outcome.version, Some(committed_version));
+            let StagingStatus::Removed { keys_deleted, failed_keys, failed_key_count } = outcome.result else {
+                panic!("expected removed staging");
+            };
+            assert_eq!(keys_deleted, 3);
+            assert!(failed_keys.is_empty());
+            assert_eq!(failed_key_count, 0);
+        }
+    }
+    assert_eq!(count, 2);
+    let mut remaining = store.staged_streams(0);
+    assert_eq!(remaining.try_next().await.unwrap().unwrap().version, Some(open_version));
+    assert!(remaining.try_next().await.unwrap().is_none());
+    let chunks: Vec<_> = store.read_range(&open_uri, 0..11).try_collect().await.unwrap();
+    assert_eq!(chunks.concat(), b"firstsecond");
+    assert_eq!(store.get("committed", None).await.unwrap().0.as_ref(), b"firstsecond");
+}
 
 #[tokio::test]
 #[ignore = "requires AWS credentials and the test-liminal-ds S3 bucket"]
@@ -92,12 +141,13 @@ async fn hard_delete_removes_all_versions_and_markers() {
         let HardDeleteStatus::Planned { key_count } = outcome.result else {
             panic!("expected a planned version");
         };
-        assert_eq!(key_count, 4);
+        assert_eq!(key_count, 5);
         planned += 1;
         planned_keys += key_count;
     }
     assert_eq!(planned, 3);
-    assert_eq!(planned_keys, snapshot.len() + 2);
+    // Three absent start events and two markers for the live versions.
+    assert_eq!(planned_keys, snapshot.len() + 5);
     let after_dry: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
     assert_eq!(before, after_dry);
     assert_eq!(snapshot_keys().await, snapshot);

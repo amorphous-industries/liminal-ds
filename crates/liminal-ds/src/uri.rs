@@ -191,6 +191,11 @@ impl LdsUri {
     /// resolved prefix lengths is equivalent to comparing layer prefix
     /// lengths.
     pub fn resolve_best(&self, layers: &[Layer]) -> Option<(usize, String)> {
+        self.resolve_best_layer(layers).map(|(_, prefix_len, name)| (prefix_len, name))
+    }
+
+    /// Longest-root resolution, retaining the owning layer index.
+    pub(crate) fn resolve_best_layer(&self, layers: &[Layer]) -> Option<(usize, usize, String)> {
         if !self.is_absolute() {
             return None;
         }
@@ -206,13 +211,13 @@ impl LdsUri {
             };
             &unresolved
         };
-        let mut best: Option<(usize, String)> = None;
-        for layer in layers {
+        let mut best: Option<(usize, usize, String)> = None;
+        for (index, layer) in layers.iter().enumerate() {
             let resolved = uri.clone().resolve(layer);
             if let Some(prefix) = &resolved.prefix {
                 let prefix_len = prefix.len();
-                if best.as_ref().map_or(true, |(best_len, _)| prefix_len > *best_len) {
-                    best = Some((prefix_len, resolved.name));
+                if best.as_ref().map_or(true, |(_, best_len, _)| prefix_len > *best_len) {
+                    best = Some((index, prefix_len, resolved.name));
                 }
             }
         }

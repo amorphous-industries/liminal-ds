@@ -9,6 +9,8 @@ LiminalDS is a distributed, append-only data store built on top of S3 or local f
   - [`objects/` prefix](#objects-prefix)
   - [`metadata/` prefix](#metadata-prefix)
   - [`data/` prefix](#data-prefix)
+  - [`events/` prefix](#events-prefix)
+  - [`staging/` prefix](#staging-prefix)
 
 - [LDS URIs](#lds-uris)
 - [LDS Timestamp Format](#lds-timestamp-format)
@@ -19,25 +21,27 @@ LiminalDS is a distributed, append-only data store built on top of S3 or local f
   - [Python](#python)
   - [Method Reference](#method-reference)
   - [Hard Deletion (`liminal-ds-deleter`)](#hard-deletion-liminal-ds-deleter)
+- [Operating a Root](#operating-a-root)
+  - [S3 permissions](#s3-permissions)
 - [Development](#development)
 
 ---
 
 ## Concepts
 
-A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an absolute local filesystem location such as `file:///abs/path`. All keys written by the store are relative to this root. Both backends use the same `data/`, `metadata/`, and `objects/` layout; local keys map to files beneath the root.
+A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an absolute local filesystem location such as `file:///abs/path`. All keys written by the store are relative to this root. Both backends use the same `data/`, `metadata/`, `objects/`, `events/` and `staging/` layout; local keys map to files beneath the root.
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
 Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
-Every write to the store creates three objects (files on the local backend) in order:
+Every published version has three objects (files on the local backend), written in order:
 
 1. **Data blob** — the raw payload, at `data/{tail}`.
 2. **Metadata blob** — the JSON metadata document, at `metadata/{tail}`.
 3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}`.
 
-If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
+If a failure occurs before the object index key is written, the version is invisible to ordinary reads and listings. Explicit stream readers can read durable staging before publication. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
 
 ---
 
@@ -47,7 +51,7 @@ All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/` o
 
 ### `objects/` prefix
 
-The `objects/` prefix is the **index** of the store. Every committed item version and every deletion marker is represented here. It is the sole source of truth for listing, reading, and deletion.
+The `objects/` prefix is the **index** of the store. Every committed item version and every deletion marker is represented here. It is the source of truth for publication and logical deletion; ordinary reads and listings use it, while explicit stream APIs can also read unpublished staging.
 
 | Key pattern | Description |
 |---|---|
@@ -100,6 +104,33 @@ The version tail's random distribution keeps `data/` and `metadata/` keys evenly
 ```
 data/550e8400e29b41d4a716446655440000
 ```
+
+### `events/` prefix
+
+`events/` holds persistent facts about versions, keyed by name and version, with
+one event type per prefix (`stream` is the first).
+
+| Key pattern | Description |
+|---|---|
+| `events/stream/{name}.{version}` | Stream start event containing `content_type` and `user_metadata`. Written once at creation; retained after commit and logical deletion. |
+
+Events are not ordinary index entries. Only the deleter physically removes
+start events, through hard deletion or explicit abandonment of an unpublished
+stream.
+
+### `staging/` prefix
+
+Staging is scratch space outside the store, not published data. LDS never deletes
+it; cleanup belongs to operators and `liminal-ds-deleter`.
+
+| Key pattern | Description |
+|---|---|
+| `staging/{tail}/{end:020}` | Nonempty raw segment keyed by its exclusive end offset, zero-padded to 20 decimal digits. |
+| `staging/{tail}.head` | JSON name, full version and length hint, initially zero; updated by sync. The hint is verified against segment listings, not trusted as authority. |
+
+Commit composes the segments into `data/{tail}`, then writes metadata and the
+index. It best-effort tags segments and the head for cleanup after publication.
+See [Operating a Root](#operating-a-root).
 
 ---
 
@@ -330,6 +361,45 @@ listings may skip versions already deleted by this batch. Overlapping listings
 therefore have no fixed outcome count.
 `version` is absent only for invalid names or source-listing failures.
 
+#### Append streams (Rust only)
+
+A stream has one writer on one root. Appends stay in memory until `sync`;
+`commit` publishes an ordinary version. The absolute, versioned URI lets another
+consumer follow durable bytes before or after commit.
+
+```rust
+use liminal_ds::{ContentType, FollowEvent};
+use futures_util::TryStreamExt;
+
+let (mut writer, _reader) = store.create_stream(
+    "logs/run",
+    ContentType::Binary { mime_type: "application/octet-stream".into() },
+    serde_json::json!({}),
+).await?;
+let uri = writer.uri().to_string();
+let mut follower = store.follow_stream(&uri, 0)?;
+
+writer.append(b"hello\n");
+writer.sync().await?;
+if let FollowEvent::Bytes(bytes) = follower.next().await? {
+    println!("{} durable bytes", bytes.len());
+}
+let metadata = writer.commit().await?;
+
+let mut chunks = store.read_range(&uri, 0..5);
+while let Some(bytes) = chunks.try_next().await? {
+    println!("{:?}", bytes);
+}
+```
+
+`Pending` means no new bytes yet, not EOF; callers choose when to poll again.
+`Committed(metadata)` means all bytes from the requested offset were read;
+`Deleted` reports logical deletion. Both terminal events repeat. Once commit is
+observed, following uses composed data and no longer needs staging. The paired
+`StreamReader` uses writer notifications (`changed().await`) instead of polling
+the index. Empty syncs do no I/O; failed or cancelled syncs retry the same segment.
+Dropping a writer leaves its stream unpublished, with no reopen/resume API.
+
 ### Python
 
 The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin](https://www.maturin.rs/) and exposes an `asyncio`-compatible async API.
@@ -466,7 +536,35 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
 | | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
+| **Streams (Rust only)** | `create_stream` | Create an unpublished stream on the write layer; returns writer and in-program reader |
+| | `follow_stream` | Follow durable bytes from an offset using an absolute, versioned URI |
+| | `durable_length` | Read durable byte length before or after commit on the URI's root |
+| | `read_range` | Stream raw bytes in a half-open range, clipped to durable bytes; absolute, versioned URI required |
+| | `stream_status` | Read `Uncommitted`, `Committed` or `Deleted` status on the URI's root |
+| | `list_uncommitted_streams` | Stream unpublished versions across layers, including active writers; length unavailable if its check detects missing/malformed staging; numeric length does not guarantee earlier segments are readable |
+| | `staged_streams` | Classify one layer's staging as uncommitted, committed (including deleted) or orphaned |
+| | `staging_keys` | Stream the head and segment keys for one tail on one layer |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
+
+`StreamWriter` exposes `uri`, `version`, `append`, `sync` and `commit`.
+`StreamReader` exposes `next` and `changed`; `StreamFollower` exposes `next`.
+
+### CLI streams
+
+- `lds ls --uncommitted [PREFIX]` streams unpublished versions, including active
+  writers. It cannot be combined with `-l`, `-a`, `-R` or `--limit`.
+- `lds cat URI` prints an unpublished stream's durable bytes when the URI is
+  absolute and versioned and `--version` is absent.
+- `lds cat --range START..END URI` prints raw bytes in `[START, END)`, clipped
+  to durable length, before or after commit. It requires an absolute, versioned
+  URI and cannot be combined with `--version`.
+
+Stream output is raw, flushed chunk by chunk, without decoding, JSON wrapping or
+added newlines. Other `cat` targets keep their content-type rendering.
+Uncommitted discovery emits one record at a time (JSONL with `--json`). If the
+length check detects missing or malformed staging, length is unavailable (`-`
+in text, `null` in JSONL); other errors propagate. A numeric length does not
+guarantee that all earlier segments are readable.
 
 ### CLI deletion
 
@@ -504,13 +602,75 @@ lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It runs in two streaming phases:
 
 1. Logically delete every live version under the prefix through `batch_delete`, with 64 marker writes in flight. This phase finishes before any physical removal begins.
-2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then removing marker, metadata and data keys only for versions whose index removal succeeded.
+2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then start events, then marker, metadata and data keys. Each step proceeds only for versions whose preceding removal succeeded; retaining the marker until the event is gone prevents partial deletion from exposing staging as uncommitted.
 
-Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
+Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `events/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
 
 After up-front validation, the API returns a stream of `Result<HardDeleteOutcome, HardDeleteError>`. Each outcome identifies a name and version and reports removal (deleted and failed keys for that version), a dry-run plan, a live-version skip, or a marker-write failure. A terminal listing or request failure is yielded as an error and ends the stream. The CLI prints outcomes as they arrive: one text line per version, or one JSON object per line with `--json`. Failures and skips go to stderr in text mode; both modes finish with totals on stderr for removed, planned, skipped and failed versions and deleted and failed keys.
 
 ---
+
+#### Staging cleanup
+
+The deleter also provides `purge_staging(store, dry_run)` and
+`abandon_stream(store, uri, dry_run)`, both requiring a single-layer store:
+
+```bash
+lds --store file:///abs/path purge-staging --dry-run
+lds --store file:///abs/path purge-staging
+lds --store file:///abs/path abandon 'lds://file:/abs/path/logs/run?version=LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000' --dry-run
+```
+
+`purge-staging` removes only committed and orphaned staging, including anything
+missed by disposal tagging; it never removes publication keys or start events.
+It keeps uncommitted staging. `abandon URI [--dry-run]` explicitly removes an
+uncommitted stream's start event first, then staging. The URI must be absolute
+and versioned, and **the caller must know the writer is gone**. Neither command
+coordinates with writers. An interrupted abandonment leaves orphaned staging
+that a later purge can remove. Cleanup streams per-tail outcomes (JSONL with
+`--json`) and reports totals and bounded failure samples.
+
+## Operating a Root
+
+- **S3:** configure an expiration lifecycle rule on `{root}/staging/`, filtered
+  by the object tag `lds-staging=committed`. Commit sets this tag best-effort;
+  `lds purge-staging` covers missed tags and orphaned staging. Do not expire all
+  staging indiscriminately: uncommitted streams may still have active writers.
+  Also configure an `AbortIncompleteMultipartUpload` lifecycle rule for the
+  root's uploads. On error, composition makes a best-effort abort if it has an
+  upload ID; failed aborts, cancellation or crashes can leave incomplete uploads
+  for this rule to clean up. Choose retention/abort ages for your workload.
+- **Local:** disposal tagging is a no-op. Run
+  `lds --store file:///abs/path purge-staging` periodically (preview with
+  `--dry-run`).
+
+These operations do not collect orphaned `data/` or `metadata/` from failed
+publication. Uncommitted staging remains until explicitly abandoned;
+a follower cannot distinguish a slow writer from a dead one.
+
+### S3 permissions
+
+Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
+(`arn:aws:s3:::{bucket}/{root}/*`) for the operations a principal performs:
+
+| Operation | S3 actions |
+|---|---|
+| Reads: `get`, `list`, history, `read_range`, following | `s3:ListBucket`, `s3:GetObject` |
+| Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
+| Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
+| Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |
+
+Two of these fail silently, because commit treats them as best-effort:
+
+- Without `s3:PutObjectTagging`, commits succeed but staging is never tagged,
+  so the lifecycle rule never expires it. It accumulates until
+  `lds purge-staging` runs; the only signal is a logged warning.
+- Without `s3:AbortMultipartUpload`, a failed commit leaves its upload parts
+  for the `AbortIncompleteMultipartUpload` rule.
+
+Configuring the lifecycle rules themselves (`s3:PutLifecycleConfiguration`)
+is a bucket-administration task, not something LDS does. The S3 integration
+tests also need `s3:GetObjectTagging` to verify tags.
 
 ## Development
 

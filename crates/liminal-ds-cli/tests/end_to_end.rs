@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use liminal_ds::feather;
+use liminal_ds::{feather, ContentType, LiminalDS};
 use serde_json::{json, Value};
 
 struct TempDir(PathBuf);
@@ -21,34 +21,156 @@ fn json_lines(output: &str) -> serde_json::Result<Vec<Value>> {
 }
 
 #[test]
-fn rm_requires_an_explicit_target() {
+fn rejects_invalid_command_arguments() {
     let version = "LDS20260307.191028.123456Z.00000000000000000000000000000001";
     let rejected = [
-        vec![],
-        vec!["item"],
-        vec!["--version", version],
-        vec!["--all-versions"],
-        vec!["item", "--all-versions", "--concurrency", "1"],
-        vec!["-R"],
-        vec!["item", "--version", version, "--all-versions"],
-        vec!["item", "--version", version, "-R"],
-        vec!["item", "--all-versions", "-R"],
-        vec!["item", "--version", version, "--hard"],
-        vec!["item", "--all-versions", "--hard"],
-        vec!["item", "-R", "--dry-run"],
+        vec!["rm"],
+        vec!["rm", "item"],
+        vec!["rm", "--version", version],
+        vec!["rm", "--all-versions"],
+        vec!["rm", "item", "--all-versions", "--concurrency", "1"],
+        vec!["rm", "-R"],
+        vec!["rm", "item", "--version", version, "--all-versions"],
+        vec!["rm", "item", "--version", version, "-R"],
+        vec!["rm", "item", "--all-versions", "-R"],
+        vec!["rm", "item", "--version", version, "--hard"],
+        vec!["rm", "item", "--all-versions", "--hard"],
+        vec!["rm", "item", "-R", "--dry-run"],
+        vec!["ls", "--uncommitted", "-R"],
+        vec!["cat", "item", "--range", "2..7"],
     ];
     for args in rejected {
         let result = Command::new(env!("CARGO_BIN_EXE_lds"))
-            .arg("rm")
             .args(&args)
             .output()
             .expect("run the built lds binary");
-        assert_eq!(result.status.code(), Some(2), "rm {args:?}: {result:?}");
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
         let error = String::from_utf8(result.stderr).expect("text error is UTF-8");
-        for form in ["NAME --version V", "NAME --all-versions", "-R PREFIX"] {
-            assert!(error.contains(form), "rm {args:?}: {error}");
+        assert!(!error.is_empty(), "{args:?}: expected a diagnostic");
+        if args[0] == "rm" {
+            for form in ["NAME --version V", "NAME --all-versions", "-R PREFIX"] {
+                assert!(error.contains(form), "{args:?}: {error}");
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn local_stream_commands() -> Result<(), Box<dyn std::error::Error>> {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let files = TempDir(
+        std::env::temp_dir().join(format!("lds-stream-cli-{}-{unique}", std::process::id())),
+    );
+    std::fs::create_dir(&files.0)?;
+    let path = files.0.canonicalize()?;
+    let root = format!("file://{}", path.display());
+    let store = LiminalDS::new(vec![root.clone()]).await?;
+    let binary_type = || ContentType::Binary {
+        mime_type: "application/octet-stream".into(),
+    };
+    let open_name = "team's/log";
+    let (mut open, _open_reader) = store
+        .create_stream(open_name, binary_type(), json!({"owner": "cli"}))
+        .await?;
+    open.append(b"ab\0de");
+    open.sync().await?;
+    open.append(b"f\xffhij");
+    open.sync().await?;
+    let open_uri = open.uri().to_string();
+    let open_version = *open.version();
+    let (mut committed, _committed_reader) = store
+        .create_stream("streams/committed", binary_type(), json!({}))
+        .await?;
+    committed.append(b"ab\0de");
+    committed.sync().await?;
+    committed.append(b"f\xffhij");
+    committed.sync().await?;
+    let committed_uri = committed.uri().to_string();
+    let committed_version = *committed.version();
+    committed.commit().await?;
+
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_lds"))
+            .args(["--store", root.as_str()])
+            .args(args)
+            .output()
+            .expect("run the built lds binary");
+        assert!(
+            result.status.success(),
+            "lds {args:?} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    };
+    let listing = run(&["--json", "ls", "--uncommitted"]);
+    assert!(listing.stderr.is_empty());
+    let entries = json_lines(std::str::from_utf8(&listing.stdout)?)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], open_name);
+    assert_eq!(entries[0]["version"], open_version.to_string());
+    assert_eq!(entries[0]["uri"], open_uri);
+    assert_eq!(entries[0]["durable_length"], 10);
+    assert_eq!(entries[0]["content_type"], json!({"type": "binary", "mime_type": "application/octet-stream"}));
+    assert_eq!(entries[0]["user_metadata"], json!({"owner": "cli"}));
+    let listing = run(&["ls", "--uncommitted"]);
+    assert!(listing.stderr.is_empty());
+    let text = std::str::from_utf8(&listing.stdout)?;
+    assert_eq!(text, format!("{open_uri} 10\n"));
+
+    let content = run(&["cat", &open_uri]);
+    assert_eq!(content.stdout, b"ab\0def\xffhij");
+    assert!(content.stderr.is_empty());
+    for uri in [&open_uri, &committed_uri] {
+        let range = run(&["cat", uri, "--range", "2..7"]);
+        assert_eq!(range.stdout, b"\0def\xff");
+        assert!(range.stderr.is_empty());
+    }
+
+    let preview = run(&["--json", "purge-staging", "--dry-run"]);
+    let outcomes = json_lines(std::str::from_utf8(&preview.stdout)?)?;
+    assert_eq!(outcomes.len(), 2);
+    let kept = outcomes.iter().find(|entry| entry["version"] == open_version.to_string())
+        .expect("open stream outcome");
+    assert_eq!(kept["status"], "kept");
+    let planned = outcomes.iter().find(|entry| entry["version"] == committed_version.to_string())
+        .expect("committed stream outcome");
+    assert_eq!(planned["status"], "planned");
+    let planned_keys = planned["key_count"].as_u64().expect("planned key count");
+    assert!(planned_keys > 0);
+    assert_eq!(
+        std::str::from_utf8(&preview.stderr)?,
+        "kept: 1; planned: 1; removed: 0; keys deleted: 0; keys failed: 0\n"
+    );
+
+    let purged = run(&["purge-staging"]);
+    let text = std::str::from_utf8(&purged.stdout)?;
+    assert!(text.contains(&format!("kept: {open_uri}\n")));
+    assert!(text.contains(&format!("removed: {committed_uri}; keys deleted: {planned_keys}; keys failed: 0\n")));
+    assert_eq!(
+        std::str::from_utf8(&purged.stderr)?,
+        format!("kept: 1; planned: 0; removed: 1; keys deleted: {planned_keys}; keys failed: 0\n")
+    );
+    assert_eq!(run(&["cat", &open_uri]).stdout, b"ab\0def\xffhij");
+
+    drop(open);
+    let abandoned = run(&["--json", "abandon", &open_uri]);
+    let outcome: Value = serde_json::from_slice(&abandoned.stdout)?;
+    assert_eq!(outcome["name"], open_name);
+    assert_eq!(outcome["version"], open_version.to_string());
+    assert_eq!(outcome["status"], "removed");
+    let abandoned_keys = outcome["keys_deleted"].as_u64().expect("abandon deleted key count");
+    assert!(abandoned_keys > 0);
+    assert_eq!(outcome["failed_keys"], json!([]));
+    assert_eq!(
+        std::str::from_utf8(&abandoned.stderr)?,
+        format!("kept: 0; planned: 0; removed: 1; keys deleted: {abandoned_keys}; keys failed: 0\n")
+    );
+    for args in [vec!["--json", "ls", "--uncommitted"], vec!["ls", "--uncommitted"]] {
+        let listing = run(&args);
+        assert!(listing.stdout.is_empty());
+        assert!(listing.stderr.is_empty());
+    }
+    Ok(())
 }
 
 /// Requires AWS credentials with read/write access to test-liminal-ds.
@@ -284,7 +406,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(outcome["name"], version["name"]);
         assert_eq!(outcome["version"], version["version"]);
         assert_eq!(outcome["status"], "planned");
-        assert_eq!(outcome["key_count"], 4);
+        assert_eq!(outcome["key_count"], 5);
     }
     assert_eq!(stderr, "removed: 0; planned: 4; skipped: 0; failed: 0; keys deleted: 0; keys failed: 0\n");
     let after = json_lines(&run(&listing_args))?;
@@ -303,10 +425,10 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(outcome["name"], version["name"]);
         assert_eq!(outcome["version"], version["version"]);
         assert_eq!(outcome["status"], "removed");
-        assert_eq!(outcome["keys_deleted"].as_array().unwrap().len(), 4);
+        assert_eq!(outcome["keys_deleted"].as_array().unwrap().len(), 5);
         assert_eq!(outcome["failed_keys"], json!([]));
     }
-    assert_eq!(stderr, "removed: 4; planned: 0; skipped: 0; failed: 0; keys deleted: 16; keys failed: 0\n");
+    assert_eq!(stderr, "removed: 4; planned: 0; skipped: 0; failed: 0; keys deleted: 20; keys failed: 0\n");
     let empty_listing = run(&listing_args);
     assert_eq!(empty_listing, "");
     Ok(())

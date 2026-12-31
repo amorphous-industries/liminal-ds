@@ -16,6 +16,9 @@ Do not add AWS SDK types to the storage trait or core public API.
 - Map root-relative keys and listing prefixes to bucket keys by prepending the
   root prefix with one trailing `/` (or nothing for a bucket root). Strip that
   prefix from returned keys and common prefixes.
+- `list` returns root-relative `StorageObject` keys and byte sizes, and applies
+  the exclusive root-relative `start_after` only to the first page. Later pages
+  use continuation tokens alone.
 - Follow every `ListObjectsV2` continuation token. A truncated response without
   a next token is an error, not the end of a successful listing.
 - Prefetch the next page while consumers process the current page. Dropping a
@@ -26,6 +29,24 @@ Do not add AWS SDK types to the storage trait or core public API.
   and common prefixes in byte order, retaining trailing `/` on prefixes.
 - Map missing objects to `StorageError::NotFound`; propagate other SDK and body
   collection failures as storage errors.
+
+## Range reads, composition and disposable objects
+
+- `get_range` uses half-open byte ranges and rejects short or inexact responses.
+  Empty ranges return empty bytes without I/O.
+- `compose` consumes sources in stream order, never collecting them. It buffers
+  at most one 5 MiB upload part (plus one bounded range response), copies aligned
+  source ranges directly in parts from 5 MiB through 5 GiB, and allows only the
+  final buffered multipart part below 5 MiB. Totals below 5 MiB, including zero,
+  use ordinary PUT. At most 10,000 part descriptors are retained.
+- Percent-encode copy-source bucket/key paths; literal `%`, spaces, Unicode,
+  `?` and `#` must not change the source key. Map missing sources to NotFound,
+  including copy failures. Abort an active multipart upload on every returned
+  error, including source-stream and completion errors, retaining the original
+  error if abort also fails.
+- `tag_disposable` replaces the object's tag set with the single tag
+  `lds-staging=committed`; a missing object is NotFound. Tagging is not deletion.
+  Physical deletion remains feature-gated and outside the storage trait.
 
 The core store selects backends per layer and owns LDS semantics and commit
 ordering. Environment AWS configuration is loaded only when S3 layers exist;
@@ -50,5 +71,6 @@ request-level error as `StorageError::Other`.
 
 Unit tests are inline `#[cfg(test)]` modules and check root-prefix mapping
 without S3 access. Run `cargo test -p liminal-ds-s3-backend --lib` or
-`make rust-test` from the root. End-to-end S3 tests remain in the core crate;
-see its [test instructions](../liminal-ds/AGENTS.md#tests) for prerequisites.
+`make rust-test` from the root. Ignored direct-storage and end-to-end S3 tests live in
+`liminal-ds-s3-integration`; see the core
+[test instructions](../liminal-ds/AGENTS.md#tests) for prerequisites.

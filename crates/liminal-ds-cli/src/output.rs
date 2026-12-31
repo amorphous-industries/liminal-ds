@@ -8,8 +8,12 @@ use arrow::util::display::array_value_to_string;
 use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt};
 use icu_properties::{props::GeneralCategory, CodePointMapData};
-use liminal_ds::{ContentType, DeleteOutcome, ListEntry, SystemMetadata};
-use liminal_ds_deleter::{HardDeleteError, HardDeleteOutcome, HardDeleteStatus};
+use liminal_ds::{
+    ContentType, DeleteOutcome, ListEntry, SystemMetadata, UncommittedStream,
+};
+use liminal_ds_deleter::{
+    HardDeleteError, HardDeleteOutcome, HardDeleteStatus, StagingOutcome, StagingStatus,
+};
 use serde_json::{json, Map, Value};
 
 fn content_type(content: &ContentType) -> Value {
@@ -503,6 +507,130 @@ pub async fn hard_delete(
         return Err(error.into());
     }
     Ok(())
+}
+
+fn stream_item_text(value: &str) -> String {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let mut text = String::new();
+    for ch in value.chars() {
+        // Format controls such as U+202E could visually disguise the item.
+        if matches!(
+            categories.get(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) {
+            text.extend(ch.escape_debug());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+/// Render one discovered stream without buffering the discovery listing.
+pub fn uncommitted_stream(stream: &UncommittedStream, json: bool) -> io::Result<()> {
+    if json {
+        let mut record = json!({
+            "name": stream.name,
+            "version": stream.version.to_string(),
+            "uri": stream.uri.to_string(),
+            "durable_length": stream.durable_length,
+            "content_type": content_type(&stream.content_type),
+            "user_metadata": stream.user_metadata,
+        });
+        record["user_metadata"].sort_all_objects();
+        line(&json_text(&record, false, 0))
+    } else {
+        let length = stream.durable_length.map_or_else(|| "-".into(), |n| n.to_string());
+        line(&format!("{} {length}", stream_item_text(&stream.uri.to_string())))
+    }
+}
+
+fn staging_record(outcome: &StagingOutcome, uri: Option<&str>, status: &str) -> Value {
+    let mut record = json!({
+        "tail": outcome.tail,
+        "name": outcome.name,
+        "version": outcome.version.as_ref().map(ToString::to_string),
+        "uri": uri,
+        "status": status,
+    });
+    match &outcome.result {
+        StagingStatus::Kept => {},
+        StagingStatus::Planned { key_count } => {
+            record["key_count"] = json!(key_count);
+        }
+        StagingStatus::Removed { keys_deleted, failed_keys, failed_key_count } => {
+            record["keys_deleted"] = json!(keys_deleted);
+            record["failed_keys"] = json!(failed_keys);
+            record["failed_key_count"] = json!(failed_key_count);
+        }
+    }
+    record
+}
+
+/// Render cleanup outcomes with bounded counters, including totals on terminal errors.
+pub async fn staging(
+    outcomes: impl Stream<Item = Result<(StagingOutcome, Option<String>), HardDeleteError>>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    futures_util::pin_mut!(outcomes);
+    let (mut kept, mut planned, mut removed) = (0u64, 0u64, 0u64);
+    let (mut keys_deleted, mut keys_failed) = (0u64, 0u64);
+    let mut failure = None;
+    while let Some(outcome) = outcomes.next().await {
+        let (outcome, uri) = match outcome {
+            Ok(pair) => pair,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
+        let item = stream_item_text(uri.as_deref().unwrap_or(&outcome.tail));
+        let (status, text, is_failure) = match &outcome.result {
+            StagingStatus::Kept => {
+                kept += 1;
+                ("kept", format!("kept: {item}\n"), false)
+            }
+            StagingStatus::Planned { key_count } => {
+                planned += 1;
+                ("planned", format!("planned: {item}; keys: {key_count}\n"), false)
+            }
+            StagingStatus::Removed { keys_deleted: deleted, failed_key_count, .. } => {
+                keys_deleted += *deleted as u64;
+                keys_failed += *failed_key_count as u64;
+                let is_failure = *failed_key_count != 0;
+                if !is_failure {
+                    removed += 1;
+                }
+                let status = if is_failure { "failed" } else { "removed" };
+                (status, format!("{status}: {item}; keys deleted: {deleted}; keys failed: {failed_key_count}\n"), is_failure)
+            }
+        };
+        if json {
+            line(&json_text(&staging_record(&outcome, uri.as_deref(), status), false, 0))?;
+        } else if is_failure {
+            emit_streams((String::new(), text))?;
+        } else {
+            emit_streams((text, String::new()))?;
+        }
+    }
+    writeln!(
+        io::stderr().lock(),
+        "kept: {kept}; planned: {planned}; removed: {removed}; keys deleted: {keys_deleted}; keys failed: {keys_failed}",
+    )?;
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Write a cat stream chunk exactly as received, without decoding or warnings.
+pub fn raw_chunk(bytes: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()
 }
 
 fn padded(value: &str, width: usize) -> String {
@@ -1077,6 +1205,8 @@ mod tests {
             ("hard delete stderr", hard_stderr, "".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),
+            ("stream item text", stream_item_text("a\u{202e}b\u{2028}c\nd"),
+                "a\\u{202e}b\\u{2028}c\\nd".into()),
             ("dict repr", python_repr(&json!({"value": "\u{2028}\u{200b}"})),
                 "{'value': '\\u2028\\u200b'}".into()),
             ("metadata JSON", json_text(&record, true, 0), json_expected.to_owned()),
