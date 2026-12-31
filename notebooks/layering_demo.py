@@ -213,9 +213,9 @@ print("✓ Both versions visible in version history")
 # %% [markdown]
 # ## 4. Deletion Markers Across Layers
 #
-# Deleting an item writes a **deletion marker** to the write layer (overlay).
-# The marker has a newer timestamp, so it wins over any live versions in the
-# base layer.
+# Deleting a specific version writes a **deletion marker** to the write layer
+# (overlay). For that version, the higher layer wins over the base layer.
+# Other live versions remain readable; here dataset has only one version.
 #
 # ```
 #  base layer:    dataset ── live (rows: 10000)
@@ -226,13 +226,13 @@ print("✓ Both versions visible in version history")
 
 # %%
 # "dataset" currently exists in the base layer
-dataset_data, _ = await layered_store.get_json("dataset")
+dataset_data, dataset_metadata = await layered_store.get_json("dataset")
 print(f"Before delete: {dataset_data}")
 assert dataset_data["rows"] == 10_000
 
 # %%
 # Delete via layered store — marker written to the overlay
-await layered_store.delete("dataset")
+await layered_store.delete("dataset", dataset_metadata["version"])
 
 # %%
 # get() now raises KeyError — the deletion marker wins

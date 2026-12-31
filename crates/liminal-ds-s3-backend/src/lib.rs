@@ -232,26 +232,49 @@ impl Storage for S3Storage {
     }
 }
 
-/// Physically delete root-relative keys, returning relative keys that failed.
+/// Create a remover for root-relative keys, returning relative keys that failed.
 ///
-/// Loads AWS configuration from the environment. All batches are drained before
-/// returning the first request-level error, if any.
+/// Create one callable per operation, then call it with each batch of owned keys.
+/// AWS configuration is loaded lazily on the first nonempty call and the storage
+/// is shared for the callable's lifetime. Empty calls do not initialize it.
+/// All request batches are drained before returning the first request-level error.
 #[cfg(feature = "hard-delete")]
-pub async fn delete_objects(
+pub fn delete_objects(
     bucket: &str,
     prefix: &str,
+) -> impl Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<String>, StorageError>> + Send + Sync + 'static {
+    let state = std::sync::Arc::new((
+        bucket.to_owned(),
+        prefix.to_owned(),
+        tokio::sync::OnceCell::<S3Storage>::new(),
+    ));
+    move |keys: Vec<String>| -> BoxFuture<'static, Result<Vec<String>, StorageError>> {
+        let state = std::sync::Arc::clone(&state);
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (bucket, prefix, storage) = &*state;
+            let storage = storage
+                .get_or_init(|| async {
+                    let mut stores = S3Storage::new(&[(bucket, prefix)]).await;
+                    stores.pop().expect("one S3 root")
+                })
+                .await;
+            delete_objects_with_storage(storage, &keys).await
+        })
+    }
+}
+
+#[cfg(feature = "hard-delete")]
+async fn delete_objects_with_storage(
+    storage: &S3Storage,
     keys: &[String],
 ) -> Result<Vec<String>, StorageError> {
     use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut stores = S3Storage::new(&[(bucket, prefix)]).await;
-    let storage = stores.pop().expect("one S3 root");
-    let mut requests = futures_util::stream::iter(keys.chunks(1000))
+    let mut requests = futures_util::stream::iter(keys.chunks(1000).map(<[String]>::to_vec))
         .map(|batch| {
-            let storage = &storage;
             async move {
                 let objects = batch
                     .iter()

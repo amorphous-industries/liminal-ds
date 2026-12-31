@@ -6,7 +6,8 @@ use crate::timestamp::LdsTimestamp;
 /// Validates that an item name is nonempty, contains neither `.LDS` (the
 /// separator between name and version in object keys) nor NUL, and has no
 /// empty, `.` or `..` slash-separated segments. Dots within segments and
-/// leading dots (e.g. `.hidden`) are otherwise allowed.
+/// leading dots (e.g. `.hidden`) are otherwise allowed. Names are limited to
+/// 187 UTF-8 bytes per segment and 512 UTF-8 bytes in total.
 pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
     let reason = if name.contains(".LDS") {
         "item names must not contain '.LDS'"
@@ -16,6 +17,10 @@ pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
         "item names must not contain empty, '.' or '..' slash-separated segments"
     } else if name.contains('\0') {
         "item names must not contain NUL characters"
+    } else if name.split('/').any(|segment| segment.len() > 187) {
+        "item name segments must not exceed 187 UTF-8 bytes"
+    } else if name.len() > 512 {
+        "item names must not exceed 512 UTF-8 bytes in total"
     } else {
         return Ok(());
     };
@@ -31,6 +36,11 @@ pub fn objects_prefix(name: &str) -> String {
     format!("objects/{name}.")
 }
 
+/// Returns the key prefix for listing one version across layers.
+pub(crate) fn version_prefix(name: &str, version: &LdsTimestamp) -> String {
+    format!("objects/{name}.{version}.")
+}
+
 /// Returns the S3 object key for a versioned item.
 /// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000`
 pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
@@ -39,11 +49,9 @@ pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
 
 /// Returns the S3 key for a deletion marker.
 ///
-/// Deletion markers conventionally use `Uuid::nil()` for the UUID segment
-/// since they don't represent a real item version — the UUID is only needed
-/// to maintain the expected key format.
+/// The UUID identifies the item version being deleted.
 ///
-/// e.g. `objects/my/item.LDS20260307.191028.123456Z.00000000000000000000000000000000.DELETED`
+/// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000.DELETED`
 pub fn deletion_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
     format!("objects/{name}.{version}.{}.DELETED", id.as_simple())
 }
@@ -241,6 +249,16 @@ mod tests {
             ("a.b.c", true),
             ("a..b", true),
             (".hidden/x", true),
+            (&"a".repeat(187), true),
+            (&"é".repeat(94), false),
+            (
+                &format!("{}/{}/{}", "a".repeat(187), "b".repeat(187), "c".repeat(136)),
+                true,
+            ),
+            (
+                &format!("{}/{}/{}", "a".repeat(187), "b".repeat(187), "c".repeat(137)),
+                false,
+            ),
         ];
         for (name, valid) in cases {
             match validate_item_name(name) {
@@ -266,7 +284,7 @@ mod tests {
     #[test]
     fn deletion_key_format() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("my/item", &ts, &id);
         assert_eq!(
             key,
@@ -305,7 +323,7 @@ mod tests {
     #[test]
     fn parse_deletion_key() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("my/item", &ts, &id);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse");
         match parsed {
@@ -382,7 +400,7 @@ mod tests {
     #[test]
     fn list_entry_from_deletion_key() {
         let ts = fixed_ts();
-        let id = Uuid::nil();
+        let id = fixed_uuid();
         let key = deletion_key("item", &ts, &id);
         let parsed = ParsedObjectKey::parse(&key).unwrap();
         let entry = ListEntry::from(parsed);

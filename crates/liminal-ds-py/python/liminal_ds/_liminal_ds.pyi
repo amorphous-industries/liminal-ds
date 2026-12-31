@@ -62,6 +62,13 @@ class ListEntryDict(TypedDict):
     id: str
     uri: str
 
+class DeleteOutcomeDict(TypedDict):
+    """Per-version deletion outcome; error is None on success."""
+
+    name: str
+    version: str | None
+    error: str | None
+
 class PrefixEntryDict(TypedDict):
     """Entry yielded by ``list(hierarchical=True)``.
 
@@ -222,6 +229,13 @@ class LiminalDS:
     ) -> MetadataDict:
         """Store *data* under *name* with automatic serialization. Returns a metadata dict.
 
+        ``user_metadata["parents"]`` may contain version-pinned URI strings.
+        Use relative, versioned same-store parents so lineage survives copying
+        the store to another root. Cross-store parents must be absolute and
+        versioned. The store preserves parents as written. Unversioned
+        parents are rejected. ``parents_from`` returns absolute metadata URIs
+        unchanged; callers must explicitly choose relative same-store references.
+
         *data* may be a bytes-like object (``bytes``, ``bytearray``,
         ``memoryview``) for any content type, or a native Python object
         that is auto-serialized based on *content_type*:
@@ -374,10 +388,11 @@ class LiminalDS:
         ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
         ``is_deleted``).
 
-        When *hierarchical* is ``True``, uses S3's ``Delimiter`` parameter
-        for server-side grouping.  Directory prefixes are yielded as
-        ``{"type": "directory", "name": "..."}`` dicts.  Leaf entries include
-        a ``"type": "leaf"`` field in addition to the standard fields.
+        When *hierarchical* is ``True``, uses delimiter-based grouping.
+        Directory prefixes are yielded as
+        ``{"type": "directory", "name": "..."}`` dicts, interleaved with
+        leaves in one byte-ordered stream. Leaf entries
+        include a ``"type": "leaf"`` field in addition to the standard fields.
 
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
@@ -421,45 +436,54 @@ class LiminalDS:
     async def delete(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: VersionArg,
     ) -> None:
-        """Write a deletion marker for *name*.
+        """Write a deletion marker for exactly one version of *name*.
 
-        *name* may be a bare item name, a relative URI, or an ``lds://`` URI
-        matching the store's write layer. Relative and ``lds://`` URIs may
-        include ``?version=...`` to target a specific version.
-
-        When *version* is provided, the marker targets that specific version
-        instead of the latest. If both *name* and *version* specify a
-        version, a ``ConflictingVersion`` error is raised — provide the
-        version in one place only.
+        *name* may be a bare name, a relative URI, or an ``lds://`` URI
+        matching the write layer. *version* is required and accepts an LDS
+        timestamp string or timezone-aware datetime. A URI containing
+        ``?version=...`` raises ``ValueError`` because it also specifies a
+        version alongside the required ``version`` argument.
         """
         ...
 
-    async def batch_delete(
+    async def delete_by_id(self, id: str) -> None:
+        """Logically delete one version by its hex UUID string.
+
+        Raises KeyError if its metadata is missing or the UUID is not the
+        winning entry for its version.
+        """
+        ...
+
+    def batch_delete(
         self,
-        names: list[str] = ...,
-        versions: list[tuple[str, str] | tuple[str, str, str | None]] = ...,
+        versions: list[tuple[str, str]] = ...,
         all_versions: list[str] = ...,
         prefixes: list[str] = ...,
         concurrency: int | None = None,
-    ) -> dict[str, list]:
+    ) -> AsyncIterator[DeleteOutcomeDict]:
         """Logically delete multiple items according to a spec.
 
-        - **names** — latest version of each is resolved and deleted.
-        - **versions** — each ``(name, version)`` or
-          ``(name, version, id)`` tuple is targeted directly. When *id*
-          (hex UUID string) is provided, the deletion marker is written
-          immediately without an S3 LIST call. Multiple versions of the
-          same item are supported.
+        - **versions** — each ``(name, version)`` pair is looked up to resolve
+          the version's winning UUID before writing its deletion marker.
+          Multiple versions of the same item are supported.
         - **all_versions** — every live (non-deleted) version of each name
           is enumerated and deleted.
         - **prefixes** — live items matching each prefix are discovered and
           deleted.
-        - **concurrency** — max in-flight S3 writes (default 16).
+        - **concurrency** — max in-flight lookups and marker writes (default 16).
 
-        Returns a dict with ``deleted`` (list of names) and ``errors``
-        (list of ``(name, message)`` pairs).
+        Returns an async iterator yielding ``name``, ``version`` (an LDS
+        timestamp string or ``None``), and ``error`` (a message or ``None``).
+        ``version`` is ``None`` for invalid names or listing failures that
+        cannot be tied to a particular version.
+        Outcomes arrive as writes finish, in any order. Each explicit ``versions``
+        tuple and each live version actually yielded by ``all_versions`` or
+        ``prefixes`` gets an outcome; repeated targets are not deduplicated.
+        Expansion and writes overlap, so later listings may skip versions already
+        deleted by this batch. Overlapping listings have no fixed outcome count.
+        Expansion and results use bounded memory.
         """
         ...
 
@@ -584,6 +608,13 @@ async def get_lineage(
     concurrency: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Walk the parent chain from *name* and return a lineage graph.
+
+    Relative, versioned parents resolve against the store containing the child,
+    preserving same-store lineage after copying to another root. Absolute,
+    versioned cross-store parents resolve against the supplied stores. Graph
+    keys are canonical, absolute, versioned URIs. Graph parent references become
+    canonical only when those parents are fetched; depth-limited, unfetched
+    parents remain as written. Stored metadata is unchanged.
 
     Parameters
     ----------

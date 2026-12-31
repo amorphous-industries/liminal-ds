@@ -755,6 +755,13 @@ impl PyLiminalDS {
 
     /// Store `data` under `name`. Returns a metadata dict.
     ///
+    /// ``user_metadata["parents"]`` may contain version-pinned URI strings.
+    /// Use relative, versioned same-store parents so lineage survives copying
+    /// the store to another root. Cross-store parents must be absolute and
+    /// versioned. The store preserves parents as written. Unversioned
+    /// parents are rejected. ``parents_from`` returns absolute metadata URIs
+    /// unchanged; callers must explicitly choose relative same-store references.
+    ///
     /// `data` can be a bytes-like object (`bytes`, `bytearray`, `memoryview`)
     /// for any content type, or a native Python object that will be
     /// auto-serialized based on `content_type`:
@@ -1592,11 +1599,11 @@ impl PyLiminalDS {
     /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
     /// metadata dicts.
     ///
-    /// When ``hierarchical`` is ``True``, uses S3's delimiter parameter
-    /// for server-side grouping.  Directory prefixes are yielded as
-    /// ``{"type": "directory", "name": "..."}`` dicts after all leaf
-    /// entries.  Leaf entries include a ``"type": "leaf"`` field in
-    /// addition to the standard fields.
+    /// When ``hierarchical`` is ``True``, uses delimiter-based grouping.
+    /// Directory prefixes are yielded as
+    /// ``{"type": "directory", "name": "..."}`` dicts, interleaved with
+    /// leaves in one byte-ordered stream. Leaf entries
+    /// include a ``"type": "leaf"`` field in addition to the standard fields.
     ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
@@ -1699,61 +1706,77 @@ impl PyLiminalDS {
         })
     }
 
-    /// Write a deletion marker for `name`.
+    /// Write a deletion marker for exactly one version of `name`.
     ///
-    /// `name` may be a bare item name, a relative URI, or an `lds://` URI
-    /// matching the store's write layer. Relative and `lds://` URIs may
-    /// include ``?version=...`` to target a specific version.
-    ///
-    /// When `version` is provided, the marker targets that specific version
-    /// instead of the latest. If both `name` and `version` specify a
-    /// version, a `ConflictingVersion` error is raised — provide the
-    /// version in one place only.
-    #[pyo3(signature = (name, version=None))]
+    /// `name` may be a bare name, a relative URI, or an `lds://` URI matching
+    /// the write layer. `version` is required and accepts an LDS timestamp
+    /// string or timezone-aware datetime. A URI containing `?version=...`
+    /// raises `ValueError` because it also specifies a version alongside
+    /// the required `version` argument.
+    #[pyo3(signature = (name, version))]
     fn delete<'py>(
         &self,
         py: Python<'py>,
         name: String,
-        version: Option<&Bound<'py, PyAny>>,
+        version: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-
-        let version_ts: Option<LdsTimestamp> = match version {
-            None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
-        };
+        let version_ts = py_any_to_lds_timestamp(py, version)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.delete(&name, version_ts.as_ref()).await.map_err(map_err)?;
+            inner.delete(&name, &version_ts).await.map_err(map_err)?;
             Ok(())
+        })
+    }
+
+    /// Logically delete one version by its hex UUID string, returning None.
+    ///
+    /// Raises KeyError if its metadata is missing or the UUID is not the
+    /// winning entry for its version.
+    fn delete_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let id = Uuid::parse_str(&id)
+            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.delete_by_id(id).await.map_err(map_err)?;
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
     /// Logically delete multiple items by keyword arguments.
     ///
-    /// - **names** — latest version of each is resolved and deleted.
-    /// - **versions** — each ``(name, version)`` or ``(name, version, id)``
-    ///   tuple is targeted directly. When the *id* (hex UUID) is provided,
-    ///   the deletion marker is written immediately without an S3 LIST call.
+    /// - **versions** — each ``(name, version)`` pair is looked up to resolve
+    ///   the version's winning UUID before writing its deletion marker.
     ///   Multiple versions of the same item are supported.
     /// - **all_versions** — every live (non-deleted) version of each name
     ///   is enumerated and deleted.
     /// - **prefixes** — live items matching each prefix are discovered and
     ///   deleted.
-    /// - **concurrency** — max in-flight S3 writes (default 16).
+    /// - **concurrency** — max in-flight lookups and marker writes (default 16).
     ///
-    /// Returns a dict with ``deleted`` (list of names) and ``errors``
-    /// (list of ``(name, message)`` pairs).
-    #[pyo3(signature = (names=vec![], versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
+    /// Returns an async iterator of dicts with ``name``, ``version`` (an LDS
+    /// timestamp string or ``None``), and ``error`` (a message or ``None``).
+    /// ``version`` is ``None`` for invalid names or listing failures that
+    /// cannot be tied to a particular version.
+    /// Outcomes arrive as writes finish, in any order. Each explicit ``versions``
+    /// tuple and each live version actually yielded by ``all_versions`` or
+    /// ``prefixes`` gets an outcome; repeated targets are not deduplicated.
+    /// Expansion and writes overlap, so later listings may skip versions already
+    /// deleted by this batch. Overlapping listings have no fixed outcome count.
+    /// Expansion and results use bounded memory.
+    #[pyo3(signature = (versions=vec![], all_versions=vec![], prefixes=vec![], concurrency=None))]
     fn batch_delete<'py>(
         &self,
-        py: Python<'py>,
-        names: Vec<String>,
         versions: Vec<Bound<'py, PyTuple>>,
         all_versions: Vec<String>,
         prefixes: Vec<String>,
         concurrency: Option<usize>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<PyListIter> {
         if let Some(c) = concurrency {
             if c == 0 {
                 return Err(PyValueError::new_err("`concurrency` must be >= 1; got 0"));
@@ -1761,13 +1784,13 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
-        let versioned_ts: Vec<(String, LdsTimestamp, Option<Uuid>)> = versions
+        let versioned_ts: Vec<(String, LdsTimestamp)> = versions
             .into_iter()
             .map(|tup| {
                 let len = tup.len();
-                if len < 2 || len > 3 {
+                if len != 2 {
                     return Err(PyValueError::new_err(format!(
-                        "versions entries must be (name, version) or (name, version, id); got {len}-tuple"
+                        "versions entries must be (name, version); got {len}-tuple"
                     )));
                 }
                 let name: String = tup.get_item(0)?.extract()?;
@@ -1775,61 +1798,39 @@ impl PyLiminalDS {
                 let ts = version_str
                     .parse::<LdsTimestamp>()
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                let id = if len == 3 {
-                    let id_obj = tup.get_item(2)?;
-                    if id_obj.is_none() {
-                        None
-                    } else {
-                        let id_str: String = id_obj.extract()?;
-                        let uuid = Uuid::parse_str(&id_str)
-                            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
-                        Some(uuid)
-                    }
-                } else {
-                    None
-                };
-                Ok((name, ts, id))
+                Ok((name, ts))
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-            let versioned_refs: Vec<(&str, &LdsTimestamp, Option<Uuid>)> = versioned_ts
+        let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
+        let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+            let versioned_refs: Vec<(&str, &LdsTimestamp)> = versioned_ts
                 .iter()
-                .map(|(n, ts, id)| (n.as_str(), ts, *id))
+                .map(|(n, ts)| (n.as_str(), ts))
                 .collect();
             let all_version_refs: Vec<&str> = all_versions.iter().map(|s| s.as_str()).collect();
             let prefix_refs: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
 
             let spec = liminal_ds::BatchDeleteSpec {
-                names: name_refs,
                 versions: versioned_refs,
                 all_versions: all_version_refs,
                 prefixes: prefix_refs,
                 concurrency,
             };
 
-            let result = inner.batch_delete(&spec).await;
-
-            Python::attach(|py| {
+            let stream = inner.batch_delete(spec).map(Ok::<_, LiminalDsError>);
+            drain_prefix_stream!(stream, tx, |py, outcome: liminal_ds::DeleteOutcome| {
                 let dict = PyDict::new(py);
-
-                let deleted = PyList::new(py, &result.deleted)?;
-                dict.set_item("deleted", deleted)?;
-
-                let errors: Vec<_> = result
-                    .errors
-                    .iter()
-                    .map(|(name, err)| {
-                        let pair = PyTuple::new(py, &[name.as_str(), &err.to_string()])?;
-                        Ok(pair)
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                let errors_list = PyList::new(py, &errors)?;
-                dict.set_item("errors", errors_list)?;
-
+                dict.set_item("name", outcome.name)?;
+                dict.set_item("version", outcome.version.map(|version| version.to_string()))?;
+                dict.set_item("error", outcome.result.err().map(|error| error.to_string()))?;
                 Ok(dict.into_any().unbind())
-            })
+            });
+        });
+
+        Ok(PyListIter {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _handle: handle,
         })
     }
 
@@ -2032,6 +2033,13 @@ impl PyLdsUri {
 // ---------------------------------------------------------------------------
 
 /// Walk the parent chain from ``name`` and return a lineage graph.
+///
+/// Relative, versioned parents resolve against the store containing the child,
+/// preserving same-store lineage after copying to another root. Absolute,
+/// versioned cross-store parents resolve against the supplied stores. Graph
+/// keys are canonical, absolute, versioned URIs. Graph parent references become
+/// canonical only when those parents are fetched; depth-limited, unfetched
+/// parents remain as written. Stored metadata is unchanged.
 ///
 /// Performs BFS traversal starting from ``name``, fetching only metadata
 /// (no data blobs) at each level. All S3 operations run concurrently

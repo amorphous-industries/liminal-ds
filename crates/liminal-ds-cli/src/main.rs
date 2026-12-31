@@ -12,7 +12,8 @@ struct Cli {
     /// S3 root URI (repeatable). Overrides config file.
     #[arg(short = 's', long = "store", global = true)]
     roots: Vec<String>,
-    /// Machine-readable JSON output.
+    /// JSON output: one JSON object per line for ls, history, rm -R (including --hard),
+    /// and rm --all-versions; one JSON value for every other command.
     #[arg(long = "json", global = true)]
     json_output: bool,
     #[command(subcommand)]

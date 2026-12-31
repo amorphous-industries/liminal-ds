@@ -83,6 +83,13 @@ keys can fall between them. Names are otherwise free, including `/` hierarchy an
 dots. Unsafe path segments (`.`, `..`, empty) and NUL are rejected so that names
 map safely onto local paths.
 
+Names are limited to **187 UTF-8 bytes per `/`-separated segment** and
+**512 UTF-8 bytes in total**. Every backend must accept the same names so that a
+store can move between them. The segment limit reserves 68 bytes for the version,
+UUID and deletion-marker suffix within a filesystem's 255-byte component limit.
+The total limit leaves 436 bytes for the root prefix within S3's 1024-byte key
+limit, after `objects/` and the 68-byte suffix.
+
 **Keys are relative.** Every key is relative to its root, so a store can be moved,
 copied or layered under another root without rewriting anything.
 
@@ -231,10 +238,22 @@ layers.
 and `liminal-ds` cannot physically remove anything. That removes a whole class
 of accidents from the library that every application links. Hard deletion lives
 in `liminal-ds-deleter`:
-- **The deleter decides what goes:** it uses the store's public API to list and
-  logically delete, then decides which keys to remove and in what order. Each
-  version's index goes first, so a failure never leaves an index pointing at
-  removed data.
+- **The deleter decides what goes in two phases:** first it consumes the store's
+  `batch_delete` prefix stream to completion, marking every live version with
+  64 writes in flight. Only then does it start a second listing, including
+  deleted winners. It never removes a still-live version: failed marker writes
+  and concurrent writes can leave versions live, which are reported as skipped.
+- **Index keys go first:** deleted versions are removed in batches of at most
+  250 versions. All index keys in a batch are removed and the request completes
+  before any marker, metadata or data is removed. Only versions whose index
+  removal succeeded enter that second step, so a failure never leaves an index
+  pointing at removed data. Nil-UUID markers have no index and enter the second
+  step directly. Local empty-directory pruning stays within the layout roots.
+- **Outcomes stream too:** validation errors are returned up front; per-version
+  outcomes report removal and failed keys, plans, live skips or marker failures.
+  A terminal listing or request error ends the stream. Memory stays bounded by
+  one batch plus listing state. Dry runs skip marker writes and stream plans,
+  including the marker that would be written for each live version.
 - **The backends do the removal:** each backend crate has free functions for it,
   behind a `hard-delete` feature that only the deleter turns on. Builds of
   `liminal-ds` alone, including the Python wheel, contain no physical-deletion
@@ -254,9 +273,21 @@ An LDS URI names an item, optionally at a version.
 - **Paths are literal:** no percent-encoding.
 
 Lineage is recorded, not inferred. A `put` may carry
-`user_metadata["parents"]`: absolute, versioned URIs, validated at write time.
-`get_lineage` walks them across a set of stores. A local URI embeds an absolute
-machine path, so it resolves only where that path holds the store.
+`user_metadata["parents"]`: a list of versioned URIs, validated at write time.
+Callers SHOULD use relative, versioned URIs for same-store parents so those
+references survive copying the store to another root, including between local
+storage and S3. Cross-store parents MUST use absolute, versioned URIs and still
+refer to the original store. The store preserves parents as written; it does not
+rewrite or normalize them. Unversioned parents are rejected.
+
+`get_lineage` resolves relative parents against the store containing the child
+and absolute parents against the supplied stores. Graph keys are canonical,
+absolute, versioned URIs. Graph parent references become canonical only when
+those parents are fetched; depth-limited, unfetched parents remain as written.
+Stored metadata is unchanged. Python's `parents_from` extracts metadata's
+absolute `uri` fields unchanged; callers must explicitly choose relative
+references for portability. A cross-store local URI
+embeds an absolute machine path, so it resolves only where that path holds the store.
 
 ## 8. Read costs
 

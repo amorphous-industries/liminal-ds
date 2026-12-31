@@ -1,39 +1,43 @@
-//! Physical deletion for single-layer LiminalDS stores.
+//! Two-phase physical deletion for single-layer LiminalDS stores.
 //!
-//! Listing and logical deletion remain owned by `liminal-ds`. This crate
-//! removes the associated S3 objects or local files after marking live items
-//! logically deleted. Empty local directories are pruned without removing the
-//! store root or its `objects/`, `metadata/` and `data/` directories. Results
-//! report `total_keys_deleted`, `total_keys_failed` and per-item `keys_targeted`
-//! for either backend.
+//! All live versions are logically deleted before any physical removal begins.
+//! A second listing skips live winners and removes marked versions in bounded,
+//! index-first batches. Per-version outcomes are streamed to the caller.
 
-use std::collections::{BTreeMap, HashSet};
+use std::pin::Pin;
 
-use futures_util::TryStreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use liminal_ds::object_key::{data_key, deletion_key, metadata_key, object_key};
 use liminal_ds::{BatchDeleteSpec, LdsUri, LiminalDS, ListEntry, Location};
 use thiserror::Error;
-use uuid::Uuid;
 
-/// The outcome of a hard deletion, including recoverable item and key failures.
-#[derive(Debug, Default)]
-pub struct HardDeleteResult {
-    pub target: String,
-    pub dry_run: bool,
-    pub items: Vec<ItemDeleteDetail>,
-    pub total_keys_deleted: usize,
-    pub total_keys_failed: usize,
-    pub failed_keys: Vec<String>,
-    pub errors: Vec<String>,
+const BATCH_SIZE: usize = 250;
+
+/// One version's outcome, emitted as work completes.
+#[derive(Debug)]
+pub struct HardDeleteOutcome {
+    pub name: String,
+    pub version: String,
+    pub result: HardDeleteStatus,
 }
 
-/// The versions and keys targeted for one item name.
+/// Recoverable outcomes of marking, planning or removing a version.
 #[derive(Debug)]
-pub struct ItemDeleteDetail {
-    pub name: String,
-    pub versions_found: usize,
-    pub keys_targeted: usize,
-    pub logical_delete_performed: bool,
+pub enum HardDeleteStatus {
+    /// Keys are relative to the store root. An index failure leaves all other
+    /// keys untouched; only attempted, failed keys appear in `failed_keys`.
+    Removed {
+        keys_deleted: Vec<String>,
+        failed_keys: Vec<String>,
+    },
+    Planned {
+        key_count: usize,
+    },
+    SkippedLive,
+    MarkerWriteFailed {
+        message: String,
+    },
 }
 
 /// Failures that prevent hard deletion from completing.
@@ -53,17 +57,22 @@ pub enum HardDeleteError {
     LocalTask(String),
 }
 
-/// Hard-delete all versions matching a prefix, item name or absolute `lds://` URI.
+/// Hard-delete all versions matching a prefix, item name or unversioned URI.
 ///
-/// Version-pinned URIs and stores without exactly one S3 or local layer are rejected
-/// before listing. A dry run plans the same keys but makes no changes. Per-item
-/// logical deletion failures and per-key failures are reported in the returned result.
-/// This operation is not atomic: concurrent writes may survive enumeration.
-pub async fn hard_delete(
-    store: &LiminalDS,
+/// Validation happens before returning the stream. Consuming it first marks
+/// every live version, then lists again and removes only deleted winners, in
+/// batches of at most 250 versions. Live winners (including concurrent writes)
+/// are never removed. A dry run writes nothing and plans each version's keys,
+/// including the marker that a real run would write for a live version.
+/// Listing and request failures end the stream after yielding an error.
+pub async fn hard_delete<'a>(
+    store: &'a LiminalDS,
     target: &str,
     dry_run: bool,
-) -> Result<HardDeleteResult, HardDeleteError> {
+) -> Result<
+    Pin<Box<dyn Stream<Item = Result<HardDeleteOutcome, HardDeleteError>> + Send + 'a>>,
+    HardDeleteError,
+> {
     let layers = store.layers();
     if layers.len() != 1 {
         return Err(HardDeleteError::LayerCount(layers.len()));
@@ -94,244 +103,251 @@ pub async fn hard_delete(
         target.to_string()
     };
 
-    let mut result = HardDeleteResult {
-        target: target.to_string(),
-        dry_run,
-        ..Default::default()
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let producer = async move {
+        if let Err(error) = delete_versions(store, layer.location(), &prefix, dry_run, &sender).await {
+            let _ = sender.send(Err(error)).await;
+        }
     };
-    let mut groups: BTreeMap<String, Vec<ListEntry>> = BTreeMap::new();
-    let mut entries = store.list(Some(&prefix), true);
-    while let Some((entry, _)) = entries
-        .try_next()
-        .await
-        .map_err(|e| HardDeleteError::Listing(e.to_string()))?
-    {
-        if entry.name.starts_with(&prefix) {
-            groups.entry(entry.name.clone()).or_default().push(entry);
-        }
-    }
-    if groups.is_empty() {
-        return Ok(result);
-    }
-    for versions in groups.values_mut() {
-        versions.sort_by_key(|entry| entry.version);
-    }
-    let ordered_groups: Vec<_> = groups
-        .iter()
-        .map(|(name, versions)| {
-            let latest_live = versions.last().filter(|entry| !entry.is_deleted);
-            (name, versions, latest_live)
-        })
-        .collect();
-    let mut logically_deleted = HashSet::new();
+    let outcomes = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|outcome| (outcome, receiver))
+    });
+    // Drive the producer only while the returned stream is polled. Dropping
+    // the stream drops both sides, and at most one outcome is queued.
+    let work = futures_util::stream::once(producer)
+        .filter_map(|()| futures_util::future::ready(None));
+    Ok(Box::pin(futures_util::stream::select(outcomes, work)))
+}
+
+async fn delete_versions(
+    store: &LiminalDS,
+    location: &Location,
+    prefix: &str,
+    dry_run: bool,
+    sender: &tokio::sync::mpsc::Sender<Result<HardDeleteOutcome, HardDeleteError>>,
+) -> Result<(), HardDeleteError> {
     if !dry_run {
-        let versions: Vec<_> = ordered_groups
-            .iter()
-            .filter_map(|(_, _, latest_live)| *latest_live)
-            .map(|entry| (entry.name.as_str(), &entry.version, Some(entry.id)))
-            .collect();
-        if !versions.is_empty() {
-            let deleted = store
-                .batch_delete(&BatchDeleteSpec {
-                    versions,
-                    ..Default::default()
-                })
-                .await;
-            logically_deleted.extend(deleted.deleted);
-            result.errors.extend(
-                deleted
-                    .errors
-                    .into_iter()
-                    .map(|(name, message)| format!("Logical delete of '{name}' failed: {message}")),
-            );
+        let outcomes = store.batch_delete(BatchDeleteSpec {
+            prefixes: vec![prefix],
+            concurrency: Some(64),
+            ..Default::default()
+        });
+        futures_util::pin_mut!(outcomes);
+        while let Some(outcome) = outcomes.next().await {
+            if let Err(error) = outcome.result {
+                // Source-listing failures have no version and stop the run.
+                let version = outcome.version
+                    .ok_or_else(|| HardDeleteError::Listing(error.to_string()))?;
+                let _ = sender.send(Ok(HardDeleteOutcome {
+                    name: outcome.name,
+                    version: version.to_string(),
+                    result: HardDeleteStatus::MarkerWriteFailed { message: error.to_string() },
+                })).await;
+            }
         }
     }
 
-    let mut keys = Vec::new();
-    for (name, versions, latest_live) in ordered_groups {
-        let marker = latest_live.filter(|_| dry_run || logically_deleted.contains(name));
-        let planned = plan_keys(versions, marker);
-        result.items.push(ItemDeleteDetail {
-            name: name.clone(),
-            versions_found: versions.len(),
-            keys_targeted: planned.iter().map(Vec::len).sum(),
-            logical_delete_performed: marker.is_some(),
-        });
-        keys.extend(planned);
-    }
-    if dry_run {
-        result.total_keys_deleted = keys.iter().map(Vec::len).sum();
-        return Ok(result);
-    }
-
-    match layer.location() {
-        #[cfg(not(feature = "s3"))]
-        Location::S3 { .. } => Err(HardDeleteError::BackendNotBuilt),
-        #[cfg(feature = "s3")]
-        Location::S3 { bucket, prefix } => {
-            for (entry, group) in groups.values().flatten().zip(keys.iter_mut()) {
-                if entry.is_deleted && entry.id != Uuid::nil() {
-                    // S3 previously sent existing markers first, but newly written markers last.
-                    group.rotate_right(1);
+    // Do not create this listing until all marker writes have completed.
+    let remove_keys = key_remover(location);
+    let mut entries = store.list(Some(prefix), true);
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    while let Some((mut entry, _)) = entries.try_next().await
+        .map_err(|error| HardDeleteError::Listing(error.to_string()))?
+    {
+        if !entry.name.starts_with(prefix) {
+            continue;
+        }
+        if dry_run {
+            entry.is_deleted = true;
+            let plan = plan_keys(&entry);
+            let _ = sender.send(Ok(HardDeleteOutcome {
+                name: entry.name,
+                version: entry.version.to_string(),
+                result: HardDeleteStatus::Planned {
+                    key_count: usize::from(plan.index.is_some()) + plan.remaining.len(),
+                },
+            })).await;
+        } else if !entry.is_deleted {
+            let _ = sender.send(Ok(HardDeleteOutcome {
+                name: entry.name,
+                version: entry.version.to_string(),
+                result: HardDeleteStatus::SkippedLive,
+            })).await;
+        } else {
+            batch.push(entry);
+            if batch.len() == BATCH_SIZE {
+                for outcome in delete_batch(&remove_keys, std::mem::take(&mut batch)).await? {
+                    let _ = sender.send(Ok(outcome)).await;
                 }
             }
-            let keys: Vec<_> = keys.into_iter().flatten().collect();
-            let failed = liminal_ds_s3_backend::delete_objects(bucket, prefix, &keys)
-                .await
-                .map_err(|error| HardDeleteError::DeleteObjects(error.to_string()))?;
-            result.total_keys_deleted = keys.len() - failed.len();
-            result.failed_keys = failed
-                .iter()
-                .map(|key| format!("{}/{key}", layer.root()))
-                .collect();
-            result.total_keys_failed = result.failed_keys.len();
-            Ok(result)
+        }
+    }
+    if !batch.is_empty() {
+        for outcome in delete_batch(&remove_keys, batch).await? {
+            let _ = sender.send(Ok(outcome)).await;
+        }
+    }
+    Ok(())
+}
+
+struct KeyPlan {
+    index: Option<String>,
+    remaining: Vec<String>,
+}
+
+// Physical plans never include live entries. Dry runs explicitly project a
+// live entry to the deleted state that phase 1 would establish.
+fn plan_keys(entry: &ListEntry) -> KeyPlan {
+    if !entry.is_deleted {
+        return KeyPlan {
+            index: None,
+            remaining: Vec::new(),
+        };
+    }
+    let marker = deletion_key(&entry.name, &entry.version, &entry.id);
+    KeyPlan {
+        index: Some(object_key(&entry.name, &entry.version, &entry.id)),
+        remaining: vec![marker, metadata_key(&entry.id), data_key(&entry.id)],
+    }
+}
+
+async fn delete_batch(
+    remove_keys: &KeyRemover,
+    entries: Vec<ListEntry>,
+) -> Result<Vec<HardDeleteOutcome>, HardDeleteError> {
+    let plans: Vec<_> = entries.iter().map(plan_keys).collect();
+    let indexes = plans.iter().filter_map(|plan| plan.index.clone()).collect();
+    // The first request contains indexes only. A failed index prevents all
+    // further removal for that version, preserving its marker and payload.
+    let failed_indexes = remove_keys(indexes).await?;
+    let index_failed = |plan: &KeyPlan| {
+        plan.index
+            .as_ref()
+            .is_some_and(|key| failed_indexes.contains(key))
+    };
+    let remaining = plans
+        .iter()
+        .filter(|plan| !index_failed(plan))
+        .flat_map(|plan| plan.remaining.iter().cloned())
+        .collect();
+    let failed_remaining = remove_keys(remaining).await?;
+
+    Ok(entries
+        .into_iter()
+        .zip(plans)
+        .map(|(entry, plan)| {
+            let failed = index_failed(&plan);
+            let mut keys_deleted = Vec::new();
+            let mut failed_keys = Vec::new();
+            if let Some(key) = plan.index {
+                if failed {
+                    failed_keys.push(key);
+                } else {
+                    keys_deleted.push(key);
+                }
+            }
+            if !failed {
+                for key in plan.remaining {
+                    if failed_remaining.contains(&key) {
+                        failed_keys.push(key);
+                    } else {
+                        keys_deleted.push(key);
+                    }
+                }
+            }
+            HardDeleteOutcome {
+                name: entry.name,
+                version: entry.version.to_string(),
+                result: HardDeleteStatus::Removed {
+                    keys_deleted,
+                    failed_keys,
+                },
+            }
+        })
+        .collect())
+}
+
+type KeyRemover = Box<
+    dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<String>, HardDeleteError>> + Send + Sync,
+>;
+
+fn key_remover(location: &Location) -> KeyRemover {
+    match location {
+        #[cfg(not(feature = "s3"))]
+        Location::S3 { .. } => Box::new(|_| Box::pin(async {
+            Err(HardDeleteError::BackendNotBuilt)
+        })),
+        #[cfg(feature = "s3")]
+        Location::S3 { bucket, prefix } => {
+            let remove = liminal_ds_s3_backend::delete_objects(bucket, prefix);
+            Box::new(move |keys| {
+                let removal = remove(keys);
+                Box::pin(async move {
+                    removal.await
+                        .map_err(|error| HardDeleteError::DeleteObjects(error.to_string()))
+                })
+            })
         }
         Location::Local { path } => {
             let path = path.clone();
-            let root = layer.root().to_string();
-            tokio::task::spawn_blocking(move || delete_local(&path, &root, &keys, result))
-                .await
-                .map_err(|error| HardDeleteError::LocalTask(error.to_string()))
+            Box::new(move |keys| {
+                let path = path.clone();
+                Box::pin(async move {
+                    if keys.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let mut failed = Vec::new();
+                        for key in &keys {
+                            if liminal_ds_local_backend::remove_file(&path, key).is_err() {
+                                failed.push(key.clone());
+                            }
+                        }
+                        liminal_ds_local_backend::prune_empty_directories(
+                            &path,
+                            keys.iter()
+                                .filter(|key| !failed.contains(key))
+                                .map(String::as_str),
+                        );
+                        failed
+                    })
+                    .await
+                    .map_err(|error| HardDeleteError::LocalTask(error.to_string()))
+                })
+            })
         }
     }
-}
-
-fn delete_local(
-    path: &str,
-    root: &str,
-    groups: &[Vec<String>],
-    mut result: HardDeleteResult,
-) -> HardDeleteResult {
-    for group in groups {
-        let Some((index, remaining)) = group.split_first() else {
-            continue;
-        };
-        match liminal_ds_local_backend::remove_file(path, index) {
-            Ok(()) => result.total_keys_deleted += 1,
-            Err(_) => {
-                result
-                    .failed_keys
-                    .extend(group.iter().map(|key| format!("{root}/{key}")));
-                continue;
-            }
-        }
-        for key in remaining {
-            match liminal_ds_local_backend::remove_file(path, key) {
-                Ok(()) => result.total_keys_deleted += 1,
-                Err(_) => result.failed_keys.push(format!("{root}/{key}")),
-            }
-        }
-    }
-    liminal_ds_local_backend::prune_empty_directories(path, groups.iter().flatten().map(String::as_str));
-    result.total_keys_failed = result.failed_keys.len();
-    result
-}
-
-// Entries for one name, sorted by ascending version; latest_live is the last entry.
-fn plan_keys(versions: &[ListEntry], latest_live: Option<&ListEntry>) -> Vec<Vec<String>> {
-    let mut groups = Vec::new();
-    for entry in versions {
-        if entry.is_deleted && entry.id == Uuid::nil() {
-            groups.push(vec![deletion_key(&entry.name, &entry.version, &entry.id)]);
-            continue;
-        }
-        let mut keys = Vec::new();
-        keys.push(object_key(&entry.name, &entry.version, &entry.id));
-        if entry.id != Uuid::nil() {
-            keys.push(metadata_key(&entry.id));
-            keys.push(data_key(&entry.id));
-        }
-        if entry.is_deleted {
-            keys.push(deletion_key(&entry.name, &entry.version, &entry.id));
-        }
-        groups.push(keys);
-    }
-    if let (Some(latest), Some(keys)) = (latest_live, groups.last_mut()) {
-        keys.push(deletion_key(&latest.name, &latest.version, &latest.id));
-    }
-    groups
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn key_planning() {
         let version = "LDS20260307.191028.123456Z".parse().unwrap();
         let id = Uuid::from_u128(42);
-        let live = ListEntry {
+        let mut entry = ListEntry {
             name: "item".to_string(),
             version,
             id,
-            is_deleted: false,
-        };
-        let deleted = ListEntry {
             is_deleted: true,
-            ..live.clone()
         };
-        let nil = ListEntry {
-            id: Uuid::nil(),
-            ..live.clone()
-        };
-        let rows = [
-            (
-                "live version",
-                &live,
-                vec![
-                    object_key("item", &version, &id),
-                    metadata_key(&id),
-                    data_key(&id),
-                ],
-            ),
-            (
-                "nil live version",
-                &nil,
-                vec![object_key("item", &version, &Uuid::nil())],
-            ),
-        ];
-        for (label, entry, expected) in rows {
-            let mut actual: Vec<_> = plan_keys(std::slice::from_ref(entry), None)
-                .into_iter()
-                .flatten()
-                .collect();
-            let mut expected = expected;
-            actual.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(actual, expected, "{label}");
-        }
-
-        let nil_marker = ListEntry {
-            version: "LDS20260307.191029.123456Z".parse().unwrap(),
-            is_deleted: true,
-            ..nil
-        };
-        let latest = ListEntry {
-            version: "LDS20260307.191030.123456Z".parse().unwrap(),
-            id: Uuid::from_u128(43),
-            ..live
-        };
+        let plan = plan_keys(&entry);
+        assert_eq!(plan.index, Some(object_key("item", &version, &id)));
         assert_eq!(
-            plan_keys(
-                &[deleted.clone(), nil_marker.clone(), latest.clone()],
-                Some(&latest),
-            ),
+            plan.remaining,
             vec![
-                vec![
-                    object_key("item", &deleted.version, &deleted.id),
-                    metadata_key(&deleted.id),
-                    data_key(&deleted.id),
-                    deletion_key("item", &deleted.version, &deleted.id),
-                ],
-                vec![deletion_key("item", &nil_marker.version, &nil_marker.id)],
-                vec![
-                    object_key("item", &latest.version, &latest.id),
-                    metadata_key(&latest.id),
-                    data_key(&latest.id),
-                    deletion_key("item", &latest.version, &latest.id),
-                ],
+                deletion_key("item", &version, &id),
+                metadata_key(&id),
+                data_key(&id),
             ]
         );
+
+        entry.is_deleted = false;
+        let plan = plan_keys(&entry);
+        assert_eq!(plan.index, None);
+        assert!(plan.remaining.is_empty());
     }
 }

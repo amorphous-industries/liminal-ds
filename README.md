@@ -29,7 +29,7 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an 
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
-Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
 Every write to the store creates three objects (files on the local backend) in order:
 
@@ -59,7 +59,7 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 - `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
 - `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
 - The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
-- `.DELETED` sorts lexicographically after the UUID hex suffix, so a forward scan naturally surfaces the latest state (live or deleted) of each item without needing a secondary index.
+- `.DELETED` sorts lexicographically after the UUID hex suffix. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
 
@@ -229,8 +229,8 @@ JSON items may optionally include a `compression` field. When absent (or `"none"
 A store can consist of multiple **layers**, each an independent store root. Layers may mix S3 and local roots, for example `s3://mybucket/myapp/base` with `file:///abs/path/overlay` as the writable layer. All-local stores do not load AWS configuration or require AWS credentials; stores with S3 layers use the environment's AWS configuration.
 
 - **Writes** always go to the last layer.
-- **Reads and listings** merge all layers using last-writer-wins semantics: the version (or deletion marker) with the highest LDS timestamp across all layers takes precedence.
-- A deletion marker in any layer hides the item in merged views, even if live versions exist in earlier layers.
+- **Reads and listings** merge each name/version across layers: the highest layer index wins for the same name and version.
+- **Latest means newest live version:** unversioned reads choose the highest LDS timestamp whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
 > **Note on clock skew:** Last-writer-wins is determined by LDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
@@ -264,7 +264,7 @@ let (batch, meta, _) = store.get_feather("models/embeddings/v1", None).await?;
 // -- Raw API ---------------------------------------------------------------
 
 // Raw bytes with content type.
-let meta = store.put(
+let sensor_meta = store.put(
     "sensors/temperature/station42",
     Bytes::from(b"{\"temp\": 23.5}".to_vec()),
     ContentType::Json { compression: JsonCompression::None },
@@ -275,7 +275,7 @@ let (data, meta, _) = store.get("sensors/temperature/station42", None).await?;
 
 // Lightweight listing — returns a Stream of (ListEntry, layer_idx).
 // No per-item S3 GetObject calls beyond ListObjectsV2 pagination.
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 let items: Vec<_> = store.list(Some("sensors"), false).try_collect().await?;
 // Or iterate lazily:
 let mut stream = store.get_history("config/settings", false)?;
@@ -294,14 +294,19 @@ let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).awa
 let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
 
-store.delete("sensors/temperature/station42", None).await?;        // delete latest version
-// Assuming `v1` is an `LdsTimestamp` from a prior `put()` call:
-store.delete("sensors/temperature/station42", Some(&v1)).await?;   // delete a specific version
-let result = store.batch_delete(&BatchDeleteSpec {
-    names: vec!["item1", "item2"],
+// Choose either deletion form for the sensor write above:
+store.delete("sensors/temperature/station42", &sensor_meta.version).await?;
+// Or delete by the UUID returned in that write's metadata:
+let (name, version) = store.delete_by_id(sensor_meta.id).await?;
+let outcomes = store.batch_delete(BatchDeleteSpec {
+    all_versions: vec!["item1", "item2"],
     prefixes: vec!["prefix/"],
     ..Default::default()
-}).await;
+});
+futures_util::pin_mut!(outcomes);
+while let Some(outcome) = outcomes.next().await {
+    println!("{} {:?}: {:?}", outcome.name, outcome.version, outcome.result);
+}
 
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
@@ -309,6 +314,17 @@ let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None
 // All methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
+
+`batch_delete` streams `DeleteOutcome { name, version, result }` as lookups and
+marker writes finish, with concurrency bounded to 16 by default. It expands
+sources without collecting them. In Rust and Python, `versions` accepts only
+`(name, version)` pairs; each pair's merged winner is looked up so its deletion
+marker carries that version's UUID. Each explicit `versions` tuple and each live
+version actually yielded by `all_versions` or `prefixes` gets an outcome;
+repeated targets are not deduplicated. Expansion and writes overlap, so later
+listings may skip versions already deleted by this batch. Overlapping listings
+therefore have no fixed outcome count.
+`version` is absent only for invalid names or source-listing failures.
 
 ### Python
 
@@ -350,7 +366,7 @@ async def main():
 
     # -- Generic API ---------------------------------------------------------
 
-    meta = await store.put(
+    sensor_meta = await store.put(
         "sensors/temperature/station42",
         {"temp": 23.5},
         content_type="json",
@@ -380,10 +396,12 @@ async def main():
     results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://s3:mybucket/myapp/store/item1"])
 
-    await store.delete("sensors/temperature/station42")                   # delete latest version
-    # Assuming `v1` is a version string/datetime from a prior `put()` call:
-    await store.delete("sensors/temperature/station42", version=v1)      # delete a specific version
-    result = await store.batch_delete(names=["item1", "item2"], prefixes=["sensors/"])
+    # Choose either deletion form for the sensor write above:
+    await store.delete("sensors/temperature/station42", version=sensor_meta["version"])
+    # Or delete by the hex UUID returned in that write's metadata:
+    await store.delete_by_id(sensor_meta["id"])
+    async for outcome in store.batch_delete(all_versions=["item1", "item2"], prefixes=["sensors/"]):
+        print(outcome)  # name, version (or None), error (message or None)
 
     # Lineage — trace data provenance across stores via user_metadata references.
     from liminal_ds import get_lineage
@@ -400,6 +418,26 @@ asyncio.run(main())
 ```
 
 All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+
+### Lineage
+
+Record provenance in `user_metadata["parents"]` as a list of version-pinned
+URI strings. Callers SHOULD use relative, versioned URIs for same-store parents,
+such as `inputs/raw?version=LDS20260308.143022.518734Z`, for portability when
+copying the store to a new root, including between local storage and S3.
+Cross-store parents MUST use absolute, versioned `lds://` URIs and continue to
+point to the original store. The store preserves parents as written, without
+rewriting or normalization. Unversioned parent references are not allowed.
+
+`get_lineage` resolves relative parents against the store containing the child
+and absolute parents against the supplied stores. Graph keys are canonical,
+absolute, versioned URIs. Graph parent references become canonical only when
+those parents are fetched; depth-limited, unfetched parents remain as written.
+Stored metadata is unchanged.
+
+Python's `parents_from(*metadata_dicts)` returns the absolute `uri` fields
+unchanged. Callers must explicitly choose relative same-store references for
+portability; neither the helper nor the store converts them.
 
 ### Method Reference
 
@@ -425,9 +463,33 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
-| **Delete** | `delete` | Write a deletion marker for latest or a specific version |
-| | `batch_delete` | Batch delete by names, specific versions, all versions, and/or prefixes |
+| **Delete** | `delete` | Write a deletion marker for a required, specific version |
+| | `delete_by_id` | Delete one version by UUID (Rust returns its name and version; Python returns `None`) |
+| | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
+
+### CLI deletion
+
+Logical deletion always targets explicit versions. The valid `rm` forms are:
+
+```bash
+lds rm NAME --version LDS20260307.191028.123456Z
+lds rm --id 550e8400e29b41d4a716446655440000
+lds rm NAME --all-versions
+lds rm -R PREFIX
+lds rm --hard -R PREFIX
+```
+
+`--id` uses the default store and resolves the UUID through stored metadata.
+`--all-versions` and `-R` explicitly select bulk deletion. Bare `lds rm NAME`
+and combinations of `--version`, `--id`, `--all-versions`, or `-R` are usage
+errors. `--hard` requires `-R`; `--dry-run` previews hard deletion.
+
+Bulk logical deletion prints each outcome immediately: `deleted: NAME VERSION`
+on stdout or `error: NAME[ VERSION]: message` on stderr. With `--json`, `-R`
+and `--all-versions` emit one JSON object per line with `name`, `version`
+(or `null`), `deleted` and `error` (message or `null`). Both modes finish with
+deleted and failed counts on stderr.
 
 ### Hard Deletion (`liminal-ds-deleter`)
 
@@ -441,9 +503,14 @@ lds --store s3://mybucket/myapp/store rm --hard -R --dry-run sensors/temperature
 lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 ```
 
-The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It first writes a logical deletion marker for any live items, then physically removes all associated keys (`objects/`, `metadata/`, `data/`). On local storage, it also prunes empty directories beneath those layout roots, preserving the store root and the `objects/`, `metadata/`, and `data/` roots. Passing `true` for `dry_run` reports what would be deleted without making changes.
+The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It runs in two streaming phases:
 
-The returned `HardDeleteResult` contains backend-neutral counters `total_keys_deleted` and `total_keys_failed`, plus per-item details in `items`, including `keys_targeted`. In a dry run, `total_keys_deleted` reports the planned key count rather than actual removals. Partial failures are reported in `failed_keys`; the CLI includes these in its hard-delete report (`--json` for structured output).
+1. Logically delete every live version under the prefix through `batch_delete`, with 64 marker writes in flight. This phase finishes before any physical removal begins.
+2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then removing marker, metadata and data keys only for versions whose index removal succeeded. Nil-UUID markers have no index key and go directly into the second step.
+
+Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
+
+After up-front validation, the API returns a stream of `Result<HardDeleteOutcome, HardDeleteError>`. Each outcome identifies a name and version and reports removal (deleted and failed keys for that version), a dry-run plan, a live-version skip, or a marker-write failure. A terminal listing or request failure is yielded as an error and ends the stream. The CLI prints outcomes as they arrive: one text line per version, or one JSON object per line with `--json`. Failures and skips go to stderr in text mode; both modes finish with totals on stderr for removed, planned, skipped and failed versions and deleted and failed keys.
 
 ---
 
@@ -471,6 +538,12 @@ maturin develop
 
 Install the Rust `lds` binary with `cargo install --path crates/liminal-ds-cli`.
 Add `--no-default-features` to build `lds` without S3 or the AWS SDK.
+
+`lds history NAME` streams versions oldest first. Use `--limit N` for the
+oldest N versions or `--last N` for the newest N, still oldest first. Both
+counts must be at least 1, and the options are mutually exclusive.
+With `--json`, `lds ls` and `lds history` stream one JSON object per line
+(JSONL), without an array wrapper. Other commands keep their existing JSON output.
 
 ### Notebooks
 

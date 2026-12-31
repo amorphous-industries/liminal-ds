@@ -1,15 +1,12 @@
 # Sourced by every gremlin's env fence.
 
-# One shared cargo target dir for all gremlin worktrees, kept apart from the
-# operator's own builds. It sits under the main checkout's gitignored target/.
-# A relative CARGO_TARGET_DIR (e.g. `target`) is ignored: cargo resolves it
-# against each command's cwd, so `maturin develop` in crates/liminal-ds-py
-# would build into an untracked crates/liminal-ds-py/target that `git add -A`
-# then commits.
-case "${CARGO_TARGET_DIR:-}" in
-    /*) ;;
-    *) export CARGO_TARGET_DIR="${GREMLINS_PROJECT_ROOT}/target/gremlins" ;;
-esac
+# Each gremlin builds into its own worktree's gitignored target/, so
+# `gremlins rm` deletes the build with the worktree. The path is absolute
+# because cargo resolves a relative CARGO_TARGET_DIR against each command's
+# cwd: `maturin develop` in crates/liminal-ds-py would build into an untracked
+# crates/liminal-ds-py/target that `git add -A` then commits. Any value
+# inherited from the operator's shell is replaced.
+export CARGO_TARGET_DIR="${GREMLIN_WORKDIR:-$GREMLINS_PROJECT_ROOT}/target"
 if command -v sccache &>/dev/null; then
     export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
 fi

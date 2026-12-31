@@ -1,7 +1,7 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
@@ -22,8 +22,8 @@ use crate::json_codec;
 use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, objects_prefix, ListEntry, ParsedObjectKey,
-    PrefixEntry,
+    data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
+    validate_item_name, ParsedObjectKey, PrefixEntry,
 };
 use crate::timestamp::LdsTimestamp;
 use crate::uri::{
@@ -63,32 +63,30 @@ pub struct LineageNode {
 /// An empty spec is a no-op.
 #[derive(Debug, Default)]
 pub struct BatchDeleteSpec<'a> {
-    /// Bare item names — the latest version of each is resolved and deleted.
-    pub names: Vec<&'a str>,
-    /// Explicit `(name, version, id)` tuples — each version is targeted
-    /// directly, with no latest-version scan. Multiple versions of the same
-    /// item are supported. When the `id` is provided, the deletion marker is
-    /// written immediately (no S3 LIST call); when `None`, the id is resolved
-    /// via a LIST on the `objects/` prefix for that version.
-    pub versions: Vec<(&'a str, &'a LdsTimestamp, Option<Uuid>)>,
+    /// Explicit `(name, version)` pairs — each version's merged winner is
+    /// looked up to resolve its UUID, with no latest-version scan. Multiple
+    /// versions of the same item are supported.
+    pub versions: Vec<(&'a str, &'a LdsTimestamp)>,
     /// Item names for which *every* live (non-deleted) version is deleted.
     /// Internally enumerates versions via [`LiminalDS::get_history`].
     pub all_versions: Vec<&'a str>,
     /// Prefix strings — live items matching each prefix are discovered via
     /// [`LiminalDS::list`] and then deleted.
     pub prefixes: Vec<&'a str>,
-    /// Maximum number of in-flight S3 PutObject calls.
+    /// Maximum number of in-flight lookups and marker writes.
     /// Defaults to 16 — a conservative limit for write operations.
     pub concurrency: Option<usize>,
 }
 
-/// Result of a [`LiminalDS::batch_delete`] operation.
+/// One outcome from a [`LiminalDS::batch_delete`] stream.
 #[derive(Debug)]
-pub struct BatchDeleteResult {
-    /// Names for which deletion markers were successfully written.
-    pub deleted: Vec<String>,
-    /// `(name, error)` pairs for items that failed.
-    pub errors: Vec<(String, LiminalDsError)>,
+pub struct DeleteOutcome {
+    /// Canonical item name, or the input name/prefix when expansion fails.
+    pub name: String,
+    /// Target version; absent for invalid names or failed source listings.
+    pub version: Option<LdsTimestamp>,
+    /// Whether the deletion marker was successfully written.
+    pub result: Result<(), LiminalDsError>,
 }
 
 /// Guard that logs item count and elapsed time when a list stream is dropped.
@@ -285,7 +283,7 @@ impl LiminalDS {
     /// Scans all layers with last-writer-wins semantics (identical to `get()`).
     /// Returns `(SystemMetadata, layer_idx)`. Saves exactly one S3 GET vs
     /// `get()` by skipping the data-blob fetch. When `version` is `None` the
-    /// same `ListObjectsV2` calls are still required to find the latest version.
+    /// same `ListObjectsV2` calls are still required to find the newest live version.
     ///
     /// `get()` delegates to this method and then fetches the data blob.
     #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
@@ -299,7 +297,7 @@ impl LiminalDS {
         // Build the S3 prefix: narrow to a single version if specified,
         // or all versions for latest-version resolution.
         let s3_prefix = match &effective_version {
-            Some(v) => format!("objects/{name}.{v}."),
+            Some(v) => version_prefix(&name, v),
             None => objects_prefix(&name),
         };
 
@@ -309,15 +307,18 @@ impl LiminalDS {
 
         // For specific version: the stream should yield exactly one entry
         // (or its deletion marker). For latest: consume to the end and
-        // take the last entry (highest version wins via sorted merge).
+        // take the last live entry (highest live version wins via sorted merge).
         let winning = if effective_version.is_some() {
             // Specific version: take the first (and only) deduped entry.
             stream.next().await
         } else {
-            // Latest version: consume the entire stream, keep the last entry.
+            // Latest version: consume the entire stream, keep the last live entry.
             let mut last = None;
             while let Some(result) = stream.next().await {
-                last = Some(result);
+                let (entry, layer_idx) = result?;
+                if !entry.is_deleted {
+                    last = Some(Ok((entry, layer_idx)));
+                }
             }
             last
         };
@@ -383,13 +384,12 @@ impl LiminalDS {
         })
     }
 
-    /// Lists leaf entries and collects directory prefixes for one layer.
+    /// Streams byte-ordered, interleaved directory prefixes and leaves for one layer.
     fn list_objects_delimiter(
         &self,
         layer_idx: usize,
         prefix: &str,
-        dir_sink: Arc<Mutex<HashSet<String>>>,
-    ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<(PrefixEntry<ListEntry>, usize), LiminalDsError>> + Send + '_>> {
         let prefix = prefix.to_string();
         Box::pin(try_stream! {
             let mut entries = self.storages[layer_idx].list_delimited(&prefix);
@@ -397,20 +397,13 @@ impl LiminalDS {
                 match entry.map_err(storage_error)? {
                     StorageEntry::Key(key) => {
                         if let Some(parsed) = ParsedObjectKey::parse(&key) {
-                            yield (ListEntry::from(parsed), layer_idx);
+                            yield (PrefixEntry::Leaf(ListEntry::from(parsed)), layer_idx);
                         }
                     }
                     StorageEntry::Prefix(prefix) => {
                         if let Some(item_prefix) = prefix.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
-                                let mut dir_set = match dir_sink.lock() {
-                                    Ok(guard) => guard,
-                                    Err(poisoned) => {
-                                        warn!("dir_sink lock poisoned; recovering inner state");
-                                        poisoned.into_inner()
-                                    }
-                                };
-                                dir_set.insert(item_prefix.to_string());
+                                yield (PrefixEntry::Directory(item_prefix.to_string()), layer_idx);
                             }
                         }
                     }
@@ -479,38 +472,32 @@ impl LiminalDS {
         Box::pin(adjacency_dedup(merged, include_deleted))
     }
 
-    /// Delimiter listing core — uses `Delimiter="/"` for hierarchical
-    /// listing. Returns a merged, deduped leaf stream plus a directory
-    /// set that is populated as the stream is consumed.
+    /// Delimiter listing core: merges interleaved directories and leaves in
+    /// byte order, deduplicating adjacent directories and `(name, version)` pairs.
     fn list_delimiter(
         &self,
         prefix: Option<&str>,
         include_deleted: bool,
-    ) -> (
-        Arc<Mutex<HashSet<String>>>,
-        Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>>,
-    ) {
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(ListEntry, usize)>, LiminalDsError>> + Send + '_>> {
         let s3_prefix = match prefix {
             Some(p) if !p.is_empty() => format!("objects/{p}"),
             _ => "objects/".to_string(),
         };
 
-        let dir_set = Arc::new(Mutex::new(HashSet::new()));
         let layer_streams: Vec<_> = self
             .layers
             .iter()
             .enumerate()
-            .map(|(layer_idx, _)| {
-                self.list_objects_delimiter(
-                    layer_idx,
-                    &s3_prefix,
-                    Arc::clone(&dir_set),
-                ) as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
-            })
+            .map(|(layer_idx, _)| self.list_objects_delimiter(layer_idx, &s3_prefix))
             .collect();
 
         let merged = kway_merge(layer_streams);
-        (dir_set, Box::pin(adjacency_dedup(merged, include_deleted)))
+        Box::pin(adjacency_dedup(merged, include_deleted).map(|result| {
+            result.map(|(entry, layer_idx)| match entry {
+                PrefixEntry::Directory(prefix) => PrefixEntry::Directory(prefix),
+                PrefixEntry::Leaf(entry) => PrefixEntry::Leaf((entry, layer_idx)),
+            })
+        }))
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
@@ -539,9 +526,10 @@ impl LiminalDS {
     /// leaf `(ListEntry, layer_idx)` pairs — for the first level of
     /// hierarchy under `prefix`.
     ///
-    /// Uses S3's `Delimiter` parameter for server-side grouping.
-    /// Leaf entries are yielded first (in index-key order through the version), followed by
-    /// directory prefixes.
+    /// Uses delimiter-based grouping from each storage layer.
+    /// Directory prefixes and leaves are interleaved in byte order of the
+    /// directory prefix or leaf index key through the version, using O(k) memory
+    /// for k layers.
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
@@ -550,34 +538,20 @@ impl LiminalDS {
         let span = tracing::debug_span!("list_prefixes", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_prefixes stream created");
 
-        let (dir_set, entry_stream) = self.list_delimiter(prefix, include_deleted);
-        let inner = Box::pin(try_stream! {
-            let mut entry_stream = std::pin::pin!(entry_stream);
-            while let Some(item) = entry_stream.next().await {
-                let (entry, layer_idx) = item?;
-                yield PrefixEntry::Leaf((entry, layer_idx));
-            }
-            let dirs: Vec<String> = match dir_set.lock() {
-                Ok(mut guard) => guard.drain().collect(),
-                Err(poisoned) => {
-                    warn!("dir_set lock poisoned; recovering inner state");
-                    poisoned.into_inner().drain().collect()
-                }
-            };
-            for dir in dirs {
-                yield PrefixEntry::Directory(dir);
-            }
-        });
-        instrumented_list_stream(inner, span, "list_prefixes")
+        instrumented_list_stream(
+            self.list_delimiter(prefix, include_deleted),
+            span,
+            "list_prefixes",
+        )
     }
 
     /// Returns a stream of [`PrefixEntry`] items — directory prefixes and
     /// leaf items with full [`SystemMetadata`].
     ///
     /// Leaf metadata fetches are pipelined with up to
-    /// [`LIST_METADATA_CONCURRENCY`] in-flight. Directory prefixes are
-    /// yielded after all leaf entries (since directories are collected
-    /// from S3 responses as a side-effect of pagination).
+    /// [`LIST_METADATA_CONCURRENCY`] in-flight. Directories and leaves remain
+    /// interleaved in byte order of directory prefixes and leaf index keys through
+    /// the version. Directories wait only for preceding leaves, never later ones.
     pub fn list_prefixes_with_metadata(
         &self,
         prefix: Option<&str>,
@@ -586,31 +560,26 @@ impl LiminalDS {
         let span = tracing::debug_span!("list_prefixes_with_metadata", prefix = ?prefix, include_deleted);
         debug!(parent: &span, "list_prefixes_with_metadata stream created");
 
-        let (dir_set, entry_stream) = self.list_delimiter(prefix, include_deleted);
+        let entry_stream = self.list_delimiter(prefix, include_deleted);
         let store = self.clone();
         let inner = Box::pin(try_stream! {
-            let mut leaf_stream = std::pin::pin!(
+            let mut entry_stream = std::pin::pin!(
                 entry_stream
                     .map(move |result| {
                         let store = store.clone();
                         async move {
-                            let (entry, layer_idx) = result?;
-                            let metadata =
-                                store.fetch_metadata_for_entry(&entry, layer_idx).await?;
-                            Ok::<PrefixEntry<SystemMetadata>, LiminalDsError>(PrefixEntry::Leaf(metadata))
+                            Ok::<PrefixEntry<SystemMetadata>, LiminalDsError>(match result? {
+                                PrefixEntry::Directory(prefix) => PrefixEntry::Directory(prefix),
+                                PrefixEntry::Leaf((entry, layer_idx)) => PrefixEntry::Leaf(
+                                    store.fetch_metadata_for_entry(&entry, layer_idx).await?,
+                                ),
+                            })
                         }
                     })
                     .buffered(Self::LIST_METADATA_CONCURRENCY)
             );
-            while let Some(item) = leaf_stream.next().await {
+            while let Some(item) = entry_stream.next().await {
                 yield item?;
-            }
-            let dirs: Vec<String> = dir_set.lock()
-                .expect("dir_set lock poisoned")
-                .drain()
-                .collect();
-            for dir in dirs {
-                yield PrefixEntry::Directory(dir);
             }
         });
         instrumented_list_stream(inner, span, "list_prefixes_with_metadata")
@@ -827,24 +796,6 @@ impl LiminalDS {
         Ok((batch, meta, layer_idx))
     }
 
-    /// Resolve the latest version key for an item across all layers using LWW.
-    ///
-    /// Returns `Some((version, id))` for the winning entry (whether live or
-    /// deleted), or `None` if no entries exist at all.
-    async fn resolve_latest_version_key(
-        &self,
-        name: &str,
-    ) -> Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError> {
-        let prefix = objects_prefix(name);
-        let stream = self.version_entry_stream(name, &prefix, true);
-        futures_util::pin_mut!(stream);
-        let mut last: Option<(ListEntry, usize)> = None;
-        while let Some(result) = stream.next().await {
-            last = Some(result?);
-        }
-        Ok(last.map(|(entry, _)| (entry.version, entry.id)))
-    }
-
     /// Write a deletion marker to a pre-resolved layer index.
     ///
     /// This avoids redundant write-layer resolution when called in a loop
@@ -862,59 +813,79 @@ impl LiminalDS {
         Ok(())
     }
 
-    /// Writes a deletion marker for `name` to the last layer.
+    /// Writes a deletion marker for one explicit version to the last layer.
     ///
-    /// `name` may be either a plain item name or an `lds://` URI. A version
-    /// may be provided either via the URI query (`?version=`) or via the
-    /// `version` parameter.
-    ///
-    /// When both the URI query and `version` provide a version,
-    /// `ConflictingVersion` is returned — provide the version in one
-    /// place only. When neither provides a
-    /// version, the latest version is resolved and deleted.
-    ///
-    /// Returns [`LiminalDsError::ItemNotFound`] if the item (or specific
-    /// version) does not exist.
-    #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
+    /// `name` may be a bare name, relative URI or absolute `lds://` URI.
+    /// A URI carrying `?version=` returns `ConflictingVersion`: the version
+    /// must be supplied through the parameter. Missing versions return
+    /// [`LiminalDsError::ItemNotFound`].
+    #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn delete(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: &LdsTimestamp,
     ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
         let (layer_idx, layer) = self.write_target()?;
-
-        let (name, effective_version) = resolve_delete_target(name, version, layer)?;
-
-        let (version, id) = match effective_version {
-            Some(v) => {
-                // Specific version: narrow the S3 prefix and take the first entry.
-                let s3_prefix = format!("objects/{name}.{v}.");
-                let stream = self.version_entry_stream(&name, &s3_prefix, true);
-                futures_util::pin_mut!(stream);
-                match stream.next().await {
-                    Some(result) => {
-                        let (entry, _) = result?;
-                        (entry.version, entry.id)
-                    }
-                    None => return Err(LiminalDsError::ItemNotFound { name }),
-                }
-            }
-            None => match self.resolve_latest_version_key(&name).await? {
-                Some(vk) => vk,
-                None => return Err(LiminalDsError::ItemNotFound { name }),
-            },
+        let (name, _) = resolve_delete_target(name, Some(version), layer)?;
+        let prefix = version_prefix(&name, version);
+        let stream = self.version_entry_stream(&name, &prefix, true);
+        futures_util::pin_mut!(stream);
+        let (entry, _) = match stream.next().await {
+            Some(result) => result?,
+            None => return Err(LiminalDsError::ItemNotFound { name }),
         };
-
-        self.write_deletion_marker_to(&name, &version, &id, layer_idx).await?;
-
+        self.write_deletion_marker_to(&name, version, &entry.id, layer_idx).await?;
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
     }
 
+    /// Deletes the version identified by a UUID, returning its name and version.
+    ///
+    /// Reads metadata from the highest layer containing it and verifies the
+    /// UUID against the merged version winner. An already-deleted version is
+    /// marked again. Missing metadata or a different winning UUID returns
+    /// [`LiminalDsError::ItemNotFound`] naming the UUID.
+    #[instrument(level = "debug", skip(self))]
+    pub async fn delete_by_id(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, LdsTimestamp), LiminalDsError> {
+        let (write_layer_idx, _) = self.write_target()?;
+        let id_name = id.to_string();
+        let key = metadata_key(&id);
+        let mut metadata = None;
+        for layer_idx in (0..self.layers.len()).rev() {
+            match self.get_object_bytes(layer_idx, &key, &id_name).await {
+                Ok(bytes) => {
+                    metadata = Some(serde_json::from_slice::<SystemMetadata>(&bytes)?);
+                    break;
+                }
+                Err(LiminalDsError::ItemNotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let metadata = metadata.ok_or_else(|| LiminalDsError::ItemNotFound {
+            name: id_name.clone(),
+        })?;
+        let prefix = version_prefix(&metadata.name, &metadata.version);
+        let stream = self.version_entry_stream(&metadata.name, &prefix, true);
+        futures_util::pin_mut!(stream);
+        let matches = match stream.next().await {
+            Some(result) => result?.0.id == id,
+            None => false,
+        };
+        if !matches {
+            return Err(LiminalDsError::ItemNotFound { name: id_name });
+        }
+        self.write_deletion_marker_to(
+            &metadata.name, &metadata.version, &id, write_layer_idx,
+        ).await?;
+        Ok((metadata.name, metadata.version))
+    }
+
     /// Logically delete multiple items according to a [`BatchDeleteSpec`].
     ///
-    /// - **`names`** — latest version of each name is resolved and deleted.
     /// - **`versions`** — each `(name, version)` pair is targeted directly
     ///   (no latest-version scan). Multiple versions of the same item are
     ///   supported.
@@ -923,251 +894,122 @@ impl LiminalDS {
     /// - **`prefixes`** — live items matching each prefix are discovered via
     ///   [`list`] and deleted.
     ///
-    /// All fields are additive. Duplicate targets (same name + version) are
-    /// coalesced so each version is deleted at most once.
+    /// All fields are additive. Each explicit `versions` tuple and each live
+    /// version actually yielded by `all_versions` or `prefixes` gets an outcome;
+    /// repeated targets are not deduplicated. Expansion and writes overlap, so
+    /// later listings may skip versions already deleted by this batch. Overlapping
+    /// listings therefore have no fixed outcome count.
+    /// Expansion streams into at most `concurrency` lookups and marker writes;
+    /// outcomes arrive as they finish, in any order.
     ///
     /// **Note:** prefix and `all_versions` expansion are not atomic — items
     /// written after expansion begins may not be deleted.
     #[instrument(level = "debug", skip(self, spec), fields(
-        name_count = spec.names.len(),
         version_count = spec.versions.len(),
         all_versions_count = spec.all_versions.len(),
         prefix_count = spec.prefixes.len(),
         concurrency = spec.concurrency.unwrap_or(16),
     ))]
-    pub async fn batch_delete(&self, spec: &BatchDeleteSpec<'_>) -> BatchDeleteResult {
-        let t = Instant::now();
+    pub fn batch_delete<'a>(
+        &'a self,
+        spec: BatchDeleteSpec<'a>,
+    ) -> impl Stream<Item = DeleteOutcome> + Send + 'a {
         let concurrency = spec.concurrency.unwrap_or(16);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
-        let mut result = BatchDeleteResult {
-            deleted: Vec::new(),
-            errors: Vec::new(),
+        // A source yields either a target (with an optional known UUID) or an
+        // expansion failure. Only the bounded write buffer retains targets.
+        let targets = async_stream::stream! {
+            for (raw, version) in spec.versions {
+                let target = self.write_target()
+                    .and_then(|(_, layer)| validate_write_target(raw, layer));
+                match target {
+                    Ok(name) => yield Ok((name, version.clone(), None)),
+                    Err(error) => yield Err(DeleteOutcome {
+                        name: raw.to_string(), version: None, result: Err(error),
+                    }),
+                }
+            }
+            for raw in spec.all_versions {
+                let target = self.write_target()
+                    .and_then(|(_, layer)| validate_write_target(raw, layer));
+                let name = match target {
+                    Ok(name) => name,
+                    Err(error) => {
+                        yield Err(DeleteOutcome {
+                            name: raw.to_string(), version: None, result: Err(error),
+                        });
+                        continue;
+                    }
+                };
+                let history = match self.get_history(&name, false) {
+                    Ok(history) => history,
+                    Err(error) => {
+                        yield Err(DeleteOutcome { name, version: None, result: Err(error) });
+                        continue;
+                    }
+                };
+                futures_util::pin_mut!(history);
+                while let Some(entry) = history.next().await {
+                    match entry {
+                        Ok((entry, _)) => yield Ok((entry.name, entry.version, Some(entry.id))),
+                        Err(error) => {
+                            yield Err(DeleteOutcome {
+                                name: name.clone(), version: None, result: Err(error),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            for prefix in spec.prefixes {
+                if let Err(error) = self.write_target() {
+                    yield Err(DeleteOutcome {
+                        name: prefix.to_string(), version: None, result: Err(error),
+                    });
+                    continue;
+                }
+                let entries = self.list(Some(prefix), false);
+                futures_util::pin_mut!(entries);
+                while let Some(entry) = entries.next().await {
+                    match entry {
+                        Ok((entry, _)) if entry.name.starts_with(prefix) => {
+                            yield Ok((entry.name, entry.version, Some(entry.id)));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            yield Err(DeleteOutcome {
+                                name: prefix.to_string(), version: None, result: Err(error),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
         };
-
-        if spec.names.is_empty()
-            && spec.versions.is_empty()
-            && spec.all_versions.is_empty()
-            && spec.prefixes.is_empty()
-        {
-            return result;
-        }
-
-        // Resolve write layer once for the whole batch.
-        let (layer_idx, layer) = match self.write_target() {
-            Ok(target) => target,
-            Err(error) => {
-                result.errors.push(("batch_delete".into(), error));
-                return result;
-            }
-        };
-
-        // Collect all targets keyed by (canonical_name, version) to
-        // deduplicate across fields while allowing multiple versions of
-        // the same item.
-        let mut targets: HashMap<(String, LdsTimestamp), Uuid> = HashMap::new();
-
-        // -- prefixes -------------------------------------------------------
-        for prefix in &spec.prefixes {
-            match self
-                .list(Some(prefix), false)
-                .try_collect::<Vec<_>>()
-                .await
-            {
-                Ok(entries) => {
-                    for (entry, _layer_idx) in entries {
-                        targets
-                            .entry((entry.name, entry.version))
-                            .or_insert(entry.id);
-                    }
-                }
-                Err(e) => {
-                    result.errors.push((format!("prefix:{prefix}"), e));
-                }
-            }
-        }
-
-        // -- all_versions ---------------------------------------------------
-        for name_str in &spec.all_versions {
-            let raw = name_str.to_string();
-            let canonical = match validate_write_target(&raw, layer) {
-                Ok(c) => c,
-                Err(e) => { result.errors.push((raw, e)); continue; }
+        targets.map(move |target| async move {
+            let (name, version, id) = match target {
+                Ok(target) => target,
+                Err(outcome) => return outcome,
             };
-            let stream = match self.get_history(&canonical, true) {
-                Ok(s) => s,
-                Err(e) => { result.errors.push((canonical, e)); continue; }
-            };
-            match stream.try_collect::<Vec<_>>().await {
-                Ok(entries) => {
-                    for (entry, _layer_idx) in entries {
-                        if !entry.is_deleted {
-                            targets
-                                .entry((entry.name, entry.version))
-                                .or_insert(entry.id);
+            let result = async {
+                let (layer_idx, _) = self.write_target()?;
+                let id = match id {
+                    Some(id) => id,
+                    None => {
+                        let prefix = version_prefix(&name, &version);
+                        let entries = self.version_entry_stream(&name, &prefix, true);
+                        futures_util::pin_mut!(entries);
+                        match entries.next().await {
+                            Some(entry) => entry?.0.id,
+                            None => return Err(LiminalDsError::ItemNotFound { name: name.clone() }),
                         }
                     }
-                }
-                Err(e) => {
-                    result.errors.push((canonical, e));
-                }
-            }
-        }
-
-        // -- versions (explicit (name, version, optional id) tuples) ---------
-        let mut versioned_lookups: Vec<(String, LdsTimestamp)> = Vec::new();
-        for (name_str, version, maybe_id) in &spec.versions {
-            let raw = name_str.to_string();
-            match validate_write_target(&raw, layer) {
-                Ok(canonical) => {
-                    let key = (canonical.clone(), (*version).clone());
-                    if !targets.contains_key(&key) {
-                        if let Some(id) = maybe_id {
-                            // Caller already knows the id — skip LIST.
-                            targets.insert(key, *id);
-                        } else {
-                            versioned_lookups.push((canonical, (*version).clone()));
-                        }
-                    }
-                }
-                Err(e) => {
-                    result.errors.push((raw, e));
-                }
-            }
-        }
-
-        if !versioned_lookups.is_empty() {
-            let store = self.clone();
-            let vlookup_results: Vec<(String, LdsTimestamp, Result<Option<Uuid>, LiminalDsError>)> =
-                stream::iter(versioned_lookups)
-                    .map(|(canonical, version)| {
-                        let store = store.clone();
-                        async move {
-                            let s3_prefix = format!("objects/{canonical}.{version}.");
-                            let stream = store.version_entry_stream(&canonical, &s3_prefix, true);
-                            futures_util::pin_mut!(stream);
-                            let res = match stream.next().await {
-                                Some(Ok((entry, _))) => Ok(Some(entry.id)),
-                                Some(Err(e)) => Err(e),
-                                None => Ok(None),
-                            };
-                            (canonical, version, res)
-                        }
-                    })
-                    .buffer_unordered(concurrency)
-                    .collect()
-                    .await;
-
-            for (canonical, version, res) in vlookup_results {
-                match res {
-                    Ok(Some(id)) => {
-                        targets.insert((canonical, version), id);
-                    }
-                    Ok(None) => {
-                        let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
-                        result.errors.push((canonical, err));
-                    }
-                    Err(e) => {
-                        result.errors.push((canonical, e));
-                    }
-                }
-            }
-        }
-
-        // -- names (latest version of each) ---------------------------------
-        let mut name_set: HashSet<String> = HashSet::with_capacity(spec.names.len());
-        for name_str in &spec.names {
-            let raw = name_str.to_string();
-            match validate_write_target(&raw, layer) {
-                Ok(canonical) => {
-                    name_set.insert(canonical);
-                }
-                Err(e) => {
-                    result.errors.push((raw, e));
-                }
-            }
-        }
-        let name_lookups: Vec<String> = name_set.into_iter().collect();
-
-        let store = self.clone();
-        let lookup_results: Vec<(String, Result<Option<(LdsTimestamp, Uuid)>, LiminalDsError>)> =
-            stream::iter(name_lookups)
-                .map(|canonical| {
-                    let store = store.clone();
-                    async move {
-                        let res = store.resolve_latest_version_key(&canonical).await;
-                        (canonical, res)
-                    }
-                })
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
-
-        for (canonical, res) in lookup_results {
-            match res {
-                Ok(Some((version, id))) => {
-                    targets.insert((canonical, version), id);
-                }
-                Ok(None) => {
-                    let err = LiminalDsError::ItemNotFound { name: canonical.clone() };
-                    result.errors.push((canonical, err));
-                }
-                Err(e) => {
-                    result.errors.push((canonical, e));
-                }
-            }
-        }
-
-        if targets.is_empty() {
-            return result;
-        }
-
-        // All targets are already validated/canonical — collect them directly.
-        let valid_targets: Vec<(String, LdsTimestamp, Uuid)> = targets
-            .into_iter()
-            .map(|((name, version), id)| (name, version, id))
-            .collect();
-
-        // Write deletion markers concurrently, reusing the pre-resolved
-        // layer index to avoid redundant resolution per iteration.
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let store = self.clone();
-
-        let mut handles = Vec::with_capacity(valid_targets.len());
-        for (name, version, id) in valid_targets {
-            let sem = semaphore.clone();
-            let store = store.clone();
-
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .expect("batch_delete semaphore closed unexpectedly");
-
-                match store.write_deletion_marker_to(&name, &version, &id, layer_idx).await {
-                    Ok(()) => Ok(name),
-                    Err(e) => Err((name, e)),
-                }
-            }));
-        }
-
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(name)) => result.deleted.push(name),
-                Ok(Err((name, err))) => result.errors.push((name, err)),
-                Err(e) => result.errors.push(("(unknown)".to_string(), LiminalDsError::Storage(format!("batch task panicked: {e}")))),
-            }
-        }
-
-        result.deleted.sort();
-        result.errors.sort_by(|(a, _), (b, _)| a.cmp(b));
-        info!(
-            deleted = result.deleted.len(),
-            errors = result.errors.len(),
-            total_ms = t.elapsed().as_millis() as u64,
-            "batch_delete completed",
-        );
-        result
+                };
+                self.write_deletion_marker_to(&name, &version, &id, layer_idx).await
+            }.await;
+            DeleteOutcome { name, version: Some(version), result }
+        }).buffer_unordered(concurrency)
     }
 
     // -- Batch API ------------------------------------------------------------
@@ -1429,48 +1271,84 @@ impl LiminalDS {
     }
 }
 
+/// Shared merge view for flat leaves and hierarchical entries, without
+/// allocating index keys or inventing leaf metadata for directories.
+trait MergeEntry: Send {
+    fn key_prefix(&self) -> (&str, &[u8]);
+    fn leaf(&self) -> Option<&ListEntry>;
+}
+
+impl MergeEntry for ListEntry {
+    fn key_prefix(&self) -> (&str, &[u8]) {
+        (&self.name, b".LDS")
+    }
+
+    fn leaf(&self) -> Option<&ListEntry> {
+        Some(self)
+    }
+}
+
+impl MergeEntry for PrefixEntry<ListEntry> {
+    fn key_prefix(&self) -> (&str, &[u8]) {
+        match self {
+            PrefixEntry::Directory(prefix) => (prefix, b""),
+            PrefixEntry::Leaf(entry) => entry.key_prefix(),
+        }
+    }
+
+    fn leaf(&self) -> Option<&ListEntry> {
+        match self {
+            PrefixEntry::Directory(_) => None,
+            PrefixEntry::Leaf(entry) => Some(entry),
+        }
+    }
+}
+
 /// Wrapper for the min-heap: reversed index-key order through the version
 /// so `BinaryHeap` (a max-heap) yields the smallest key first.
-struct HeapItem {
-    entry: ListEntry,
+struct HeapItem<T> {
+    entry: T,
     layer_idx: usize,
     /// Index into the `streams` vec so we know which stream to pull from next.
     stream_idx: usize, // not part of Ord — used only for stream bookkeeping
 }
 
-impl PartialEq for HeapItem {
+impl<T: MergeEntry> PartialEq for HeapItem<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.entry == other.entry
+        self.cmp(other).is_eq()
     }
 }
-impl Eq for HeapItem {}
+impl<T: MergeEntry> Eq for HeapItem<T> {}
 
-impl PartialOrd for HeapItem {
+impl<T: MergeEntry> PartialOrd for HeapItem<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for HeapItem {
+impl<T: MergeEntry> Ord for HeapItem<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reverse index-key order through the version for the max-heap.
         // Include the delimiter so distinct names follow backend key order;
         // it is forbidden inside names, so equal sequences mean equal names.
         // Break ties by layer_idx (higher layer wins).
-        other.entry.name.bytes().chain(b".LDS".iter().copied())
-            .cmp(self.entry.name.bytes().chain(b".LDS".iter().copied()))
-            .then_with(|| other.entry.cmp(&self.entry))
+        let (name, suffix) = self.entry.key_prefix();
+        let (other_name, other_suffix) = other.entry.key_prefix();
+        other_name.bytes().chain(other_suffix.iter().copied())
+            .cmp(name.bytes().chain(suffix.iter().copied()))
+            .then_with(|| other.entry.leaf().cmp(&self.entry.leaf()))
             .then(self.layer_idx.cmp(&other.layer_idx))
     }
 }
 
 /// K-way merge of k sorted streams into a single globally-sorted stream.
 ///
-/// Each input stream must yield `(ListEntry, layer_idx)` pairs in sorted
-/// index-key order through the version. The output preserves that order.
-fn kway_merge<'a>(
-    streams: Vec<Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>>,
-) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
+/// Each input stream must yield `(entry, layer_idx)` pairs in byte order of
+/// directory prefixes or leaf index keys through the version. Directories and
+/// leaves are merged together, with one head per layer.
+fn kway_merge<'a, T: MergeEntry + 'a>(
+    streams: Vec<Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>>>,
+) -> Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>> {
     Box::pin(try_stream! {
         let mut streams = streams;
         let mut heap = BinaryHeap::new();
@@ -1494,7 +1372,8 @@ fn kway_merge<'a>(
     })
 }
 
-/// Adjacency-based dedup over a globally sorted stream of `(ListEntry, layer_idx)`.
+/// Adjacency-based dedup over a globally sorted stream of leaves and optional
+/// directories. Equal directory prefixes are deduplicated as adjacent groups.
 ///
 /// This deduplicates cross-layer duplicates of the same `(name, version)` pair
 /// — it does **not** collapse multiple versions of the same item down to the
@@ -1506,49 +1385,56 @@ fn kway_merge<'a>(
 /// - Highest `layer_idx` wins across layers.
 /// - Deletion markers win within the same layer.
 /// - If the winner is a deletion and `include_deleted` is false, it is skipped.
-fn adjacency_dedup<'a>(
-    stream: Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>>,
+fn adjacency_dedup<'a, T: MergeEntry + 'a>(
+    stream: Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>>,
     include_deleted: bool,
-) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + 'a>> {
+) -> Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>> {
     Box::pin(try_stream! {
         let mut stream = stream;
-        let mut current: Option<(ListEntry, usize)> = None;
+        let mut current: Option<(T, usize)> = None;
 
         while let Some(result) = stream.next().await {
             let (entry, layer_idx) = result?;
 
             if let Some((ref cur_entry, cur_layer)) = current {
-                if cur_entry.name == entry.name && cur_entry.version == entry.version {
-                    // Same (name, version) — apply LWW.
-                    let replace = if layer_idx != cur_layer {
-                        layer_idx > cur_layer
-                    } else if entry.is_deleted != cur_entry.is_deleted {
-                        // Same layer: deletion marker wins over live.
-                        entry.is_deleted
-                    } else {
-                        // Same layer, same liveness — deterministic
-                        // tie-break on max UUID (pathological duplicate).
-                        if cur_entry.id != entry.id {
-                            warn!(
-                                name = %entry.name,
-                                version = %entry.version,
-                                id_a = %cur_entry.id,
-                                id_b = %entry.id,
-                                layer = cur_layer,
-                                "duplicate live objects for same (name, version) on one layer; \
-                                 picking max UUID"
-                            );
-                        }
-                        entry.id > cur_entry.id
-                    };
-                    if replace {
-                        current = Some((entry, layer_idx));
-                    }
+                if cur_entry.leaf().is_none() && entry.leaf().is_none()
+                    && cur_entry.key_prefix() == entry.key_prefix()
+                {
                     continue;
+                }
+                if let (Some(cur_entry), Some(leaf)) = (cur_entry.leaf(), entry.leaf()) {
+                    if cur_entry.name == leaf.name && cur_entry.version == leaf.version {
+                        // Same (name, version) — apply LWW.
+                        let replace = if layer_idx != cur_layer {
+                            layer_idx > cur_layer
+                        } else if leaf.is_deleted != cur_entry.is_deleted {
+                            // Same layer: deletion marker wins over live.
+                            leaf.is_deleted
+                        } else {
+                            // Same layer, same liveness — deterministic
+                            // tie-break on max UUID (pathological duplicate).
+                            if cur_entry.id != leaf.id {
+                                warn!(
+                                    name = %leaf.name,
+                                    version = %leaf.version,
+                                    id_a = %cur_entry.id,
+                                    id_b = %leaf.id,
+                                    layer = cur_layer,
+                                    "duplicate live objects for same (name, version) on one layer; \
+                                     picking max UUID"
+                                );
+                            }
+                            leaf.id > cur_entry.id
+                        };
+                        if replace {
+                            current = Some((entry, layer_idx));
+                        }
+                        continue;
+                    }
                 }
                 // Different key — emit the previous winner.
                 let (winner, winner_layer) = current.take().unwrap();
-                if include_deleted || !winner.is_deleted {
+                if include_deleted || !winner.leaf().is_some_and(|leaf| leaf.is_deleted) {
                     yield (winner, winner_layer);
                 }
             }
@@ -1557,7 +1443,7 @@ fn adjacency_dedup<'a>(
 
         // Emit the final buffered entry.
         if let Some((winner, winner_layer)) = current {
-            if include_deleted || !winner.is_deleted {
+            if include_deleted || !winner.leaf().is_some_and(|leaf| leaf.is_deleted) {
                 yield (winner, winner_layer);
             }
         }
@@ -1565,7 +1451,7 @@ fn adjacency_dedup<'a>(
 }
 
 /// Validate that `user_metadata["parents"]`, if present, is an array of
-/// absolute versioned `lds://` URIs.
+/// versioned URIs, relative within the same store or absolute across stores.
 fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), LiminalDsError> {
     let parents = match user_metadata.get("parents") {
         None => return Ok(()),
@@ -1590,16 +1476,18 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
             }
         };
 
-        let parsed = LdsUri::parse(uri_str).map_err(|e| LiminalDsError::InvalidParentUri {
-            uri: uri_str.to_string(),
-            reason: e.to_string(),
-        })?;
+        let parsed = reject_non_lds_scheme(uri_str)
+            .and_then(|()| LdsUri::parse(uri_str))
+            .map_err(|e| LiminalDsError::InvalidParentUri {
+                uri: uri_str.to_string(),
+                reason: e.to_string(),
+            })?;
 
         if !parsed.is_absolute() {
-            return Err(LiminalDsError::InvalidParentUri {
+            validate_item_name(&parsed.name).map_err(|e| LiminalDsError::InvalidParentUri {
                 uri: uri_str.to_string(),
-                reason: "parent URI must be absolute (lds://...)".to_string(),
-            });
+                reason: e.to_string(),
+            })?;
         }
 
         if !parsed.is_versioned() {
@@ -1745,7 +1633,8 @@ async fn resolve_seed(
 /// - `name` — item name or absolute `lds://` URI to start from. Bare names
 ///   (e.g. `"features/extraction"`) are resolved by trying each store in
 ///   order and using the first match. Absolute URIs are resolved via
-///   longest-prefix matching as before.
+///   longest-prefix matching. Relative parents resolve within the child's store;
+///   absolute parents resolve across all supplied stores.
 /// - `version` — optional version to pin the seed lookup. If `name` is a
 ///   versioned URI and `version` is also provided, returns
 ///   `ConflictingVersion`.
@@ -1821,10 +1710,15 @@ pub async fn get_lineage(
     // Cycle safety: `graph.contains_key()` checks prevent re-visiting nodes,
     // so cycles in metadata (A→B→A) terminate without infinite loops.
     //
-    // Alias map: tracks original_uri → canonical_uri so we can correctly
-    // detect visited nodes and back-fill children edges.
-    let mut aliases: HashMap<String, String> = HashMap::new();
-    let mut frontier: Vec<String> = parents;
+    // Absolute URIs have the same meaning across stores; relative URIs
+    // identify parents only within the referring store.
+    type AliasKey = (Option<usize>, String);
+    let alias_key = |origin: usize, text: &str, parsed: &LdsUri| -> AliasKey {
+        ((!parsed.is_absolute()).then_some(origin), text.to_owned())
+    };
+    let mut aliases: HashMap<AliasKey, String> = HashMap::new();
+    let mut frontier: Vec<(usize, String)> = parents.into_iter()
+        .map(|uri| (store_idx, uri)).collect();
     let mut current_depth: usize = 0;
 
     while !frontier.is_empty() {
@@ -1835,23 +1729,33 @@ pub async fn get_lineage(
         }
 
         // Resolve all unvisited parent URIs, grouped by store.
-        let mut name_by_store: HashMap<usize, Vec<(String, String, Option<LdsTimestamp>)>> =
+        let mut name_by_store: HashMap<usize, Vec<(AliasKey, String, Option<LdsTimestamp>)>> =
             HashMap::new();
 
-        for parent_uri in &frontier {
-            if graph.contains_key(parent_uri) || aliases.contains_key(parent_uri) {
+        for (origin, parent_uri) in &frontier {
+            if graph.contains_key(parent_uri) {
                 continue;
             }
-            let (si, name, version) = resolve_uri_multi_store(parent_uri, stores)?;
+            let parsed = LdsUri::parse(parent_uri)?;
+            let key = alias_key(*origin, parent_uri, &parsed);
+            if aliases.contains_key(&key) {
+                continue;
+            }
+            let (si, name, version) = if parsed.is_absolute() {
+                resolve_uri_multi_store(parent_uri, stores)?
+            } else {
+                let (name, version) = resolve_read_target(parent_uri, None, &stores[*origin].layers)?;
+                (*origin, name, version)
+            };
             name_by_store
                 .entry(si)
                 .or_default()
-                .push((parent_uri.clone(), name, version));
+                .push((key, name, version));
         }
 
         // Build futures per store and run them all concurrently.
-        // Each future returns Vec<(uri_string, store_idx, Result<(SystemMetadata, usize)>)>.
-        type FetchResult = Vec<(String, usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
+        // Each result retains the alias scope and written URI alongside the resolved store.
+        type FetchResult = Vec<(AliasKey, usize, Result<(SystemMetadata, usize), LiminalDsError>)>;
         let mut fetch_futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = FetchResult> + Send + '_>>> =
             Vec::new();
 
@@ -1860,7 +1764,7 @@ pub async fn get_lineage(
                 .iter()
                 .map(|(_, name, version)| (name.clone(), *version))
                 .collect();
-            let uri_strings: Vec<String> = items.iter().map(|(uri, _, _)| uri.clone()).collect();
+            let alias_keys: Vec<AliasKey> = items.iter().map(|(key, _, _)| key.clone()).collect();
             let store = stores[si];
             fetch_futures.push(Box::pin(async move {
                 let refs: Vec<(&str, Option<LdsTimestamp>)> = batch_items_owned
@@ -1868,10 +1772,10 @@ pub async fn get_lineage(
                     .map(|(n, v)| (n.as_str(), *v))
                     .collect();
                 let results = store.batch_get_metadata(&refs, concurrency).await;
-                uri_strings
+                alias_keys
                     .into_iter()
                     .zip(results)
-                    .map(|(uri, r)| (uri, si, r))
+                    .map(|(key, r)| (key, si, r))
                     .collect()
             }));
         }
@@ -1879,18 +1783,18 @@ pub async fn get_lineage(
         let all_results = futures_util::future::join_all(fetch_futures).await;
 
         // Process results and build next frontier.
-        let mut next_frontier: Vec<String> = Vec::new();
+        let mut next_frontier: Vec<(usize, String)> = Vec::new();
 
         for batch in all_results {
-            for (parent_uri, si, result) in batch {
-                if graph.contains_key(&parent_uri) || aliases.contains_key(&parent_uri) {
+            for (key, si, result) in batch {
+                if graph.contains_key(&key.1) || aliases.contains_key(&key) {
                     continue;
                 }
 
                 let (meta, layer_idx) = result.map_err(|e| {
                     LiminalDsError::Storage(format!(
                         "failed to fetch metadata for parent '{}': {}",
-                        parent_uri, e
+                        &key.1, e
                     ))
                 })?;
 
@@ -1900,25 +1804,13 @@ pub async fn get_lineage(
                 let canonical_uri =
                     LdsUri::absolute(layer, &meta.name, &meta.version).to_string();
 
-                // Record alias if the original URI differs from canonical.
-                if parent_uri != canonical_uri {
-                    aliases.insert(parent_uri, canonical_uri.clone());
+                aliases.insert(key, canonical_uri.clone());
+                if graph.contains_key(&canonical_uri) {
+                    continue;
                 }
 
-                let raw_parents = extract_parents(&meta);
-                next_frontier.extend(
-                    raw_parents
-                        .iter()
-                        .filter(|p| !graph.contains_key(*p) && !aliases.contains_key(*p))
-                        .cloned(),
-                );
-
-                // Store canonical parent URIs so that node.parents keys
-                // match graph keys directly (resolve through alias map).
-                let parents = raw_parents
-                    .into_iter()
-                    .map(|p| aliases.get(&p).cloned().unwrap_or(p))
-                    .collect();
+                let parents = extract_parents(&meta);
+                next_frontier.extend(parents.iter().cloned().map(|p| (si, p)));
 
                 graph.insert(
                     canonical_uri,
@@ -1940,14 +1832,33 @@ pub async fn get_lineage(
     }
 
     // 7. Post-process: resolve any remaining non-canonical parent URIs.
-    // Parents are canonicalized at insertion time using aliases known at that
-    // BFS level, but earlier nodes (e.g. the seed) may reference parents
-    // whose aliases were discovered in later levels.
-    if !aliases.is_empty() {
-        for node in graph.values_mut() {
-            for parent in &mut node.parents {
-                if let Some(canonical) = aliases.get(parent.as_str()) {
-                    *parent = canonical.clone();
+    // At a depth cutoff, a relative parent may already be fetched under another
+    // spelling. Index only existing nodes, including the seed, within their store.
+    {
+        let mut fetched = HashMap::new();
+        if !frontier.is_empty() {
+            for (uri, node) in &graph {
+                fetched.insert(
+                    (node.store_idx, node.metadata.name.clone(), node.metadata.version),
+                    uri.clone(),
+                );
+            }
+        }
+        // Keep unfetched parents as written. Absolute aliases are shared;
+        // relative aliases and fetched-name lookups stay within their store.
+        if !aliases.is_empty() || !fetched.is_empty() {
+            for node in graph.values_mut() {
+                for parent in &mut node.parents {
+                    let Ok(parsed) = LdsUri::parse(parent) else { continue };
+                    let canonical = aliases.get(&alias_key(node.store_idx, parent, &parsed)).or_else(|| {
+                        if fetched.is_empty() || parsed.is_absolute() {
+                            return None;
+                        }
+                        fetched.get(&(node.store_idx, parsed.name, parsed.version?))
+                    });
+                    if let Some(canonical) = canonical {
+                        *parent = canonical.clone();
+                    }
                 }
             }
         }
@@ -1987,11 +1898,17 @@ pub async fn get_lineage(
             .map(|((si, name), node_uris)| {
                 let store = stores[si].clone();
                 async move {
-                    let versions: Result<Vec<_>, _> = match store.get_history(&name, true) {
-                        Ok(stream) => stream.try_collect().await,
-                        Err(e) => Err(e),
-                    };
-                    (node_uris, versions)
+                    let latest: Result<_, LiminalDsError> = async {
+                        let mut history = store.get_history(&name, true)?;
+                        let mut latest = None;
+                        while let Some((entry, _)) = history.try_next().await? {
+                            if !entry.is_deleted {
+                                latest = Some(entry.version);
+                            }
+                        }
+                        Ok(latest)
+                    }.await;
+                    (node_uris, latest)
                 }
             })
             .collect();
@@ -2001,14 +1918,8 @@ pub async fn get_lineage(
             .collect()
             .await;
 
-        for (node_uris, versions_result) in results {
-            if let Ok(versions) = versions_result {
-                // Find latest non-deleted version.
-                let latest = versions
-                    .iter()
-                    .rev()
-                    .find(|(entry, _)| !entry.is_deleted)
-                    .map(|(entry, _)| entry.version);
+        for (node_uris, latest_result) in results {
+            if let Ok(latest) = latest_result {
                 for node_uri in &node_uris {
                     if let Some(node) = graph.get_mut(node_uri) {
                         node.latest_version = latest;

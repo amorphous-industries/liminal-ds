@@ -140,7 +140,7 @@ async fn test_get_respects_deletion() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "sensor",
             Bytes::from_static(b"data"),
@@ -150,7 +150,7 @@ async fn test_get_respects_deletion() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor", None).await.expect("delete should succeed");
+    store.delete("sensor", &deleted_metadata.version).await.expect("delete should succeed");
 
     let result = store.get("sensor", None).await;
     assert!(
@@ -290,7 +290,7 @@ async fn test_get_metadata_respects_deletion() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    store
+    let deleted_metadata = store
         .put(
             "sensor",
             Bytes::from_static(b"data"),
@@ -302,7 +302,7 @@ async fn test_get_metadata_respects_deletion() {
         .await
         .expect("put should succeed");
 
-    store.delete("sensor", None).await.expect("delete should succeed");
+    store.delete("sensor", &deleted_metadata.version).await.expect("delete should succeed");
 
     let result = store.get_metadata("sensor", None).await;
     assert!(

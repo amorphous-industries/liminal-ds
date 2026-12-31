@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::object_key::{data_key, metadata_key};
 use liminal_ds::{ContentType, LiminalDS, Location};
-use liminal_ds_deleter::hard_delete;
+use liminal_ds_deleter::{hard_delete, HardDeleteStatus};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -28,12 +28,13 @@ async fn hard_delete_removes_all_versions_and_markers() {
             .unwrap();
         written.push(metadata);
     }
-    store.delete(&second, None).await.unwrap();
+    store.delete(&second, &written[2].version).await.unwrap();
     let layer = &store.layers()[0];
     let Location::S3 {
         bucket,
         prefix: key_prefix,
-    } = layer.location() else {
+    } = layer.location()
+    else {
         panic!("expected S3 location");
     };
     let join_key = |key: &str| {
@@ -76,42 +77,57 @@ async fn hard_delete_removes_all_versions_and_markers() {
         keys
     };
     let snapshot = snapshot_keys().await;
-    let narrower = hard_delete(&store, &format!("{first}."), true).await.unwrap();
-    assert!(narrower.items.is_empty());
+    let narrower_target = format!("{first}.");
+    let narrower = hard_delete(&store, &narrower_target, true).await.unwrap();
+    futures_util::pin_mut!(narrower);
+    assert!(narrower.try_next().await.unwrap().is_none());
 
     let dry = hard_delete(&store, &prefix, true).await.unwrap();
-    assert_eq!(dry.items.len(), 2);
-    assert_eq!(dry.items[0].name, first);
-    assert_eq!(dry.items[0].versions_found, 2);
-    assert!(dry.items[0].logical_delete_performed);
-    assert_eq!(dry.items[1].name, second);
-    assert_eq!(dry.items[1].versions_found, 1);
-    assert!(!dry.items[1].logical_delete_performed);
-    assert_eq!(dry.total_keys_deleted, snapshot.len() + 1);
-    assert_eq!(
-        dry.items
-            .iter()
-            .map(|item| item.keys_targeted)
-            .sum::<usize>(),
-        dry.total_keys_deleted
-    );
-    assert_eq!(dry.total_keys_failed, 0);
-    assert!(dry.failed_keys.is_empty());
-    assert!(dry.errors.is_empty());
+    futures_util::pin_mut!(dry);
+    let mut planned = 0;
+    let mut planned_keys = 0;
+    while let Some(outcome) = dry.try_next().await.unwrap() {
+        assert_eq!(outcome.name, written[planned].name);
+        assert_eq!(outcome.version, written[planned].version.to_string());
+        let HardDeleteStatus::Planned { key_count } = outcome.result else {
+            panic!("expected a planned version");
+        };
+        assert_eq!(key_count, 4);
+        planned += 1;
+        planned_keys += key_count;
+    }
+    assert_eq!(planned, 3);
+    assert_eq!(planned_keys, snapshot.len() + 2);
     let after_dry: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
     assert_eq!(before, after_dry);
     assert_eq!(snapshot_keys().await, snapshot);
 
     let real = hard_delete(&store, &prefix, false).await.unwrap();
-    assert_eq!(real.total_keys_deleted, dry.total_keys_deleted);
-    assert_eq!(real.total_keys_failed, 0);
-    assert!(real.failed_keys.is_empty());
-    assert!(real.errors.is_empty());
-    assert!(real.items[0].logical_delete_performed);
-    assert!(!real.items[1].logical_delete_performed);
+    futures_util::pin_mut!(real);
+    let mut removed = 0;
+    let mut deleted_keys = 0;
+    while let Some(outcome) = real.try_next().await.unwrap() {
+        assert_eq!(outcome.name, written[removed].name);
+        assert_eq!(outcome.version, written[removed].version.to_string());
+        let HardDeleteStatus::Removed {
+            keys_deleted,
+            failed_keys,
+        } = outcome.result
+        else {
+            panic!("expected a removed version");
+        };
+        assert!(failed_keys.is_empty());
+        deleted_keys += keys_deleted.len();
+        removed += 1;
+    }
+    assert_eq!(removed, 3);
+    assert_eq!(deleted_keys, planned_keys);
 
     let remaining: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
     assert!(remaining.is_empty(), "remaining entries: {remaining:?}");
     let remaining_keys = snapshot_keys().await;
-    assert!(remaining_keys.is_empty(), "remaining keys: {remaining_keys:?}");
+    assert!(
+        remaining_keys.is_empty(),
+        "remaining keys: {remaining_keys:?}"
+    );
 }

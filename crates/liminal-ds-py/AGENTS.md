@@ -18,7 +18,7 @@ with native extension `liminal_ds._liminal_ds`.
 ## Python API
 
 Operations are awaitable except constructors, properties, URI/time helpers,
-and the async iterators returned by listing/history.
+and the async iterators returned by listing/history and batch deletion.
 
 - Construct synchronously with `LiminalDS(layers)`, or prefer
   `await LiminalDS.create(layers)` in async code. The `layers` property returns
@@ -40,7 +40,7 @@ and the async iterators returned by listing/history.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
   hierarchical=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;
-  `hierarchical` yields directory/leaf entries.
+  `hierarchical` interleaves directories and leaves in one byte-ordered stream.
 - `get_history(name, fetch_metadata=False, include_deleted=False)` yields one
   item's history with the same lightweight/full-metadata choice.
 - Python-only `batch_get(uris, *, concurrency=None)` auto-deserializes;
@@ -49,9 +49,14 @@ and the async iterators returned by listing/history.
   per-item exception objects on failure.
 - `delete(name, version)` logically deletes exactly one version, named
   explicitly; deleting "the latest" or a whole name is not supported. Use
+  `delete_by_id(id)` deletes one version by its hex UUID string. Use
   `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
-  for batches: explicit `(name, version)` or `(name, version, id)` tuples, all
-  live versions by name, or live items by prefix. Returns `deleted` and `errors` lists.
+  for batches: explicit `(name, version)` pairs (looked up to resolve the
+  winning UUID), all live versions by name, or live items by prefix. Returns an
+  async iterator of per-item outcome dicts with `name`, `version` (timestamp string or `None`),
+  and `error` (message or `None` on success). Outcomes stream as writes finish,
+  in any order, with memory bounded by concurrency (default 16); duplicate
+  targets each produce an outcome.
 - Module-level `get_lineage(stores, name, *, version=None, depth=None,
   check_fresh=False, concurrency=None)` returns a URI-keyed ancestry graph.
   `lds_to_datetime` and `datetime_to_lds` convert timestamps.
