@@ -406,7 +406,7 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(outcome["name"], version["name"]);
         assert_eq!(outcome["version"], version["version"]);
         assert_eq!(outcome["status"], "planned");
-        assert_eq!(outcome["key_count"], 4);
+        assert_eq!(outcome["key_count"], 5);
     }
     assert_eq!(stderr, "removed: 0; planned: 4; skipped: 0; failed: 0; keys deleted: 0; keys failed: 0\n");
     let after = json_lines(&run(&listing_args))?;
@@ -425,10 +425,10 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(outcome["name"], version["name"]);
         assert_eq!(outcome["version"], version["version"]);
         assert_eq!(outcome["status"], "removed");
-        assert_eq!(outcome["keys_deleted"].as_array().unwrap().len(), 4);
+        assert_eq!(outcome["keys_deleted"].as_array().unwrap().len(), 5);
         assert_eq!(outcome["failed_keys"], json!([]));
     }
-    assert_eq!(stderr, "removed: 4; planned: 0; skipped: 0; failed: 0; keys deleted: 16; keys failed: 0\n");
+    assert_eq!(stderr, "removed: 4; planned: 0; skipped: 0; failed: 0; keys deleted: 20; keys failed: 0\n");
     let empty_listing = run(&listing_args);
     assert_eq!(empty_listing, "");
     Ok(())
