@@ -6,7 +6,7 @@ use liminal_ds::{
         data_key, metadata_key, object_key, staging_head_key, staging_prefix, staging_segment_key,
         stream_event_key,
     },
-    ContentType, LdsUri, LdsVersion, LiminalDS, LiminalDsError,
+    ContentType, FollowEvent, LdsUri, LdsVersion, LiminalDS, LiminalDsError,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -74,7 +74,7 @@ async fn local_stream_sync_and_commit_round_trip() {
     let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
     let name = "streams/raw.bin";
     let user_metadata = json!({"owner": "stream-test"});
-    let mut writer = store
+    let (mut writer, _reader) = store
         .create_stream(name, binary_type(), user_metadata.clone())
         .await
         .unwrap();
@@ -143,6 +143,198 @@ async fn local_stream_sync_and_commit_round_trip() {
     assert!(entries.try_next().await.unwrap().is_none());
 }
 
+#[tokio::test]
+async fn local_stream_follow_with_reader_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (mut writer, mut reader) = store
+        .create_stream("follow", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let mut follower = store.follow_stream(&writer.uri().to_string(), 0).unwrap();
+    drop(store); // Both handles and the follower own their state.
+
+    for segment in [b"first".as_slice(), b"second".as_slice()] {
+        writer.append(segment);
+        writer.sync().await.unwrap();
+        reader.changed().await;
+    }
+    for expected in [b"first".as_slice(), b"second".as_slice()] {
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), expected),
+            _ => panic!("expected synced bytes"),
+        }
+        match reader.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), expected),
+            _ => panic!("expected synced reader bytes"),
+        }
+    }
+    assert!(matches!(reader.next().await.unwrap(), FollowEvent::Pending));
+    assert!(matches!(
+        follower.next().await.unwrap(),
+        FollowEvent::Pending
+    ));
+
+    writer.append(b"third");
+    writer.sync().await.unwrap();
+    reader.changed().await;
+    writer.append(b"tail");
+    writer.commit().await.unwrap();
+    reader.changed().await;
+    // Once closed, repeated waits must also resolve without a new notification.
+    reader.changed().await;
+
+    let mut rest = Vec::new();
+    loop {
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => rest.extend_from_slice(&bytes),
+            FollowEvent::Committed(metadata) => {
+                assert_eq!(metadata.size, 20);
+                break;
+            }
+            _ => panic!("expected remaining bytes or commit"),
+        }
+    }
+    assert_eq!(rest, b"thirdtail");
+    let mut reader_rest = Vec::new();
+    loop {
+        match reader.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => reader_rest.extend_from_slice(&bytes),
+            FollowEvent::Committed(metadata) => {
+                assert_eq!(metadata.size, 20);
+                break;
+            }
+            _ => panic!("expected remaining reader bytes or commit"),
+        }
+    }
+    assert_eq!(reader_rest, rest);
+    assert!(matches!(reader.next().await.unwrap(), FollowEvent::Committed(_)));
+    for _ in 0..2 {
+        assert!(matches!(
+            follower.next().await.unwrap(),
+            FollowEvent::Committed(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn local_stream_follow_crosses_commit_after_staging_removal() {
+    const MAX_CHUNK: usize = 8 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (mut writer, _reader) = store
+        .create_stream("cross-commit", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let version = *writer.version();
+    let mut follower = store.follow_stream(&writer.uri().to_string(), 0).unwrap();
+    writer.append(b"prefix");
+    writer.sync().await.unwrap();
+    match follower.next().await.unwrap() {
+        FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), b"prefix"),
+        _ => panic!("expected staged prefix"),
+    }
+    assert!(matches!(
+        follower.next().await.unwrap(),
+        FollowEvent::Pending
+    ));
+
+    let payload: Vec<u8> = (0..(2 * MAX_CHUNK + 137))
+        .map(|offset| (offset % 251) as u8)
+        .collect();
+    writer.append(&payload);
+    writer.sync().await.unwrap();
+    writer.commit().await.unwrap();
+    // Simulate disposal before the follower resumes, including its head hint.
+    fs::remove_dir_all(dir.path().join(staging_prefix(&version))).unwrap();
+    fs::remove_file(dir.path().join(staging_head_key(&version))).unwrap();
+    // A fresh follower must also read the entire committed payload from zero.
+    let uri = LdsUri::absolute(store.write_layer().unwrap(), "cross-commit", &version);
+    let mut from_zero = store.follow_stream(&uri.to_string(), 0).unwrap();
+    let mut complete = Vec::new();
+    loop {
+        match from_zero.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => complete.extend_from_slice(&bytes),
+            FollowEvent::Committed(_) => break,
+            _ => panic!("expected committed data"),
+        }
+    }
+    assert_eq!(&complete[..6], b"prefix");
+    assert_eq!(&complete[6..], payload.as_slice());
+    let mut offset = 0;
+    let mut chunks = 0;
+    loop {
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => {
+                assert!(!bytes.is_empty());
+                assert!(bytes.len() <= MAX_CHUNK);
+                assert_eq!(bytes.as_ref(), &payload[offset..offset + bytes.len()]);
+                offset += bytes.len();
+                chunks += 1;
+            }
+            FollowEvent::Committed(_) => break,
+            _ => panic!("expected committed bytes after staging removal"),
+        }
+    }
+    assert_eq!(offset, payload.len());
+    assert!(chunks >= 3);
+    assert!(matches!(
+        follower.next().await.unwrap(),
+        FollowEvent::Committed(_)
+    ));
+}
+
+#[tokio::test]
+async fn local_stream_follow_starts_mid_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (mut writer, _reader) = store
+        .create_stream("mid-segment", binary_type(), json!({}))
+        .await
+        .unwrap();
+    writer.append(b"abcdef");
+    writer.sync().await.unwrap();
+    writer.append(b"ghij");
+    writer.sync().await.unwrap();
+    let mut follower = store.follow_stream(&writer.uri().to_string(), 2).unwrap();
+    for expected in [b"cdef".as_slice(), b"ghij".as_slice()] {
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), expected),
+            _ => panic!("expected bytes from the requested offset"),
+        }
+    }
+    assert!(matches!(
+        follower.next().await.unwrap(),
+        FollowEvent::Pending
+    ));
+    writer.commit().await.unwrap();
+    assert!(matches!(
+        follower.next().await.unwrap(),
+        FollowEvent::Committed(_)
+    ));
+}
+
+#[tokio::test]
+async fn local_stream_follow_deleted_committed_version_is_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (mut writer, _reader) = store
+        .create_stream("deleted-follow", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let version = *writer.version();
+    let mut follower = store.follow_stream(&writer.uri().to_string(), 0).unwrap();
+    writer.append(b"committed but deleted before reading");
+    writer.commit().await.unwrap();
+    store.delete("deleted-follow", &version).await.unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            follower.next().await.unwrap(),
+            FollowEvent::Deleted
+        ));
+    }
+}
+
 async fn assert_stream_ranges(store: &LiminalDS, uri: &str) {
     assert_eq!(store.durable_length(uri).await.unwrap(), 12);
     for (range, expected) in [
@@ -171,9 +363,12 @@ async fn local_stream_ranges_before_and_after_commit() {
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("nested");
     fs::create_dir(&nested).unwrap();
-    let root = format!("file://{}", nested.canonicalize().unwrap().to_str().unwrap());
+    let root = format!(
+        "file://{}",
+        nested.canonicalize().unwrap().to_str().unwrap()
+    );
     let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
-    let mut writer = store
+    let (mut writer, _reader) = store
         .create_stream("ranges", binary_type(), json!({}))
         .await
         .unwrap();
@@ -231,7 +426,7 @@ async fn local_stream_ranges_before_and_after_commit() {
 async fn local_stream_length_hints_and_segment_contiguity() {
     let dir = tempfile::tempdir().unwrap();
     let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
-    let mut writer = store
+    let (mut writer, _reader) = store
         .create_stream("hints", binary_type(), json!({}))
         .await
         .unwrap();
@@ -278,7 +473,7 @@ async fn local_stream_length_hints_and_segment_contiguity() {
 async fn local_stream_empty_sync_is_a_noop_and_empty_commit_is_readable() {
     let dir = tempfile::tempdir().unwrap();
     let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
-    let mut writer = store
+    let (mut writer, _reader) = store
         .create_stream("empty-sync", binary_type(), json!({}))
         .await
         .unwrap();
@@ -315,7 +510,7 @@ async fn local_stream_empty_sync_is_a_noop_and_empty_commit_is_readable() {
         b"payloadsecond"
     );
 
-    let empty = store
+    let (empty, _reader) = store
         .create_stream("empty-commit", binary_type(), json!({"empty": true}))
         .await
         .unwrap();

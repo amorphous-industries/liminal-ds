@@ -266,7 +266,7 @@ impl LiminalDS {
         name: &str,
         content_type: ContentType,
         user_metadata: serde_json::Value,
-    ) -> Result<crate::StreamWriter, LiminalDsError> {
+    ) -> Result<(crate::StreamWriter, crate::StreamReader), LiminalDsError> {
         let (layer_idx, layer) = self.write_target()?;
         let name = validate_write_target(name, layer)?;
         validate_parent_uris(&user_metadata)?;
@@ -274,6 +274,15 @@ impl LiminalDS {
             Arc::clone(&self.storages[layer_idx]), layer.clone(), name,
             content_type, user_metadata,
         ).await
+    }
+
+    /// Follows durable bytes on the layer named by an absolute, versioned URI.
+    /// The follower owns its storage handle; callers choose when to call `next`.
+    pub fn follow_stream(&self, uri: &str, from: u64) -> Result<crate::StreamFollower, LiminalDsError> {
+        let (index, name, version) = self.resolve_stream_target(uri)?;
+        Ok(crate::StreamFollower::new(
+            Arc::clone(&self.storages[index]), name, version, uri.to_string(), from,
+        ))
     }
 
     fn resolve_stream_target(&self, input: &str) -> Result<(usize, String, LdsVersion), LiminalDsError> {

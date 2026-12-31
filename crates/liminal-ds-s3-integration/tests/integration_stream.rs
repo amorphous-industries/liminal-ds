@@ -11,7 +11,7 @@ async fn commit_stream_is_byte_exact_and_tags_all_staging_objects() {
     let store = LiminalDS::new(vec![format!("s3://{TEST_BUCKET}/{prefix}")])
         .await
         .expect("create store");
-    let mut writer = store
+    let (mut writer, _reader) = store
         .create_stream(
             "streams/mixed",
             ContentType::Binary {

@@ -6,10 +6,11 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{future::BoxFuture, stream, Stream, StreamExt, TryStreamExt};
 use liminal_ds_storage::{Storage, StorageError};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::object_key::{
-    data_key, staging_head_key, staging_prefix, staging_segment_end, staging_segment_key,
-    stream_event_key,
+    data_key, deletion_key, metadata_key, object_key, staging_head_key, staging_prefix,
+    staging_segment_end, staging_segment_key, stream_event_key,
 };
 use crate::store::publish_version;
 use crate::{ContentType, Layer, LdsUri, LdsVersion, LiminalDsError, SystemMetadata};
@@ -140,6 +141,209 @@ pub(crate) fn staged_range<'a>(
     }
 }
 
+/// One observation of an append stream. Terminal events repeat on every call.
+#[derive(Debug, Clone)]
+pub enum FollowEvent {
+    /// The next newly durable bytes, in stream order.
+    Bytes(Bytes),
+    /// Nothing new is durable yet; this does not imply the writer is alive.
+    Pending,
+    /// Publication succeeded and all bytes from the requested offset were read.
+    Committed(SystemMetadata),
+    /// The committed version was logically deleted.
+    Deleted,
+}
+
+#[derive(Clone, Default)]
+struct WriterState {
+    length: u64,
+    committed: Option<SystemMetadata>,
+}
+
+// Shared byte-reading mechanics; discovery policy belongs to each reader.
+struct StreamCursor {
+    storage: Arc<dyn Storage>,
+    version: LdsVersion,
+    uri: String,
+    offset: u64,
+    terminal: Option<FollowEvent>,
+}
+
+impl StreamCursor {
+    fn new(storage: Arc<dyn Storage>, version: LdsVersion, uri: String, offset: u64) -> Self {
+        Self { storage, version, uri, offset, terminal: None }
+    }
+
+    fn missing(&self) -> LiminalDsError {
+        LiminalDsError::StagingMissing { uri: self.uri.clone() }
+    }
+
+    async fn staged_next(&self, limit: u64) -> Result<Option<(Bytes, u64)>, LiminalDsError> {
+        let prefix = staging_prefix(&self.version);
+        let seek = staging_segment_key(&self.version, self.offset);
+        let object = self.storage.list(&prefix, Some(&seek))
+            .try_next().await.map_err(storage_error)?;
+        let Some(object) = object else { return Ok(None) };
+        let (start, end) = stream_segment_bounds(&self.version, &object, &self.uri)?;
+        if start > self.offset {
+            return Err(self.missing());
+        }
+        let stop = end.min(limit);
+        let bytes = self.storage.get_range(&object.key, (self.offset - start)..(stop - start))
+            .await.map_err(|error| match error {
+                StorageError::NotFound => self.missing(),
+                other => storage_error(other),
+            })?;
+        Ok(Some((bytes, stop)))
+    }
+
+    async fn committed_next(&mut self, metadata: SystemMetadata) -> Result<FollowEvent, LiminalDsError> {
+        if self.offset < metadata.size {
+            let end = self.offset.saturating_add(8 * 1024 * 1024).min(metadata.size);
+            let bytes = self.storage.get_range(&data_key(&self.version), self.offset..end)
+                .await.map_err(storage_error)?;
+            self.offset = end;
+            return Ok(FollowEvent::Bytes(bytes));
+        }
+        let event = FollowEvent::Committed(metadata);
+        self.terminal = Some(event.clone());
+        Ok(event)
+    }
+}
+
+/// An independently owned follower. Callers decide when to retry `Pending`;
+/// a slow writer and an abandoned stream are indistinguishable.
+pub struct StreamFollower {
+    cursor: StreamCursor,
+    name: String,
+    start_verified: bool,
+    committed: Option<SystemMetadata>,
+}
+
+impl StreamFollower {
+    pub(crate) fn new(
+        storage: Arc<dyn Storage>, name: String, version: LdsVersion, uri: String, from: u64,
+    ) -> Self {
+        Self {
+            cursor: StreamCursor::new(storage, version, uri, from),
+            name,
+            start_verified: false,
+            committed: None,
+        }
+    }
+
+    async fn probe_deleted(&mut self) -> Result<bool, LiminalDsError> {
+        match self.cursor.storage.get(&deletion_key(&self.name, &self.cursor.version)).await {
+            Ok(_) => {
+                self.cursor.terminal = Some(FollowEvent::Deleted);
+                Ok(true)
+            }
+            Err(StorageError::NotFound) => Ok(false),
+            Err(error) => Err(storage_error(error)),
+        }
+    }
+
+    /// Returns one segment's newly durable bytes, or the current stream state.
+    /// After observing commit, reads use only the composed data object.
+    pub async fn next(&mut self) -> Result<FollowEvent, LiminalDsError> {
+        if let Some(event) = &self.cursor.terminal {
+            return Ok(event.clone());
+        }
+        if let Some(metadata) = self.committed.clone() {
+            if self.probe_deleted().await? {
+                return Ok(FollowEvent::Deleted);
+            }
+            return self.cursor.committed_next(metadata).await;
+        }
+        let verified = if self.start_verified {
+            Ok(())
+        } else {
+            require_start_event(self.cursor.storage.as_ref(), &self.name, &self.cursor.version)
+                .await.map(|()| self.start_verified = true)
+        };
+        let staged = match verified {
+            Ok(()) => self.cursor.staged_next(u64::MAX).await,
+            Err(error @ LiminalDsError::ItemNotFound { .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let committed = match &staged {
+            Ok(Some(_)) => false,
+            Ok(None) | Err(LiminalDsError::StagingMissing { .. })
+                | Err(LiminalDsError::ItemNotFound { .. }) => {
+                match self.cursor.storage.get(&object_key(&self.name, &self.cursor.version)).await {
+                    Ok(_) => true,
+                    Err(StorageError::NotFound) => false,
+                    Err(error) => return Err(storage_error(error)),
+                }
+            }
+            Err(_) => return staged.map(|_| FollowEvent::Pending),
+        };
+        // Check after the live index on fallback, or after reading staged bytes.
+        // Accept neither bytes nor a new offset until this fallible check succeeds.
+        if self.probe_deleted().await? {
+            return Ok(FollowEvent::Deleted);
+        }
+        if committed {
+            let bytes = self.cursor.storage.get(&metadata_key(&self.cursor.version))
+                .await.map_err(storage_error)?;
+            let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+            self.committed = Some(metadata.clone());
+            return self.cursor.committed_next(metadata).await;
+        }
+        match staged? {
+            Some((bytes, stop)) => {
+                self.cursor.offset = stop;
+                Ok(FollowEvent::Bytes(bytes))
+            }
+            None => Ok(FollowEvent::Pending),
+        }
+    }
+}
+
+/// The writing program's reader, notified without polling index keys.
+pub struct StreamReader {
+    cursor: StreamCursor,
+    state: watch::Receiver<WriterState>,
+}
+
+impl StreamReader {
+    /// Waits for the next writer notification. Once the writer is dropped,
+    /// returns immediately on every call, including after an abandoned stream.
+    pub async fn changed(&mut self) {
+        let _ = self.state.changed().await;
+    }
+
+    /// Reads only bytes announced durable by the writer. No index LIST or GET
+    /// is needed; after commit, staging is never needed either.
+    pub async fn next(&mut self) -> Result<FollowEvent, LiminalDsError> {
+        if let Some(event) = &self.cursor.terminal {
+            return Ok(event.clone());
+        }
+        let state = self.state.borrow().clone();
+        if let Some(metadata) = state.committed {
+            return self.cursor.committed_next(metadata).await;
+        }
+        if self.cursor.offset >= state.length {
+            return Ok(FollowEvent::Pending);
+        }
+        match self.cursor.staged_next(state.length).await {
+            Ok(Some((bytes, stop))) => {
+                self.cursor.offset = stop;
+                Ok(FollowEvent::Bytes(bytes))
+            }
+            result => {
+                // Publication and cleanup may have raced the staging read.
+                let state = self.state.borrow().clone();
+                if let Some(metadata) = state.committed {
+                    return self.cursor.committed_next(metadata).await;
+                }
+                result?;
+                Err(self.cursor.missing())
+            }
+        }
+    }
+}
+
 /// An unpublished append stream, owned independently of its store.
 ///
 /// Memory is bounded by bytes appended since the last sync and, after an
@@ -155,6 +359,7 @@ pub struct StreamWriter {
     buffer: BytesMut,
     pending: Option<PendingSegment>,
     length: u64,
+    state: watch::Sender<WriterState>,
 }
 
 impl StreamWriter {
@@ -164,7 +369,8 @@ impl StreamWriter {
         name: String,
         content_type: ContentType,
         user_metadata: serde_json::Value,
-    ) -> Result<Self, LiminalDsError> {
+    ) -> Result<(Self, StreamReader), LiminalDsError> {
+        let (state, receiver) = watch::channel(WriterState::default());
         let writer = Self {
             storage,
             layer,
@@ -175,6 +381,7 @@ impl StreamWriter {
             buffer: BytesMut::new(),
             pending: None,
             length: 0,
+            state,
         };
         let event = serde_json::json!({
             "content_type": writer.content_type,
@@ -189,7 +396,13 @@ impl StreamWriter {
             .await
             .map_err(storage_error)?;
         Self::write_head(writer.storage.as_ref(), &writer.name, &writer.version, 0).await?;
-        Ok(writer)
+        let reader = StreamReader {
+            cursor: StreamCursor::new(
+                Arc::clone(&writer.storage), writer.version, writer.uri().to_string(), 0,
+            ),
+            state: receiver,
+        };
+        Ok((writer, reader))
     }
 
     /// Returns the absolute, versioned URI on the stream's write layer.
@@ -231,6 +444,7 @@ impl StreamWriter {
     pub async fn sync(&mut self) -> Result<u64, LiminalDsError> {
         if self.pending.is_none() {
             if self.buffer.is_empty() {
+                self.state.send_replace(WriterState { length: self.length, committed: None });
                 return Ok(self.length);
             }
             let end = self
@@ -264,6 +478,7 @@ impl StreamWriter {
         result?;
         self.length = end;
         self.pending = None;
+        self.state.send_replace(WriterState { length: self.length, committed: None });
         Ok(self.length)
     }
 
@@ -308,6 +523,9 @@ impl StreamWriter {
             self.storage.as_ref(), &metadata, Bytes::from(serde_json::to_vec(&metadata)?),
         ).await?;
 
+        self.state.send_replace(WriterState {
+            length: self.length, committed: Some(metadata.clone()),
+        });
         let head = staging_head_key(&self.version);
         let keys = self
             .storage
@@ -432,6 +650,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .0
     }
 
     #[tokio::test]

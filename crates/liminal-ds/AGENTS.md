@@ -33,7 +33,9 @@ backend-neutral.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization of the timestamp part of a version.
 - `LdsVersion` is the 59-character timestamp-plus-random-UUIDv4-tail version. Its public `timestamp()` exposes the timestamp; the tail is not exposed. Bare timestamps are not versions; malformed versions produce `InvalidVersion`.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
-- `src/stream.rs`: public `StreamWriter`, re-exported from `lib.rs`; owns its storage handle and write layer, without borrowing the store.
+- `src/stream.rs`: public `StreamWriter`, `StreamReader`, `StreamFollower` and
+  `FollowEvent`, re-exported from `lib.rs`. Stream handles own their storage
+  handles and layer information without borrowing the store.
 - `src/metadata.rs`: `SystemMetadata`, content types, compression enums and serialization.
 - `src/feather.rs`: Feather v2/Arrow IPC encoding and decoding.
 - `src/json_codec.rs`: compression and decompression of serialized JSON bytes.
@@ -55,7 +57,10 @@ Physical deletion belongs to the hard-delete crate.
 - `put`: stores `Bytes` with `ContentType` and JSON user metadata, returning
   `SystemMetadata`. It has no separate `mime_type` or `compression` arguments;
   those details belong to `ContentType`.
-- `create_stream`: public append-stream creation; validates like `put` and returns a `StreamWriter` (see below).
+- `create_stream`: public append-stream creation; validates like `put` and returns
+  `(StreamWriter, StreamReader)` (see below).
+- `follow_stream(&str, from)`: synchronously validates an absolute, versioned URI
+  and returns `Result<StreamFollower>` starting at byte offset `from`.
 - `get`: raw bytes, metadata and serving layer index; `get_metadata`: metadata
   and layer index without fetching the payload. Both accept an optional version.
 - `put_json` / `get_json`: serialize/compress and deserialize/decompress
@@ -99,6 +104,30 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   and `user_metadata`, then `staging/{tail}.head` with name, version and length 0.
   Key helpers belong in `object_key.rs`; staging and events never appear in
   ordinary listings.
+- `create_stream` returns an independently owned writer/reader pair. The writer
+  owns appends and publication; the reader can outlive the writer and store.
+  `StreamReader::changed().await` returns `()`, notifying local consumers after
+  successful sync and commit. Notifications may coalesce; they are hints to read
+  again, not a queue of segments. A closed writer resolves `changed` immediately.
+- `StreamFollower::next().await` returns `Result<FollowEvent>`. `Bytes` carries
+  the next raw chunk and advances the byte cursor: one segment's remaining bytes
+  while using staging, or at most 8 MiB from the composed data once publication
+  is observed (not necessarily immediately when the writer commits).
+  `Pending` means no more durable bytes are currently available, not EOF: the
+  writer may be slow or dead. `Committed` means all committed bytes have been
+  read; `Deleted` means that exact version was logically deleted. Terminal
+  events repeat on subsequent calls. Followers cross publication using committed
+  data even after staging is removed, preserving their byte offset.
+- Following has no background polling, sleeps or timers. Callers decide when to
+  retry after `Pending`; a colocated reader's `changed` notification can wake
+  them. `StreamReader::next` uses the watch channel for durable length and
+  committed `SystemMetadata`, never index-key reads. After an abandoned writer,
+  it drains synced bytes and returns `Pending`. `Committed(SystemMetadata)` and
+  `Deleted` repeat forever. Followers seek staging strictly after the current
+  end-offset key, making at most one LIST per call; exact index/marker GETs
+  detect publication and deletion without another LIST.
+  Closing a writer does not imply commit and cannot distinguish a dead
+  writer from a slow one for remote followers.
 - `StreamWriter` exposes `uri`, `version`, `append`, `sync` and `commit`.
   `append` buffers bytes without I/O. `sync` durably writes segments at
   `staging/{tail}/{end:020}` and advances the head; retain pending state across
