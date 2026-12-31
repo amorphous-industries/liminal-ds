@@ -30,7 +30,8 @@ backend-neutral.
   segments. One optional trailing slash is removed; paths are literal, without
   percent-decoding. `root()` and `location()` expose the parsed result.
 - `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. Put new key formats here.
-- `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization.
+- `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization of the timestamp part of a version.
+- `LdsVersion` is the 59-character timestamp-plus-random-UUIDv4-tail version. Its public `timestamp()` exposes the timestamp; the tail is not exposed. Bare timestamps are not versions; malformed versions produce `InvalidVersion`.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
 - `src/metadata.rs`: `SystemMetadata`, content types, compression enums and serialization.
 - `src/feather.rs`: Feather v2/Arrow IPC encoding and decoding.
@@ -69,8 +70,6 @@ Physical deletion belongs to the hard-delete crate.
   one item's full history, oldest first, with lightweight entries / metadata
   and layer indices. Listing/history methods take `include_deleted`.
 - `delete`: logical deletion of exactly one version, named explicitly. Deleting "the latest" or a whole name is not supported (see "Deletion markers" in the [root instructions](../../AGENTS.md#key-concepts)).
-- `delete_by_id`: logical deletion by UUID after checking metadata and the
-  merged winning version entry; returns its name and version.
 - `batch_delete`: takes `BatchDeleteSpec` by value; returns a Send stream of
   `DeleteOutcome { name, version, result }`. Version is absent for invalid names
   or failed source listings. Each explicit `versions` tuple and each live version
@@ -78,11 +77,11 @@ Physical deletion belongs to the hard-delete crate.
   are not deduplicated. Expansion and writes overlap, so later listings may skip
   versions already deleted by this batch. Overlapping listings have no fixed
   outcome count. Spec fields are additive: `versions` contains `(name, version)`
-  pairs whose merged winners are looked up for their UUIDs; `all_versions` targets every live
+  pairs whose merged winners are checked; `all_versions` targets every live
   version of each name; `prefixes` discovers live versions by prefix;
   `concurrency` caps in-flight lookups and marker writes (default 16). Expansion is not atomic.
 - `batch_get_metadata`, `batch_get_raw`, `batch_get_feather`: accept
-  `(name, Option<LdsTimestamp>)` items, preserve input order and return per-item
+  `(name, Option<LdsVersion>)` items, preserve input order and return per-item
   results, including serving layer indices. Concurrency defaults to 64.
   Batch reads and deletion panic on zero concurrency.
 - `layers`: borrowed layer slice; `write_layer`: optional last layer;

@@ -1,8 +1,7 @@
 """Unit tests for the liminal_ds Python bindings.
 
-These tests exercise the module-level functions (lds_to_datetime,
-datetime_to_lds) and stub-level validation. They do not require AWS
-credentials or a real S3 bucket.
+These tests exercise lds_to_datetime and local validation. They do not
+require AWS credentials or a real S3 bucket.
 """
 
 import datetime
@@ -15,6 +14,9 @@ from liminal_ds import LdsUri
 from liminal_ds._liminal_ds import _reset_log_filter_cache, _resolve_uri
 from liminal_ds.lineage import parents_from
 
+VERSION = "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
+
+
 # ---------------------------------------------------------------------------
 # LdsUri
 # ---------------------------------------------------------------------------
@@ -22,9 +24,9 @@ from liminal_ds.lineage import parents_from
 
 class TestLdsUri:
     def test_parse_relative_versioned(self):
-        uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
+        uri = LdsUri.parse(f"features/extraction?version={VERSION}")
         assert uri.name == "features/extraction"
-        assert uri.version == "LDS20260308.143022.518734Z"
+        assert uri.version == VERSION
         assert uri.is_absolute is False
         assert uri.is_versioned is True
 
@@ -36,9 +38,7 @@ class TestLdsUri:
         assert uri.is_versioned is False
 
     def test_parse_absolute_versioned(self):
-        uri = LdsUri.parse(
-            "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
-        )
+        uri = LdsUri.parse(f"lds://s3:my-bucket/relatrix/features/extraction?version={VERSION}")
         assert uri.is_absolute is True
         assert uri.is_versioned is True
         assert uri.bucket == "my-bucket"
@@ -47,8 +47,8 @@ class TestLdsUri:
         assert uri.name == "relatrix/features/extraction"
 
     def test_relative_constructor(self):
-        uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-        assert str(uri) == "features/extraction?version=LDS20260308.143022.518734Z"
+        uri = LdsUri.relative("features/extraction", VERSION)
+        assert str(uri) == f"features/extraction?version={VERSION}"
         assert uri.is_absolute is False
 
     def test_relative_unversioned_constructor(self):
@@ -67,9 +67,9 @@ class TestLdsUri:
         uri = LdsUri.absolute(
             root=root,
             name="features/extraction",
-            version="LDS20260308.143022.518734Z",
+            version=VERSION,
         )
-        assert str(uri) == f"{uri_root}/features/extraction?version=LDS20260308.143022.518734Z"
+        assert str(uri) == f"{uri_root}/features/extraction?version={VERSION}"
         assert uri.is_absolute is True
         assert uri.bucket == bucket
         assert uri.prefix == prefix
@@ -88,24 +88,24 @@ class TestLdsUri:
 
     def test_absolute_invalid_root_raises(self):
         with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
-            LdsUri.absolute("not-s3://foo", "name", "LDS20260308.143022.518734Z")
+            LdsUri.absolute("not-s3://foo", "name", VERSION)
 
     def test_absolute_unversioned_invalid_root_raises(self):
         with pytest.raises(ValueError, match="Invalid store root 'not-s3://foo':"):
             LdsUri.absolute_unversioned("not-s3://foo", "name")
 
     def test_repr(self):
-        uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-        assert repr(uri) == "LdsUri('features/extraction?version=LDS20260308.143022.518734Z')"
+        uri = LdsUri.relative("features/extraction", VERSION)
+        assert repr(uri) == f"LdsUri('features/extraction?version={VERSION}')"
 
     def test_equality(self):
-        a = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-        b = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        a = LdsUri.relative("features/extraction", VERSION)
+        b = LdsUri.relative("features/extraction", VERSION)
         assert a == b
 
     def test_hash(self):
-        a = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-        b = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
+        a = LdsUri.relative("features/extraction", VERSION)
+        b = LdsUri.relative("features/extraction", VERSION)
         assert hash(a) == hash(b)
         # Usable in sets/dicts
         s = {a, b}
@@ -113,9 +113,9 @@ class TestLdsUri:
 
     def test_absolute_empty_bucket_raises(self):
         with pytest.raises(ValueError):
-            LdsUri.absolute("s3://", "name", "LDS20260308.143022.518734Z")
+            LdsUri.absolute("s3://", "name", VERSION)
         with pytest.raises(ValueError):
-            LdsUri.absolute("s3:///relatrix", "name", "LDS20260308.143022.518734Z")
+            LdsUri.absolute("s3:///relatrix", "name", VERSION)
 
     def test_absolute_unversioned_empty_bucket_raises(self):
         with pytest.raises(ValueError):
@@ -141,10 +141,10 @@ class TestLdsUri:
 # ---------------------------------------------------------------------------
 
 
-class TestCdsToDatetime:
-    def test_round_trip_fixed_timestamp(self):
-        cds = "LDS20260307.191028.123456Z"
-        dt = liminal_ds.lds_to_datetime(cds)
+class TestLdsToDatetime:
+    def test_extracts_fixed_timestamp(self):
+        version = "LDS20260307.191028.123456Z.0123456789abcdef0123456789abcdef"
+        dt = liminal_ds.lds_to_datetime(version)
         assert dt.year == 2026
         assert dt.month == 3
         assert dt.day == 7
@@ -154,60 +154,35 @@ class TestCdsToDatetime:
         assert dt.microsecond == 123456
 
     def test_returns_utc_aware_datetime(self):
-        dt = liminal_ds.lds_to_datetime("LDS20260307.191028.123456Z")
+        dt = liminal_ds.lds_to_datetime(VERSION)
         assert dt.tzinfo is not None
         assert dt.utcoffset() == datetime.timedelta(0)
 
-    def test_invalid_cds_raises_value_error(self):
+    def test_invalid_version_raises_value_error(self):
         with pytest.raises(ValueError):
             liminal_ds.lds_to_datetime("not-an-lds-timestamp")
 
-    def test_missing_prefix_raises_value_error(self):
-        with pytest.raises(ValueError):
-            liminal_ds.lds_to_datetime("20260307.191028.123456Z")
-
 
 # ---------------------------------------------------------------------------
-# datetime_to_lds
+# String-only version arguments (local store; no AWS required)
 # ---------------------------------------------------------------------------
 
 
-class TestDatetimeToCds:
-    def test_round_trip_utc_datetime(self):
-        dt = datetime.datetime(2026, 3, 7, 19, 10, 28, 123456, tzinfo=datetime.timezone.utc)
-        cds = liminal_ds.datetime_to_lds(dt)
-        assert cds == "LDS20260307.191028.123456Z"
-
-    def test_non_utc_timezone_converted(self):
-        # +01:00 — should be converted to UTC before formatting
-        tz = datetime.timezone(datetime.timedelta(hours=1))
-        dt = datetime.datetime(2026, 3, 7, 20, 10, 28, 123456, tzinfo=tz)
-        cds = liminal_ds.datetime_to_lds(dt)
-        assert cds == "LDS20260307.191028.123456Z"
-
-    def test_naive_datetime_raises_value_error(self):
-        dt = datetime.datetime(2026, 3, 7, 19, 10, 28)  # no tzinfo
-        with pytest.raises(ValueError, match="timezone-aware"):
-            liminal_ds.datetime_to_lds(dt)
-
-
-# ---------------------------------------------------------------------------
-# lds_to_datetime / datetime_to_lds round-trip
-# ---------------------------------------------------------------------------
-
-
-class TestRoundTrip:
-    def test_lds_to_datetime_to_lds(self):
-        original = "LDS20260307.191028.123456Z"
-        dt = liminal_ds.lds_to_datetime(original)
-        back = liminal_ds.datetime_to_lds(dt)
-        assert back == original
-
-    def test_datetime_to_lds_to_datetime(self):
-        original = datetime.datetime(2026, 3, 7, 19, 10, 28, 123456, tzinfo=datetime.timezone.utc)
-        cds = liminal_ds.datetime_to_lds(original)
-        back = liminal_ds.lds_to_datetime(cds)
-        assert back == original
+class TestVersionedReads:
+    @pytest.mark.asyncio
+    async def test_versioned_local_read(self, tmp_path):
+        store = await liminal_ds.LiminalDS.create([tmp_path.as_uri()])
+        meta = await store.put("item", b"value", "binary")
+        assert "id" not in meta
+        data, retrieved = await store.get("item", version=meta["version"])
+        assert data == b"value"
+        assert retrieved["version"] == meta["version"]
+        assert "id" not in retrieved
+        with pytest.raises(TypeError):
+            await store.get(
+                "item",
+                version=datetime.datetime.now(datetime.timezone.utc),  # type: ignore[arg-type]
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -251,17 +226,17 @@ class TestLayers:
 class TestParentsFrom:
     def test_extracts_uris(self):
         meta1 = {
-            "uri": "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z",
+            "uri": "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z.0123456789abcdef0123456789abcdef",
             "name": "item1",
         }
         meta2 = {
-            "uri": "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+            "uri": "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z.0123456789abcdef0123456789abcdef",
             "name": "item2",
         }
         result = parents_from(meta1, meta2)
         assert result == [
-            "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z",
-            "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z",
+            "lds://s3:bucket/prefix/item1?version=LDS20260308.140000.000000Z.0123456789abcdef0123456789abcdef",
+            "lds://s3:bucket/prefix/item2?version=LDS20260307.120000.000000Z.0123456789abcdef0123456789abcdef",
         ]
 
     def test_empty_input(self):
@@ -278,7 +253,7 @@ class TestParentsFrom:
 
 
 class TestResolveUri:
-    VERSION = "LDS20260308.143022.518734Z"
+    VERSION = "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
 
     def test_relative_unversioned(self):
         name, version = _resolve_uri("features/extraction", ["s3://my-bucket/prefix"])

@@ -11,10 +11,8 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
-use uuid::Uuid;
-
 use liminal_ds::{
-    FeatherCompression, JsonCompression, ContentType, Layer, LdsTimestamp, LdsUri, ListEntry,
+    FeatherCompression, JsonCompression, ContentType, Layer, LdsVersion, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, PrefixEntry, SystemMetadata, json_codec,
     uri::{resolve_read_target, UriBackend},
 };
@@ -36,9 +34,9 @@ fn map_err(e: LiminalDsError) -> PyErr {
             tracing::debug!(error = %e, name = %name, "item not found");
             PyKeyError::new_err(format!("Item not found: '{name}'"))
         }
-        LiminalDsError::InvalidLdsTimestamp { ref value, ref reason } => {
-            tracing::debug!(error = %e, "invalid timestamp");
-            PyValueError::new_err(format!("Invalid LDS timestamp '{value}': {reason}"))
+        LiminalDsError::InvalidVersion { .. } => {
+            tracing::debug!(error = %e, "invalid version");
+            PyValueError::new_err(e.to_string())
         }
         LiminalDsError::UnsupportedContentType { ref content_type } => {
             tracing::debug!(error = %e, "unsupported content type");
@@ -160,13 +158,12 @@ fn metadata_to_dict(py: Python<'_>, meta: SystemMetadata, layer: &Layer) -> PyRe
 }
 
 /// Convert a lightweight `ListEntry` to a Python dict with keys:
-/// `name`, `version`, `is_deleted`, `id`, `uri`.
+/// `name`, `version`, `is_deleted`, `uri`.
 fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("name", &entry.name)?;
     dict.set_item("version", entry.version.to_string())?;
     dict.set_item("is_deleted", entry.is_deleted)?;
-    dict.set_item("id", entry.id.to_string())?;
     let uri = LdsUri::absolute(layer, &entry.name, &entry.version);
     dict.set_item("uri", uri.to_string())?;
     Ok(dict.into_any().unbind())
@@ -176,7 +173,6 @@ fn list_entry_to_dict(py: Python<'_>, entry: ListEntry, layer: &Layer) -> PyResu
 /// `metadata_to_dict` and `prefix_metadata_to_dict`).
 fn write_metadata_fields(py: Python<'_>, dict: &Bound<'_, PyDict>, meta: &SystemMetadata) -> PyResult<()> {
     dict.set_item("metadata_version", meta.metadata_version)?;
-    dict.set_item("id", meta.id.to_string())?;
     dict.set_item("name", &meta.name)?;
     dict.set_item("version", meta.version.to_string())?;
     dict.set_item("size", meta.size)?;
@@ -256,45 +252,11 @@ fn get_layer(inner: &LiminalDS, layer_idx: usize) -> PyResult<&Layer> {
         .ok_or_else(|| PyRuntimeError::new_err(format!("invalid layer index: {layer_idx}")))
 }
 
-/// Accept either a LDS string or a timezone-aware `datetime` and return a `LdsTimestamp`.
-fn py_any_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<LdsTimestamp> {
-    // Try string first.
-    if let Ok(s) = v.extract::<String>() {
-        return s
-            .parse::<LdsTimestamp>()
-            .map_err(|e| PyValueError::new_err(e.to_string()));
-    }
-
-    // Assume it's a datetime object.
-    py_datetime_to_lds_timestamp(py, v)
-}
-
-/// Convert a timezone-aware Python `datetime` object to a `LdsTimestamp`.
-fn py_datetime_to_lds_timestamp(py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<LdsTimestamp> {
-    let tzinfo = v.getattr("tzinfo")?;
-    if tzinfo.is_none() {
-        return Err(PyValueError::new_err(
-            "datetime must be timezone-aware (tzinfo must not be None)",
-        ));
-    }
-
-    let datetime_mod = py.import("datetime")?;
-    let utc = datetime_mod.getattr("timezone")?.getattr("utc")?;
-    let dt_utc = v.call_method1("astimezone", (&utc,))?;
-
-    let year: i32 = dt_utc.getattr("year")?.extract()?;
-    let month: u32 = dt_utc.getattr("month")?.extract()?;
-    let day: u32 = dt_utc.getattr("day")?.extract()?;
-    let hour: u32 = dt_utc.getattr("hour")?.extract()?;
-    let minute: u32 = dt_utc.getattr("minute")?.extract()?;
-    let second: u32 = dt_utc.getattr("second")?.extract()?;
-    let microsecond: u32 = dt_utc.getattr("microsecond")?.extract()?;
-
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_micro_opt(hour, minute, second, microsecond))
-        .ok_or_else(|| PyValueError::new_err("Invalid datetime components"))?;
-
-    Ok(LdsTimestamp::from_datetime(naive.and_utc()))
+/// Accept a full LDS version string; datetimes cannot identify a version.
+fn py_any_to_lds_version(v: &Bound<'_, PyAny>) -> PyResult<LdsVersion> {
+    v.extract::<String>()?
+        .parse::<LdsVersion>()
+        .map_err(map_err)
 }
 
 /// Try to import a Python module, raising a clear error if missing.
@@ -326,7 +288,7 @@ fn lazy_import<'py>(
 fn resolve_uri_inner(
     uri_str: &str,
     layer_roots: &[String],
-) -> PyResult<(String, Option<LdsTimestamp>)> {
+) -> PyResult<(String, Option<LdsVersion>)> {
     let uri = LdsUri::parse(uri_str)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
@@ -508,7 +470,7 @@ fn py_to_batches(
 /// - `LayerMismatch` — the URI was absolute but matched no configured layer;
 ///   stored as a preformatted message to surface as a per-item `KeyError`.
 enum BatchSlot {
-    Fetch(String, Option<LdsTimestamp>),
+    Fetch(String, Option<LdsVersion>),
     LayerMismatch(String),
 }
 
@@ -548,7 +510,7 @@ fn resolve_batch_uris(
 /// The returned `Vec` has exactly as many elements as there are `Fetch` slots
 /// in `slots`.  The `refs` slice built from it can be passed directly to the
 /// Rust core batch methods.
-fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsTimestamp>)> {
+fn fetch_items_from_slots(slots: &[BatchSlot]) -> Vec<(String, Option<LdsVersion>)> {
     slots
         .iter()
         .filter_map(|s| {
@@ -922,7 +884,7 @@ impl PyLiminalDS {
         })
     }
 
-    /// Retrieve `name`, optionally at a specific `version` (LDS string or datetime).
+    /// Retrieve `name`, optionally at a specific `version` (full LDS version string).
     /// Returns `(data, metadata_dict)`.
     ///
     /// The returned `data` is automatically deserialized based on the stored
@@ -942,9 +904,9 @@ impl PyLiminalDS {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
-        let version_ts: Option<LdsTimestamp> = match version {
+        let version_ts: Option<LdsVersion> = match version {
             None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+            Some(v) => Some(py_any_to_lds_version(v)?),
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -968,20 +930,27 @@ impl PyLiminalDS {
         })
     }
 
-    /// Fetch metadata for `uri` without downloading the data blob.
+    /// Fetch metadata for `name`, optionally at `version`, without downloading
+    /// the data blob.
     ///
-    /// `uri` may be a relative URI (``"name"`` or ``"name?version=..."``) or an
-    /// absolute ``lds://`` URI.  Absolute URIs are resolved against the store's
-    /// configured layers to strip the layer prefix.
+    /// `name` may be a bare item name or an `lds://` URI. A version may come
+    /// from `version` or from the URI's ``?version=``, not both.
     ///
     /// Returns a metadata dict identical in shape to the one returned by
     /// :meth:`get`.  Raises ``KeyError`` if the item is not found.
-    fn get_metadata<'py>(&self, py: Python<'py>, uri: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (name, version=None))]
+    fn get_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let layer_roots: Vec<String> =
-            inner.layer_roots().iter().map(|s| s.to_string()).collect();
 
-        let (name, version_ts) = resolve_uri_inner(&uri, &layer_roots)?;
+        let version_ts: Option<LdsVersion> = match version {
+            None => None,
+            Some(v) => Some(py_any_to_lds_version(v)?),
+        };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (meta, layer_idx) = inner
@@ -1032,7 +1001,7 @@ impl PyLiminalDS {
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let fetch_items = fetch_items_from_slots(&slots);
-            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+            let refs: Vec<(&str, Option<LdsVersion>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
 
             let fetch_results = inner.batch_get_metadata(&refs, concurrency).await;
@@ -1086,7 +1055,7 @@ impl PyLiminalDS {
         let fetch_items = fetch_items_from_slots(&slots);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+            let refs: Vec<(&str, Option<LdsVersion>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
 
@@ -1144,7 +1113,7 @@ impl PyLiminalDS {
         let fetch_items = fetch_items_from_slots(&slots);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+            let refs: Vec<(&str, Option<LdsVersion>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let fetch_results = inner.batch_get_feather(&refs, concurrency).await;
 
@@ -1202,7 +1171,7 @@ impl PyLiminalDS {
         let fetch_items = fetch_items_from_slots(&slots);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+            let refs: Vec<(&str, Option<LdsVersion>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
 
@@ -1292,7 +1261,7 @@ impl PyLiminalDS {
         let fetch_items = fetch_items_from_slots(&slots);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let refs: Vec<(&str, Option<LdsTimestamp>)> =
+            let refs: Vec<(&str, Option<LdsVersion>)> =
                 fetch_items.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let fetch_results = inner.batch_get_raw(&refs, concurrency).await;
 
@@ -1365,9 +1334,9 @@ impl PyLiminalDS {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
-        let version_ts: Option<LdsTimestamp> = match version {
+        let version_ts: Option<LdsVersion> = match version {
             None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+            Some(v) => Some(py_any_to_lds_version(v)?),
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1465,9 +1434,9 @@ impl PyLiminalDS {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
-        let version_ts: Option<LdsTimestamp> = match version {
+        let version_ts: Option<LdsVersion> = match version {
             None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+            Some(v) => Some(py_any_to_lds_version(v)?),
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1569,9 +1538,9 @@ impl PyLiminalDS {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
-        let version_ts: Option<LdsTimestamp> = match version {
+        let version_ts: Option<LdsVersion> = match version {
             None => None,
-            Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+            Some(v) => Some(py_any_to_lds_version(v)?),
         };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1595,7 +1564,7 @@ impl PyLiminalDS {
     /// List items, optionally filtered by ``prefix``.
     ///
     /// Returns an async iterator.  When ``fetch_metadata`` is ``False``
-    /// (default), yields lightweight dicts with keys ``id``, ``name``,
+    /// (default), yields lightweight dicts with keys ``name``,
     /// ``version``, ``is_deleted``, ``uri``.  When ``True``, yields full
     /// metadata dicts.
     ///
@@ -1709,8 +1678,8 @@ impl PyLiminalDS {
     /// Write a deletion marker for exactly one version of `name`.
     ///
     /// `name` may be a bare name, a relative URI, or an `lds://` URI matching
-    /// the write layer. `version` is required and accepts an LDS timestamp
-    /// string or timezone-aware datetime. A URI containing `?version=...`
+    /// the write layer. `version` is required and accepts a full LDS version
+    /// string. A URI containing `?version=...`
     /// raises `ValueError` because it also specifies a version alongside
     /// the required `version` argument.
     #[pyo3(signature = (name, version))]
@@ -1721,7 +1690,7 @@ impl PyLiminalDS {
         version: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let version_ts = py_any_to_lds_timestamp(py, version)?;
+        let version_ts = py_any_to_lds_version(version)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             inner.delete(&name, &version_ts).await.map_err(map_err)?;
@@ -1729,29 +1698,10 @@ impl PyLiminalDS {
         })
     }
 
-    /// Logically delete one version by its hex UUID string, returning None.
-    ///
-    /// Raises KeyError if its metadata is missing or the UUID is not the
-    /// winning entry for its version.
-    fn delete_by_id<'py>(
-        &self,
-        py: Python<'py>,
-        id: String,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        let id = Uuid::parse_str(&id)
-            .map_err(|e| PyValueError::new_err(format!("invalid id: {e}")))?;
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            inner.delete_by_id(id).await.map_err(map_err)?;
-            Ok(Python::attach(|py| py.None()))
-        })
-    }
-
     /// Logically delete multiple items by keyword arguments.
     ///
-    /// - **versions** — each ``(name, version)`` pair is looked up to resolve
-    ///   the version's winning UUID before writing its deletion marker.
+    /// - **versions** — each ``(name, version)`` pair directly targets that
+    ///   full version for writing its deletion marker.
     ///   Multiple versions of the same item are supported.
     /// - **all_versions** — every live (non-deleted) version of each name
     ///   is enumerated and deleted.
@@ -1760,7 +1710,7 @@ impl PyLiminalDS {
     /// - **concurrency** — max in-flight lookups and marker writes (default 16).
     ///
     /// Returns an async iterator of dicts with ``name``, ``version`` (an LDS
-    /// timestamp string or ``None``), and ``error`` (a message or ``None``).
+    /// version string or ``None``), and ``error`` (a message or ``None``).
     /// ``version`` is ``None`` for invalid names or listing failures that
     /// cannot be tied to a particular version.
     /// Outcomes arrive as writes finish, in any order. Each explicit ``versions``
@@ -1784,7 +1734,7 @@ impl PyLiminalDS {
         }
         let inner = self.inner.clone();
 
-        let versioned_ts: Vec<(String, LdsTimestamp)> = versions
+        let versioned_ts: Vec<(String, LdsVersion)> = versions
             .into_iter()
             .map(|tup| {
                 let len = tup.len();
@@ -1796,7 +1746,7 @@ impl PyLiminalDS {
                 let name: String = tup.get_item(0)?.extract()?;
                 let version_str: String = tup.get_item(1)?.extract()?;
                 let ts = version_str
-                    .parse::<LdsTimestamp>()
+                    .parse::<LdsVersion>()
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 Ok((name, ts))
             })
@@ -1804,7 +1754,7 @@ impl PyLiminalDS {
 
         let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
         let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
-            let versioned_refs: Vec<(&str, &LdsTimestamp)> = versioned_ts
+            let versioned_refs: Vec<(&str, &LdsVersion)> = versioned_ts
                 .iter()
                 .map(|(n, ts)| (n.as_str(), ts))
                 .collect();
@@ -1845,14 +1795,14 @@ impl PyLiminalDS {
 // Module-level functions
 // ---------------------------------------------------------------------------
 
-/// Convert a LDS timestamp string to a timezone-aware UTC `datetime.datetime`.
+/// Convert a full LDS version string to a timezone-aware UTC `datetime.datetime`.
 #[pyfunction]
 fn lds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
     let ts = cds
-        .parse::<LdsTimestamp>()
+        .parse::<LdsVersion>()
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    let dt = ts.as_datetime();
+    let dt = ts.timestamp().as_datetime();
     let utc = get_utc_tzinfo(py)?;
 
     let py_dt = PyDateTime::new(
@@ -1870,12 +1820,6 @@ fn lds_to_datetime(py: Python<'_>, cds: &str) -> PyResult<Py<PyAny>> {
     Ok(py_dt.into_any().unbind())
 }
 
-/// Convert a timezone-aware `datetime.datetime` to a LDS timestamp string.
-#[pyfunction]
-fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
-    Ok(py_datetime_to_lds_timestamp(py, dt)?.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // LdsUri Python class
 // ---------------------------------------------------------------------------
@@ -1891,18 +1835,18 @@ fn datetime_to_lds(py: Python<'_>, dt: &Bound<'_, PyAny>) -> PyResult<String> {
 /// from liminal_ds import LdsUri
 ///
 /// # Parse
-/// uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
+/// uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef")
 /// uri.name       # "features/extraction"
-/// uri.version    # "LDS20260308.143022.518734Z"
+/// uri.version    # "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
 /// uri.is_absolute  # False
 ///
 /// # Construct relative
-/// uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-/// str(uri)  # "features/extraction?version=LDS20260308.143022.518734Z"
+/// uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef")
+/// str(uri)  # "features/extraction?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
 ///
 /// # Construct absolute
-/// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
-/// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+/// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef")
+/// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
 /// ```
 #[pyclass(name = "LdsUri", module = "liminal_ds")]
 pub struct PyLdsUri {
@@ -1923,7 +1867,7 @@ impl PyLdsUri {
     #[staticmethod]
     fn relative(name: &str, version: &str) -> PyResult<Self> {
         let ts = version
-            .parse::<LdsTimestamp>()
+            .parse::<LdsVersion>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyLdsUri {
             inner: LdsUri::relative(name, &ts),
@@ -1941,14 +1885,14 @@ impl PyLdsUri {
     /// Create an absolute URI from a store root URL, item name, and version.
     ///
     /// ```python
-    /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z")
-    /// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+    /// uri = LdsUri.absolute("s3://my-bucket/relatrix", "features/extraction", "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef")
+    /// str(uri)  # "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
     /// ```
     #[staticmethod]
     fn absolute(root: &str, name: &str, version: &str) -> PyResult<Self> {
         let layer = Layer::parse(root).map_err(map_err)?;
         let ts = version
-            .parse::<LdsTimestamp>()
+            .parse::<LdsVersion>()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyLdsUri {
             inner: LdsUri::absolute(&layer, name, &ts),
@@ -2052,9 +1996,9 @@ impl PyLdsUri {
 /// name : str
 ///     Item name (e.g. ``"features/extraction"``) or absolute ``lds://``
 ///     URI. Bare names are resolved by trying each store in order.
-/// version : str | datetime | None
-///     Optional version to pin the seed lookup. Accepts an LDS timestamp
-///     string or a timezone-aware ``datetime``.
+/// version : str | None
+///     Optional version to pin the seed lookup. Accepts a full LDS version
+///     string.
 /// depth : int | None
 ///     Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
 /// check_fresh : bool
@@ -2089,9 +2033,9 @@ fn get_lineage<'py>(
     // GIL held: extract Arc<LiminalDS> from each PyLiminalDS.
     let arcs: Vec<Arc<LiminalDS>> = stores.iter().map(|s| s.borrow().inner.clone()).collect();
 
-    let version_ts: Option<LdsTimestamp> = match version {
+    let version_ts: Option<LdsVersion> = match version {
         None => None,
-        Some(v) => Some(py_any_to_lds_timestamp(py, v)?),
+        Some(v) => Some(py_any_to_lds_version(v)?),
     };
 
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -2202,7 +2146,6 @@ fn liminal_ds_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLdsUri>()?;
     m.add_class::<PyListIter>()?;
     m.add_function(wrap_pyfunction!(lds_to_datetime, m)?)?;
-    m.add_function(wrap_pyfunction!(datetime_to_lds, m)?)?;
     m.add_function(wrap_pyfunction!(_resolve_uri, m)?)?;
     m.add_function(wrap_pyfunction!(get_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(_reset_log_filter_cache, m)?)?;

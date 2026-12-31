@@ -120,9 +120,9 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
 
     // Only the unrelated item's files remain, with no nested directories left behind.
     for key in [
-        object_key("keep", &keep.version, &keep.id),
-        data_key(&keep.id),
-        metadata_key(&keep.id),
+        object_key("keep", &keep.version),
+        data_key(&keep.version),
+        metadata_key(&keep.version),
     ] {
         let relative = Path::new(&key);
         let directory = path.join(relative.parent().unwrap());

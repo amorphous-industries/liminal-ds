@@ -1,15 +1,12 @@
 use std::fmt;
-use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Serialize, Serializer};
 
-use crate::error::LiminalDsError;
-
-/// An LDS-format timestamp, e.g. `LDS20260307.191028.123456Z`.
+/// A microsecond-precision UTC datetime helper for LDS versions.
 ///
-/// Fixed-width, lexicographically sortable, microsecond precision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Public parsing is provided by `LdsVersion`, not this helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LdsTimestamp(DateTime<Utc>);
 
 impl LdsTimestamp {
@@ -19,8 +16,7 @@ impl LdsTimestamp {
 
     pub fn from_datetime(dt: DateTime<Utc>) -> Self {
         use chrono::Timelike;
-        // LDS format stores microsecond precision only; truncate sub-microsecond
-        // digits so that round-trip through format/parse is lossless.
+        // Truncate sub-microsecond digits, preserving the existing datetime API.
         let micros = dt.timestamp_subsec_micros();
         let dt = dt.with_nanosecond(micros * 1_000).unwrap_or(dt);
         LdsTimestamp(dt)
@@ -29,202 +25,60 @@ impl LdsTimestamp {
     pub fn as_datetime(&self) -> &DateTime<Utc> {
         &self.0
     }
-}
 
-impl fmt::Display for LdsTimestamp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dt = &self.0;
-        let micros = dt.timestamp_subsec_micros();
-        write!(
-            f,
-            "LDS{}.{}.{:06}Z",
-            dt.format("%Y%m%d"),
-            dt.format("%H%M%S"),
-            micros
-        )
-    }
-}
-
-impl FromStr for LdsTimestamp {
-    type Err = LiminalDsError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason: &str| LiminalDsError::InvalidLdsTimestamp {
-            value: s.to_string(),
-            reason: reason.to_string(),
+    /// Parse only the fixed-width timestamp component of a canonical version.
+    pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        if s.len() != 26 || !s.is_ascii() {
+            return Err("timestamp must be exactly 26 ASCII bytes".into());
+        }
+        let bytes = s.as_bytes();
+        if &bytes[..3] != b"LDS" || bytes[11] != b'.' || bytes[18] != b'.' || bytes[25] != b'Z' {
+            return Err("expected timestamp format LDSYYYYMMDD.HHMMSS.ffffffZ".into());
+        }
+        if !bytes[3..11]
+            .iter()
+            .chain(&bytes[12..18])
+            .chain(&bytes[19..25])
+            .all(u8::is_ascii_digit)
+        {
+            return Err("timestamp components must contain only ASCII digits".into());
+        }
+        // Every component is now known to contain only ASCII digits.
+        let number = |start: usize, end: usize| -> u32 {
+            bytes[start..end]
+                .iter()
+                .fold(0, |n, digit| n * 10 + u32::from(digit - b'0'))
         };
-
-        // Expected format: LDS20260307.191028.123456Z
-        let s = s.strip_prefix("LDS").ok_or_else(|| err("missing 'LDS' prefix"))?;
-        let s = s.strip_suffix('Z').ok_or_else(|| err("missing 'Z' suffix"))?;
-
-        // Split into three parts: YYYYMMDD, HHmmss, microseconds
-        let parts: Vec<&str> = s.splitn(3, '.').collect();
-        if parts.len() != 3 {
-            return Err(err("expected format LDS{YYYYMMDD}.{HHmmss}.{microseconds}Z"));
+        let second = number(16, 18);
+        if second > 59 {
+            return Err(
+                "seconds must be between 00 and 59 (leap seconds are not supported)".into(),
+            );
         }
-
-        let date_str = parts[0];
-        let time_str = parts[1];
-        let micros_str = parts[2];
-
-        if date_str.len() != 8 {
-            return Err(err("date component must be 8 digits (YYYYMMDD)"));
-        }
-        if time_str.len() != 6 {
-            return Err(err("time component must be 6 digits (HHmmss)"));
-        }
-        if micros_str.len() != 6 {
-            return Err(err("microseconds component must be 6 digits"));
-        }
-
-        let micros: u32 = micros_str
-            .parse()
-            .map_err(|_| err("microseconds component is not a valid integer"))?;
-
-        let naive_str = format!("{}{}", date_str, time_str);
-        let naive = NaiveDateTime::parse_from_str(&naive_str, "%Y%m%d%H%M%S")
-            .map_err(|e| err(&format!("could not parse date/time: {e}")))?;
-
-        let dt = naive
-            .and_utc();
-        // chrono's with_nanosecond takes the full subsecond value in nanoseconds.
-        // We store only microsecond precision, so multiply by 1_000.
-        use chrono::Timelike;
-        let dt = dt
-            .with_nanosecond(micros * 1_000)
-            .ok_or_else(|| err("could not set subsecond component"))?;
-
-        Ok(LdsTimestamp(dt))
-    }
-}
-
-impl PartialOrd for LdsTimestamp {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for LdsTimestamp {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.cmp(&other.0)
+        let date = NaiveDate::from_ymd_opt(number(3, 7) as i32, number(7, 9), number(9, 11))
+            .ok_or_else(|| "invalid calendar date".to_string())?;
+        let dt = date
+            .and_hms_micro_opt(number(12, 14), number(14, 16), second, number(19, 25))
+            .ok_or_else(|| "invalid time".to_string())?;
+        Ok(Self(dt.and_utc()))
     }
 }
 
 impl Serialize for LdsTimestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 
-impl<'de> Deserialize<'de> for LdsTimestamp {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+impl fmt::Display for LdsTimestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dt = &self.0;
+        write!(
+            f,
+            "LDS{}.{}.{:06}Z",
+            dt.format("%Y%m%d"),
+            dt.format("%H%M%S"),
+            dt.timestamp_subsec_micros()
+        )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixed_ts() -> LdsTimestamp {
-        // 2026-03-07 19:10:28.123456 UTC
-        let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
-            .unwrap()
-            .and_hms_micro_opt(19, 10, 28, 123_456)
-            .unwrap()
-            .and_utc();
-        LdsTimestamp::from_datetime(dt)
-    }
-
-    #[test]
-    fn now_formats_correctly() {
-        let ts = LdsTimestamp::now();
-        let s = ts.to_string();
-        assert!(s.starts_with("LDS"), "expected 'LDS' prefix, got: {s}");
-        assert!(s.ends_with('Z'), "expected 'Z' suffix, got: {s}");
-        // Strip LDS prefix and Z suffix, split into 3 dot-separated segments.
-        let inner = s.strip_prefix("LDS").unwrap().strip_suffix('Z').unwrap();
-        let parts: Vec<&str> = inner.split('.').collect();
-        assert_eq!(parts.len(), 3, "expected 3 segments, got: {parts:?}");
-        assert_eq!(parts[0].len(), 8, "date segment must be 8 chars");
-        assert_eq!(parts[1].len(), 6, "time segment must be 6 chars");
-        assert_eq!(parts[2].len(), 6, "microseconds segment must be 6 chars");
-    }
-
-    #[test]
-    fn round_trip_to_string_and_parse() {
-        let ts = fixed_ts();
-        let s = ts.to_string();
-        let parsed: LdsTimestamp = s.parse().expect("parse should succeed");
-        assert_eq!(ts, parsed);
-    }
-
-    #[test]
-    fn round_trip_now() {
-        let ts = LdsTimestamp::now();
-        let s = ts.to_string();
-        let parsed: LdsTimestamp = s.parse().expect("parse should succeed");
-        assert_eq!(ts, parsed);
-    }
-
-    #[test]
-    fn ordering_earlier_less_than_later() {
-        let ts1 = LdsTimestamp::from_datetime(
-            chrono::NaiveDate::from_ymd_opt(2025, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc(),
-        );
-        let ts2 = LdsTimestamp::from_datetime(
-            chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc(),
-        );
-        assert!(ts1 < ts2, "earlier timestamp must be less than later one");
-        assert!(ts2 > ts1);
-        assert_eq!(ts1, ts1);
-    }
-
-    #[test]
-    fn from_str_rejects_missing_cds_prefix() {
-        let result = "20260307.191028.123456Z".parse::<LdsTimestamp>();
-        assert!(result.is_err(), "should reject string without 'LDS' prefix");
-    }
-
-    #[test]
-    fn from_str_rejects_wrong_date_length() {
-        // date part is 7 chars instead of 8
-        let result = "LDS2026030.191028.123456Z".parse::<LdsTimestamp>();
-        assert!(result.is_err(), "should reject date with wrong length");
-    }
-
-    #[test]
-    fn from_str_rejects_wrong_time_length() {
-        // time part is 5 chars instead of 6
-        let result = "LDS20260307.19102.123456Z".parse::<LdsTimestamp>();
-        assert!(result.is_err(), "should reject time with wrong length");
-    }
-
-    #[test]
-    fn from_str_rejects_wrong_micros_length() {
-        // micros part is 5 chars instead of 6
-        let result = "LDS20260307.191028.12345Z".parse::<LdsTimestamp>();
-        assert!(result.is_err(), "should reject micros with wrong length");
-    }
-
-    #[test]
-    fn serde_json_round_trip() {
-        let ts = fixed_ts();
-        let json = serde_json::to_string(&ts).expect("serialize");
-        // Should be a JSON string like `"LDS20260307.191028.123456Z"`
-        assert!(json.starts_with('"'), "expected JSON string, got: {json}");
-        let parsed: LdsTimestamp = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(ts, parsed);
-    }
-}
-

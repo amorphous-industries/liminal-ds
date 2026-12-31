@@ -111,13 +111,12 @@ class TestPutGet:
         data, _ = await store.get("v/item", version=meta_v1["version"])
         assert data == b"v1"
 
-    async def test_get_specific_version_as_datetime(self, store):
-        meta_v1 = await store.put("v/item", b"v1", "binary")
-        await store.put("v/item", b"v2", "binary")
+    async def test_get_metadata_specific_version(self, store):
+        meta_v1 = await store.put("v/meta", b"v1", "binary")
+        await store.put("v/meta", b"v2", "binary")
 
-        dt = liminal_ds.lds_to_datetime(meta_v1["version"])
-        data, _ = await store.get("v/item", version=dt)
-        assert data == b"v1"
+        meta = await store.get_metadata("v/meta", version=meta_v1["version"])
+        assert meta["version"] == meta_v1["version"]
 
     async def test_get_not_found_raises_key_error(self, store):
         with pytest.raises(KeyError):
@@ -189,7 +188,7 @@ class TestGetHistory:
 
         versions = [v async for v in store.get_history("item")]
         assert len(versions) == 3
-        # Versions should be in ascending LDS timestamp order
+        # Full versions sort by timestamp first, then by their unique suffix.
         cds_versions = [v["version"] for v in versions]
         assert cds_versions == sorted(cds_versions)
 
@@ -197,7 +196,7 @@ class TestGetHistory:
         meta = await store.put("item", b"data", "binary")
         await store.delete("item", meta["version"])
 
-        # Deletion marker reuses the same (version, uuid) as the live version,
+        # Deletion marker reuses the same full version as the live version,
         # so dedup collapses them into one entry — the deletion marker wins.
         versions = [v async for v in store.get_history("item", include_deleted=True)]
         assert len(versions) == 1
@@ -216,7 +215,9 @@ class TestGetHistory:
     async def test_get_history_versioned_uri_raises(self, store):
         """get_history with a versioned URI should raise ValueError synchronously."""
         with pytest.raises(ValueError, match="[Vv]ersioned"):
-            store.get_history("item?version=LDS20260308.143022.518734Z")
+            store.get_history(
+                "item?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +241,9 @@ class TestDelete:
 
     async def test_delete_nonexistent_raises_key_error(self, store):
         with pytest.raises(KeyError):
-            await store.delete("ghost/item", "LDS20260308.143022.518734Z")
+            await store.delete(
+                "ghost/item", "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -707,7 +710,7 @@ class TestUriValidation:
         """put_json with a versioned URI should raise ValueError."""
         with pytest.raises(ValueError, match="[Vv]ersioned"):
             await store.put_json(
-                "uri_test/no_version?version=LDS20260308.143022.518734Z",
+                "uri_test/no_version?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef",
                 {"v": 1},
             )
 
@@ -1122,7 +1125,6 @@ class TestBatchGetMetadata:
         assert got["name"] == meta["name"]
         assert got["version"] == meta["version"]
         assert got["size"] == meta["size"]
-        assert got["id"] == meta["id"]
         assert got["content_type"] == meta["content_type"]
         assert got["user_metadata"] == {"source": "test", "count": 42}
         assert "uri" in got
@@ -1262,7 +1264,6 @@ class TestBatchGetRaw:
         assert got["name"] == meta["name"]
         assert got["version"] == meta["version"]
         assert got["size"] == meta["size"]
-        assert got["id"] == meta["id"]
         assert got["content_type"] == meta["content_type"]
         assert got["user_metadata"] == {"src": "test"}
         assert "uri" in got

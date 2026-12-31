@@ -38,7 +38,6 @@ fn timestamp(value: &DateTime<Utc>) -> String {
 pub fn metadata(meta: &SystemMetadata, uri: Option<String>) -> Value {
     let mut result = json!({
         "metadata_version": meta.metadata_version,
-        "id": meta.id.to_string(),
         "name": meta.name,
         "version": meta.version.to_string(),
         "size": meta.size,
@@ -59,7 +58,6 @@ pub fn list_entry(entry: &ListEntry, uri: Option<String>) -> Value {
         "name": entry.name,
         "version": entry.version.to_string(),
         "is_deleted": entry.is_deleted,
-        "id": entry.id.to_string(),
     });
     if let Some(uri) = uri {
         result["uri"] = uri.into();
@@ -297,7 +295,6 @@ fn metadata_text(meta: &Value) -> String {
         "name",
         "version",
         "uri",
-        "id",
         "size",
         "content_type",
         "written_at",
@@ -999,9 +996,8 @@ mod tests {
     fn rendering_contract() {
         let meta: SystemMetadata = serde_json::from_value(json!({
             "metadata_version": 1,
-            "id": "00000000-0000-0000-0000-000000000000",
             "name": "example",
-            "version": "LDS20260415.232034.000000Z",
+            "version": "LDS20260415.232034.000000Z.00000000000000000000000000000001",
             "size": 12,
             "content_type": {"content_type": "json"},
             "written_at": "2026-04-15T23:20:34Z",
@@ -1010,18 +1006,18 @@ mod tests {
         .unwrap();
         let record = metadata(
             &meta,
-            Some("lds://s3:bucket/example?version=LDS20260415.232034.000000Z".into()),
+            Some("lds://s3:bucket/example?version=LDS20260415.232034.000000Z.00000000000000000000000000000001".into()),
         );
         let json_expected = concat!(
-            "{\n  \"metadata_version\": 1,\n  \"id\": \"00000000-0000-0000-0000-000000000000\",\n",
-            "  \"name\": \"example\",\n  \"version\": \"LDS20260415.232034.000000Z\",\n  \"size\": 12,\n",
+            "{\n  \"metadata_version\": 1,\n",
+            "  \"name\": \"example\",\n  \"version\": \"LDS20260415.232034.000000Z.00000000000000000000000000000001\",\n  \"size\": 12,\n",
             "  \"content_type\": {\n    \"type\": \"json\",\n    \"compression\": \"none\"\n  },\n",
             "  \"written_at\": \"2026-04-15T23:20:34+00:00\",\n  \"user_metadata\": {\n    \"a\": 0,\n    \"label\": \"\\u00e9\\ud83d\\ude00\",\n    \"z\": [\n      {\n        \"a\": 2,\n        \"z\": 1\n      }\n    ]\n  },\n",
-            "  \"is_deleted\": false,\n  \"uri\": \"lds://s3:bucket/example?version=LDS20260415.232034.000000Z\"\n}"
+            "  \"is_deleted\": false,\n  \"uri\": \"lds://s3:bucket/example?version=LDS20260415.232034.000000Z.00000000000000000000000000000001\"\n}"
         );
         let metadata_expected = concat!(
-            "name: example\nversion: LDS20260415.232034.000000Z\nuri: lds://s3:bucket/example?version=LDS20260415.232034.000000Z\n",
-            "id: 00000000-0000-0000-0000-000000000000\nsize: 12\ncontent_type: {\"type\": \"json\", \"compression\": \"none\"}\n",
+            "name: example\nversion: LDS20260415.232034.000000Z.00000000000000000000000000000001\nuri: lds://s3:bucket/example?version=LDS20260415.232034.000000Z.00000000000000000000000000000001\n",
+            "size: 12\ncontent_type: {\"type\": \"json\", \"compression\": \"none\"}\n",
             "written_at: 2026-04-15T23:20:34+00:00\nuser_metadata: {\"a\": 0, \"label\": \"\\u00e9\\ud83d\\ude00\", \"z\": [{\"a\": 2, \"z\": 1}]}\nis_deleted: False"
         );
         let mut listing = Vec::new();
@@ -1063,21 +1059,21 @@ mod tests {
         );
         let deleted = DeleteOutcome {
             name: "example".into(),
-            version: Some("LDS20260415.232034.000000Z".parse().unwrap()),
+            version: Some("LDS20260415.232034.000000Z.00000000000000000000000000000001".parse().unwrap()),
             result: Ok(()),
         };
         let hard = HardDeleteOutcome {
             name: "example\nitem".into(),
-            version: "LDS20260415.232034.000000Z".into(),
+            version: "LDS20260415.232034.000000Z.00000000000000000000000000000001".into(),
             result: HardDeleteStatus::Planned { key_count: 4 },
         };
         let (batch_stdout, batch_stderr) = batch_delete_text(&deleted);
         let (hard_stdout, hard_stderr) = hard_delete_text(&hard);
         let cases = vec![
-            ("batch delete text", batch_stdout, "deleted: example LDS20260415.232034.000000Z\n".into()),
+            ("batch delete text", batch_stdout, "deleted: example LDS20260415.232034.000000Z.00000000000000000000000000000001\n".into()),
             ("batch delete stderr", batch_stderr, "".into()),
             ("hard delete text", hard_stdout,
-                "planned: example\\nitem LDS20260415.232034.000000Z; keys: 4\n".into()),
+                "planned: example\\nitem LDS20260415.232034.000000Z.00000000000000000000000000000001; keys: 4\n".into()),
             ("hard delete stderr", hard_stderr, "".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),

@@ -14,8 +14,8 @@ pub enum LiminalDsError {
     #[error("Invalid item name '{name}': {reason}")]
     InvalidItemName { name: String, reason: String },
 
-    #[error("Invalid LDS timestamp '{value}': {reason}")]
-    InvalidLdsTimestamp { value: String, reason: String },
+    #[error("Invalid LDS version '{value}': {reason}")]
+    InvalidVersion { value: String, reason: String },
 
     #[error("Item not found: '{name}'")]
     ItemNotFound { name: String },

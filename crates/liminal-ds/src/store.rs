@@ -14,7 +14,6 @@ use liminal_ds_local_backend::LocalStorage;
 use liminal_ds_s3_backend::S3Storage;
 use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 use tracing::{debug, info, instrument, warn, Span};
-use uuid::Uuid;
 
 use crate::error::LiminalDsError;
 use crate::feather as feather_codec;
@@ -25,7 +24,7 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
     validate_item_name, ParsedObjectKey, PrefixEntry,
 };
-use crate::timestamp::LdsTimestamp;
+use crate::version::LdsVersion;
 use crate::uri::{
     reject_non_lds_scheme, resolve_delete_target, resolve_read_target, validate_write_target, LdsUri,
 };
@@ -54,7 +53,7 @@ pub struct LineageNode {
     /// Most recent non-deleted version of this item, populated only when
     /// `check_fresh=true`. The node is "fresh" when
     /// `metadata.version == latest_version`.
-    pub latest_version: Option<LdsTimestamp>,
+    pub latest_version: Option<LdsVersion>,
 }
 
 /// Declarative specification for a [`LiminalDS::batch_delete`] operation.
@@ -64,9 +63,9 @@ pub struct LineageNode {
 #[derive(Debug, Default)]
 pub struct BatchDeleteSpec<'a> {
     /// Explicit `(name, version)` pairs — each version's merged winner is
-    /// looked up to resolve its UUID, with no latest-version scan. Multiple
+    /// looked up to verify it exists, with no latest-version scan. Multiple
     /// versions of the same item are supported.
-    pub versions: Vec<(&'a str, &'a LdsTimestamp)>,
+    pub versions: Vec<(&'a str, &'a LdsVersion)>,
     /// Item names for which *every* live (non-deleted) version is deleted.
     /// Internally enumerates versions via [`LiminalDS::get_history`].
     pub all_versions: Vec<&'a str>,
@@ -84,7 +83,7 @@ pub struct DeleteOutcome {
     /// Canonical item name, or the input name/prefix when expansion fails.
     pub name: String,
     /// Target version; absent for invalid names or failed source listings.
-    pub version: Option<LdsTimestamp>,
+    pub version: Option<LdsVersion>,
     /// Whether the deletion marker was successfully written.
     pub result: Result<(), LiminalDsError>,
 }
@@ -148,7 +147,7 @@ fn instrumented_list_stream<'a, T: Send + 'a>(
 ///
 /// A `LiminalDS` consists of `Layer`s: storage roots served by a backend.
 /// Writes always go to the last layer. Reads and listings merge all layers,
-/// with last-writer-wins semantics based on LDS timestamp.
+/// with last-writer-wins semantics based on LDS versions (`{timestamp}.{tail}`).
 #[derive(Clone)]
 pub struct LiminalDS {
     storages: Vec<Arc<dyn Storage>>,
@@ -224,14 +223,12 @@ impl LiminalDS {
 
         let name = validate_write_target(name, layer)?;
         validate_parent_uris(&user_metadata)?;
-        let id = Uuid::new_v4();
 
         let storage = &self.storages[layer_idx];
 
-        let version = LdsTimestamp::now();
+        let version = LdsVersion::new();
         let metadata = SystemMetadata {
             metadata_version: 1,
-            id,
             name: name.clone(),
             version,
             size: data.len() as u64,
@@ -244,15 +241,15 @@ impl LiminalDS {
         let put_start = Instant::now();
 
         // Step 1: write data blob.
-        storage.put(&data_key(&id), data).await.map_err(storage_error)?;
+        storage.put(&data_key(&version), data).await.map_err(storage_error)?;
 
         // Step 2: write metadata blob.
-        storage.put(&metadata_key(&id), metadata_bytes).await.map_err(storage_error)?;
+        storage.put(&metadata_key(&version), metadata_bytes).await.map_err(storage_error)?;
 
         // Step 3: write 0-size object index key (commit point).
-        storage.put(&object_key(&name, &version, &id), Bytes::new()).await.map_err(storage_error)?;
+        storage.put(&object_key(&name, &version), Bytes::new()).await.map_err(storage_error)?;
 
-        info!(%name, %version, %id, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
+        info!(%name, %version, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
     }
 
@@ -290,7 +287,7 @@ impl LiminalDS {
     pub async fn get_metadata(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: Option<&LdsVersion>,
     ) -> Result<(SystemMetadata, usize), LiminalDsError> {
         let (name, effective_version) = resolve_read_target(name, version, &self.layers)?;
 
@@ -335,7 +332,7 @@ impl LiminalDS {
 
         // Fetch the metadata blob for the winning entry.
         let metadata_bytes =
-            self.get_object_bytes(layer_idx, &metadata_key(&entry.id), &name).await?;
+            self.get_object_bytes(layer_idx, &metadata_key(&entry.version), &name).await?;
         let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata resolved");
         Ok((metadata, layer_idx))
@@ -350,7 +347,7 @@ impl LiminalDS {
     pub async fn get(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: Option<&LdsVersion>,
     ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
         let get_start = Instant::now();
 
@@ -359,7 +356,7 @@ impl LiminalDS {
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata");
 
         let data = self
-            .get_object_bytes(layer_idx, &data_key(&meta.id), name)
+            .get_object_bytes(layer_idx, &data_key(&meta.version), name)
             .await?;
 
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
@@ -414,7 +411,7 @@ impl LiminalDS {
 
     /// Fetches the full [`SystemMetadata`] for a [`ListEntry`].
     ///
-    /// For live entries, fetches the metadata blob from `metadata/{id}`.
+    /// For live entries, fetches the metadata blob from `metadata/{tail}`.
     /// For deletion entries, constructs a synthetic `SystemMetadata` with
     /// `content_type: ContentType::Deleted` and sentinel zero values.
     #[instrument(level = "debug", skip(self, entry))]
@@ -426,16 +423,15 @@ impl LiminalDS {
         if entry.is_deleted {
             Ok(SystemMetadata {
                 metadata_version: 1,
-                id: entry.id,
                 name: entry.name.clone(),
                 version: entry.version,
                 size: 0,
                 content_type: ContentType::Deleted,
-                written_at: *entry.version.as_datetime(),
+                written_at: *entry.version.timestamp().as_datetime(),
                 user_metadata: serde_json::Value::Null,
             })
         } else {
-            let bytes = self.get_object_bytes(layer_idx, &metadata_key(&entry.id), &entry.name).await?;
+            let bytes = self.get_object_bytes(layer_idx, &metadata_key(&entry.version), &entry.name).await?;
             let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
             Ok(metadata)
         }
@@ -777,7 +773,7 @@ impl LiminalDS {
     pub async fn get_feather(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: Option<&LdsVersion>,
     ) -> Result<(RecordBatch, SystemMetadata, usize), LiminalDsError> {
         let get_start = Instant::now();
         let (data, meta, layer_idx) = self.get(name, version).await?;
@@ -803,11 +799,10 @@ impl LiminalDS {
     async fn write_deletion_marker_to(
         &self,
         name: &str,
-        version: &LdsTimestamp,
-        id: &Uuid,
+        version: &LdsVersion,
         layer_idx: usize,
     ) -> Result<(), LiminalDsError> {
-        let del_key = deletion_key(name, version, id);
+        let del_key = deletion_key(name, version);
         self.storages[layer_idx].put(&del_key, Bytes::new()).await.map_err(storage_error)?;
 
         Ok(())
@@ -823,7 +818,7 @@ impl LiminalDS {
     pub async fn delete(
         &self,
         name: &str,
-        version: &LdsTimestamp,
+        version: &LdsVersion,
     ) -> Result<(), LiminalDsError> {
         let t = Instant::now();
         let (layer_idx, layer) = self.write_target()?;
@@ -831,57 +826,13 @@ impl LiminalDS {
         let prefix = version_prefix(&name, version);
         let stream = self.version_entry_stream(&name, &prefix, true);
         futures_util::pin_mut!(stream);
-        let (entry, _) = match stream.next().await {
+        let _ = match stream.next().await {
             Some(result) => result?,
             None => return Err(LiminalDsError::ItemNotFound { name }),
         };
-        self.write_deletion_marker_to(&name, version, &entry.id, layer_idx).await?;
+        self.write_deletion_marker_to(&name, version, layer_idx).await?;
         info!(%name, %version, total_ms = t.elapsed().as_millis() as u64, "delete succeeded");
         Ok(())
-    }
-
-    /// Deletes the version identified by a UUID, returning its name and version.
-    ///
-    /// Reads metadata from the highest layer containing it and verifies the
-    /// UUID against the merged version winner. An already-deleted version is
-    /// marked again. Missing metadata or a different winning UUID returns
-    /// [`LiminalDsError::ItemNotFound`] naming the UUID.
-    #[instrument(level = "debug", skip(self))]
-    pub async fn delete_by_id(
-        &self,
-        id: Uuid,
-    ) -> Result<(String, LdsTimestamp), LiminalDsError> {
-        let (write_layer_idx, _) = self.write_target()?;
-        let id_name = id.to_string();
-        let key = metadata_key(&id);
-        let mut metadata = None;
-        for layer_idx in (0..self.layers.len()).rev() {
-            match self.get_object_bytes(layer_idx, &key, &id_name).await {
-                Ok(bytes) => {
-                    metadata = Some(serde_json::from_slice::<SystemMetadata>(&bytes)?);
-                    break;
-                }
-                Err(LiminalDsError::ItemNotFound { .. }) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        let metadata = metadata.ok_or_else(|| LiminalDsError::ItemNotFound {
-            name: id_name.clone(),
-        })?;
-        let prefix = version_prefix(&metadata.name, &metadata.version);
-        let stream = self.version_entry_stream(&metadata.name, &prefix, true);
-        futures_util::pin_mut!(stream);
-        let matches = match stream.next().await {
-            Some(result) => result?.0.id == id,
-            None => false,
-        };
-        if !matches {
-            return Err(LiminalDsError::ItemNotFound { name: id_name });
-        }
-        self.write_deletion_marker_to(
-            &metadata.name, &metadata.version, &id, write_layer_idx,
-        ).await?;
-        Ok((metadata.name, metadata.version))
     }
 
     /// Logically delete multiple items according to a [`BatchDeleteSpec`].
@@ -917,14 +868,14 @@ impl LiminalDS {
         let concurrency = spec.concurrency.unwrap_or(16);
         assert!(concurrency > 0, "`concurrency` must be >= 1, got {concurrency}");
 
-        // A source yields either a target (with an optional known UUID) or an
+        // A source yields either a target (with its listing status) or an
         // expansion failure. Only the bounded write buffer retains targets.
         let targets = async_stream::stream! {
             for (raw, version) in spec.versions {
                 let target = self.write_target()
                     .and_then(|(_, layer)| validate_write_target(raw, layer));
                 match target {
-                    Ok(name) => yield Ok((name, version.clone(), None)),
+                    Ok(name) => yield Ok((name, *version, false)),
                     Err(error) => yield Err(DeleteOutcome {
                         name: raw.to_string(), version: None, result: Err(error),
                     }),
@@ -952,7 +903,7 @@ impl LiminalDS {
                 futures_util::pin_mut!(history);
                 while let Some(entry) = history.next().await {
                     match entry {
-                        Ok((entry, _)) => yield Ok((entry.name, entry.version, Some(entry.id))),
+                        Ok((entry, _)) => yield Ok((entry.name, entry.version, true)),
                         Err(error) => {
                             yield Err(DeleteOutcome {
                                 name: name.clone(), version: None, result: Err(error),
@@ -974,7 +925,7 @@ impl LiminalDS {
                 while let Some(entry) = entries.next().await {
                     match entry {
                         Ok((entry, _)) if entry.name.starts_with(prefix) => {
-                            yield Ok((entry.name, entry.version, Some(entry.id)));
+                            yield Ok((entry.name, entry.version, true));
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -988,25 +939,22 @@ impl LiminalDS {
             }
         };
         targets.map(move |target| async move {
-            let (name, version, id) = match target {
+            let (name, version, known) = match target {
                 Ok(target) => target,
                 Err(outcome) => return outcome,
             };
             let result = async {
                 let (layer_idx, _) = self.write_target()?;
-                let id = match id {
-                    Some(id) => id,
-                    None => {
-                        let prefix = version_prefix(&name, &version);
-                        let entries = self.version_entry_stream(&name, &prefix, true);
-                        futures_util::pin_mut!(entries);
-                        match entries.next().await {
-                            Some(entry) => entry?.0.id,
-                            None => return Err(LiminalDsError::ItemNotFound { name: name.clone() }),
-                        }
+                if !known {
+                    let prefix = version_prefix(&name, &version);
+                    let entries = self.version_entry_stream(&name, &prefix, true);
+                    futures_util::pin_mut!(entries);
+                    match entries.next().await {
+                        Some(entry) => { entry?; }
+                        None => return Err(LiminalDsError::ItemNotFound { name: name.clone() }),
                     }
-                };
-                self.write_deletion_marker_to(&name, &version, &id, layer_idx).await
+                }
+                self.write_deletion_marker_to(&name, &version, layer_idx).await
             }.await;
             DeleteOutcome { name, version: Some(version), result }
         }).buffer_unordered(concurrency)
@@ -1026,7 +974,7 @@ impl LiminalDS {
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_metadata(
         &self,
-        items: &[(&str, Option<LdsTimestamp>)],
+        items: &[(&str, Option<LdsVersion>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(SystemMetadata, usize), LiminalDsError>> {
         let t = Instant::now();
@@ -1084,7 +1032,7 @@ impl LiminalDS {
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_feather(
         &self,
-        items: &[(&str, Option<LdsTimestamp>)],
+        items: &[(&str, Option<LdsVersion>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(RecordBatch, SystemMetadata, usize), LiminalDsError>> {
         let t = Instant::now();
@@ -1139,7 +1087,7 @@ impl LiminalDS {
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_raw(
         &self,
-        items: &[(&str, Option<LdsTimestamp>)],
+        items: &[(&str, Option<LdsVersion>)],
         concurrency: Option<usize>,
     ) -> Vec<Result<(Bytes, SystemMetadata, usize), LiminalDsError>> {
         let t = Instant::now();
@@ -1250,7 +1198,7 @@ impl LiminalDS {
     pub async fn get_json(
         &self,
         name: &str,
-        version: Option<&LdsTimestamp>,
+        version: Option<&LdsVersion>,
     ) -> Result<(serde_json::Value, SystemMetadata, usize), LiminalDsError> {
         let get_start = Instant::now();
         let (data, meta, layer_idx) = self.get(name, version).await?;
@@ -1411,20 +1359,7 @@ fn adjacency_dedup<'a, T: MergeEntry + 'a>(
                             // Same layer: deletion marker wins over live.
                             leaf.is_deleted
                         } else {
-                            // Same layer, same liveness — deterministic
-                            // tie-break on max UUID (pathological duplicate).
-                            if cur_entry.id != leaf.id {
-                                warn!(
-                                    name = %leaf.name,
-                                    version = %leaf.version,
-                                    id_a = %cur_entry.id,
-                                    id_b = %leaf.id,
-                                    layer = cur_layer,
-                                    "duplicate live objects for same (name, version) on one layer; \
-                                     picking max UUID"
-                                );
-                            }
-                            leaf.id > cur_entry.id
+                            false
                         };
                         if replace {
                             current = Some((entry, layer_idx));
@@ -1509,7 +1444,7 @@ fn validate_parent_uris(user_metadata: &serde_json::Value) -> Result<(), Liminal
 fn resolve_uri_multi_store(
     uri: &str,
     stores: &[&LiminalDS],
-) -> Result<(usize, String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<(usize, String, Option<LdsVersion>), LiminalDsError> {
     let parsed = LdsUri::parse(uri)?;
     if !parsed.is_absolute() {
         return Err(LiminalDsError::ReadLayerMismatch {
@@ -1517,7 +1452,7 @@ fn resolve_uri_multi_store(
         });
     }
 
-    let mut best: Option<(usize, usize, String, Option<LdsTimestamp>)> = None; // (prefix_len, store_idx, name, version)
+    let mut best: Option<(usize, usize, String, Option<LdsVersion>)> = None; // (prefix_len, store_idx, name, version)
 
     for (store_idx, store) in stores.iter().enumerate() {
         let resolved = parsed.clone().resolve_best(&store.layers);
@@ -1551,7 +1486,7 @@ fn extract_parents(meta: &SystemMetadata) -> Vec<String> {
 struct ResolvedSeed {
     store_idx: usize,
     name: String,
-    version: Option<LdsTimestamp>,
+    version: Option<LdsVersion>,
     /// Pre-fetched metadata when the seed was a bare name (avoids a second
     /// `get_metadata` call). `None` for absolute URIs.
     prefetched: Option<(SystemMetadata, usize)>,
@@ -1565,7 +1500,7 @@ struct ResolvedSeed {
 /// caller can skip the redundant lookup).
 async fn resolve_seed(
     input: &str,
-    version: Option<&LdsTimestamp>,
+    version: Option<&LdsVersion>,
     stores: &[&LiminalDS],
 ) -> Result<ResolvedSeed, LiminalDsError> {
     reject_non_lds_scheme(input)?;
@@ -1655,7 +1590,7 @@ async fn resolve_seed(
 pub async fn get_lineage(
     stores: &[&LiminalDS],
     name: &str,
-    version: Option<&LdsTimestamp>,
+    version: Option<&LdsVersion>,
     depth: Option<usize>,
     check_fresh: bool,
     concurrency: Option<usize>,
@@ -1729,7 +1664,7 @@ pub async fn get_lineage(
         }
 
         // Resolve all unvisited parent URIs, grouped by store.
-        let mut name_by_store: HashMap<usize, Vec<(AliasKey, String, Option<LdsTimestamp>)>> =
+        let mut name_by_store: HashMap<usize, Vec<(AliasKey, String, Option<LdsVersion>)>> =
             HashMap::new();
 
         for (origin, parent_uri) in &frontier {
@@ -1760,14 +1695,14 @@ pub async fn get_lineage(
             Vec::new();
 
         for (&si, items) in &name_by_store {
-            let batch_items_owned: Vec<(String, Option<LdsTimestamp>)> = items
+            let batch_items_owned: Vec<(String, Option<LdsVersion>)> = items
                 .iter()
                 .map(|(_, name, version)| (name.clone(), *version))
                 .collect();
             let alias_keys: Vec<AliasKey> = items.iter().map(|(key, _, _)| key.clone()).collect();
             let store = stores[si];
             fetch_futures.push(Box::pin(async move {
-                let refs: Vec<(&str, Option<LdsTimestamp>)> = batch_items_owned
+                let refs: Vec<(&str, Option<LdsVersion>)> = batch_items_owned
                     .iter()
                     .map(|(n, v)| (n.as_str(), *v))
                     .collect();
@@ -2069,9 +2004,8 @@ mod tests {
         let dt = chrono::Utc.timestamp_opt(version_secs, 0).unwrap();
         ListEntry {
             name: name.to_string(),
-            version: LdsTimestamp::from_datetime(dt),
+            version: format!("{}.00000000000000000000000000000001", crate::LdsTimestamp::from_datetime(dt)).parse().unwrap(),
             is_deleted,
-            id: Uuid::new_v4(),
         }
     }
 
@@ -2125,14 +2059,12 @@ mod tests {
     async fn adjacency_dedup_cross_layer_lww() {
         // Same (name, version) in two layers — higher layer_idx wins.
         let e0 = make_entry("x", 10, false);
-        let mut e1 = e0.clone();
-        e1.id = Uuid::new_v4(); // different entry from higher layer
+        let e1 = e0.clone();
 
         let stream = entry_stream(vec![(e0.clone(), 0), (e1.clone(), 1)]);
         let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, 1); // layer 1 wins
-        assert_eq!(result[0].0.id, e1.id);
     }
 
     #[tokio::test]
@@ -2141,7 +2073,6 @@ mod tests {
         let live = make_entry("x", 10, false);
         let mut deleted = live.clone();
         deleted.is_deleted = true;
-        deleted.id = Uuid::new_v4();
 
         let stream = entry_stream(vec![(live.clone(), 0), (deleted.clone(), 0)]);
         let result: Vec<_> = adjacency_dedup(stream, true).try_collect().await.unwrap();
@@ -2177,7 +2108,6 @@ mod tests {
         let b_live = make_entry("b", 2, false);
         let mut a_del = a_live.clone();
         a_del.is_deleted = true;
-        a_del.id = Uuid::new_v4();
 
         let s0 = entry_stream(vec![(a_live.clone(), 0), (b_live.clone(), 0)]);
         let s1 = entry_stream(vec![(a_del.clone(), 1)]);

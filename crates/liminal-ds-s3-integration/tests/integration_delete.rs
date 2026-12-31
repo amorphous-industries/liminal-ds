@@ -7,7 +7,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use liminal_ds::{BatchDeleteSpec, ContentType, FeatherCompression, LiminalDsError, LiminalDS};
-use liminal_ds::{LdsTimestamp, LdsUri};
+use liminal_ds::{LdsVersion, LdsUri};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -71,7 +71,7 @@ async fn test_delete_appears_in_get_history() {
         .await
         .expect("get_history should succeed");
 
-    // The deletion marker reuses the same (version, uuid) as the live version,
+    // The deletion marker reuses the same full version as the live version,
     // so dedup collapses them into one entry — the deletion marker wins.
     assert_eq!(versions.len(), 1, "expected 1 entry (deletion replaces live version via dedup)");
     assert!(
@@ -86,7 +86,7 @@ async fn test_delete_nonexistent_returns_item_not_found() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("ghost/item", &"LDS20200101.000000.000000Z".parse().unwrap()).await;
+    let result = store.delete("ghost/item", &"LDS20200101.000000.000000Z.00000000000000000000000000000001".parse().unwrap()).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
         "expected ItemNotFound for nonexistent item, got: {:?}",
@@ -166,7 +166,7 @@ async fn test_delete_specific_version_nonexistent() {
         .expect("put should succeed");
 
     // Try to delete a version that doesn't exist.
-    let fake_version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
+    let fake_version: LdsVersion = "LDS20200101.000000.000000Z.00000000000000000000000000000001".parse().unwrap();
     let result = store.delete("versioned/ghost", &fake_version).await;
     assert!(
         matches!(result, Err(LiminalDsError::ItemNotFound { .. })),
@@ -181,7 +181,7 @@ async fn test_delete_invalid_name_rejected() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.expect("LiminalDS::new should succeed");
 
-    let result = store.delete("bad.LDS.name", &"LDS20200101.000000.000000Z".parse().unwrap()).await;
+    let result = store.delete("bad.LDS.name", &"LDS20200101.000000.000000Z.00000000000000000000000000000001".parse().unwrap()).await;
     assert!(
         matches!(result, Err(LiminalDsError::InvalidItemName { .. })),
         "expected InvalidItemName, got: {:?}",
@@ -278,7 +278,7 @@ async fn test_batch_delete_invalid_name_reported_as_error() {
     let root = test_root();
     let store = LiminalDS::new(vec![root]).await.unwrap();
 
-    let version: LdsTimestamp = "LDS20200101.000000.000000Z".parse().unwrap();
+    let version: LdsVersion = "LDS20200101.000000.000000Z.00000000000000000000000000000001".parse().unwrap();
     let outcomes = store.batch_delete(BatchDeleteSpec {
         versions: vec![("good", &version), ("bad.LDS.name", &version)],
         ..Default::default()

@@ -45,7 +45,7 @@ Hard deletion streams (see "Scale" in the
   it produces a skipped outcome.
 - Deleted versions form batches of at most 250. Remove all index keys first and
   wait, then remove marker, metadata and data keys only for versions whose index
-  removal succeeded. Nil-UUID markers have no index and enter the second step.
+  removal succeeded.
   Prune empty local directories for each batch's removed keys.
 - Dry runs skip phase 1 and stream plans instead of removing keys.
 - Memory stays bounded by one batch plus listing state; outcomes are streamed,

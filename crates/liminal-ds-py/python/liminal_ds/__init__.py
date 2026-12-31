@@ -7,7 +7,6 @@ from liminal_ds import lineage
 from liminal_ds._liminal_ds import (
     LdsUri,
     LiminalDS,
-    datetime_to_lds,
     get_lineage,
     lds_to_datetime,
 )
@@ -32,7 +31,6 @@ __all__ = [
     "LineageNode",
     "__version__",
     "lds_to_datetime",
-    "datetime_to_lds",
     "get_lineage",
     "lineage",
 ]

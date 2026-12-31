@@ -310,7 +310,7 @@ async fn test_put_rejects_invalid_parent_uri() {
 
     for parent in [
         "lds://s3:some-bucket/some-prefix/items/parent",
-        "../raw?version=LDS20260307.191028.123456Z",
+        "../raw?version=LDS20260307.191028.123456Z.00000000000000000000000000000001",
     ] {
         let err = store
             .put(
@@ -388,8 +388,8 @@ async fn test_put_accepts_valid_parent_uris() {
             ContentType::Json { compression: JsonCompression::None },
             serde_json::json!({
                 "parents": [
-                    "lds://s3:some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z",
-                    "lds://s3:some-bucket/some-prefix/items/b?version=LDS20260308.143022.518735Z"
+                    "lds://s3:some-bucket/some-prefix/items/a?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
+                    "lds://s3:some-bucket/some-prefix/items/b?version=LDS20260308.143022.518735Z.00000000000000000000000000000002"
                 ]
             }),
         )

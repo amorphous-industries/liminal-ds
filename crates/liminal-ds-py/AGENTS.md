@@ -35,8 +35,10 @@ and the async iterators returned by listing/history and batch deletion.
   pandas DataFrame and has `preserve_index=False`. Both default to
   `compression="lz4"` and accept `user_metadata`. `get_feather` and
   Python-only `get_dataframe` return `(value, metadata)`.
-- `get_metadata(uri)` fetches metadata without the data blob. Getters with a
-  `version` argument accept an LDS string or timezone-aware datetime.
+- `get_metadata(name, version=None)` fetches metadata without the data blob. Getters with a
+  `version` argument accept a full 59-character LDS version string: timestamp,
+  `.`, and a random UUIDv4 tail encoded as 32 lowercase hex digits. Bare
+  timestamps are rejected; malformed versions raise `ValueError`.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
   hierarchical=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;
@@ -49,17 +51,17 @@ and the async iterators returned by listing/history and batch deletion.
   per-item exception objects on failure.
 - `delete(name, version)` logically deletes exactly one version, named
   explicitly; deleting "the latest" or a whole name is not supported. Use
-  `delete_by_id(id)` deletes one version by its hex UUID string. Use
   `batch_delete(versions=..., all_versions=..., prefixes=..., concurrency=...)`
-  for batches: explicit `(name, version)` pairs (looked up to resolve the
-  winning UUID), all live versions by name, or live items by prefix. Returns an
-  async iterator of per-item outcome dicts with `name`, `version` (timestamp string or `None`),
+  for batches: explicit `(name, version)` pairs (checked against the merged
+  winner), all live versions by name, or live items by prefix. Returns an
+  async iterator of per-item outcome dicts with `name`, `version` (full version string or `None`),
   and `error` (message or `None` on success). Outcomes stream as writes finish,
   in any order, with memory bounded by concurrency (default 16); duplicate
   targets each produce an outcome.
 - Module-level `get_lineage(stores, name, *, version=None, depth=None,
   check_fresh=False, concurrency=None)` returns a URI-keyed ancestry graph.
-  `lds_to_datetime` and `datetime_to_lds` convert timestamps.
+  `lds_to_datetime(version)` takes a full version and returns its timestamp
+  as a Python datetime.
 - `LdsUri` supports `parse`, `relative`, `relative_unversioned`, `absolute`,
   and `absolute_unversioned`; exposes `name`, `version`, `bucket`, `prefix`,
   `is_versioned`, and `is_absolute`, with string conversion, equality, hashing.

@@ -29,13 +29,13 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an 
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
-Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
 Every write to the store creates three objects (files on the local backend) in order:
 
-1. **Data blob** — the raw payload, at `data/{UUID_HEX}`.
-2. **Metadata blob** — the JSON metadata document, at `metadata/{UUID_HEX}`.
-3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}.{UUID_HEX}`.
+1. **Data blob** — the raw payload, at `data/{tail}`.
+2. **Metadata blob** — the JSON metadata document, at `metadata/{tail}`.
+3. **Object index key** — the commit point (empty body), at `objects/{name}.{version}`.
 
 If a failure occurs before the object index key is written, the item is invisible to readers. Orphaned `data/` and `metadata/` objects can be cleaned up by a garbage collection process.
 
@@ -51,15 +51,15 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 | Key pattern | Description |
 |---|---|
-| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}` | A live item version. The object body is empty (0-size commit point). `{UUID_HEX}` is the 32-char hyphen-free hex UUID. The metadata document lives at `metadata/{UUID_HEX}`. |
-| `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}.DELETED` | A deletion marker. The object body is empty. `{UUID_HEX}` is the UUID of the version being deleted (reused from the original write). |
+| `objects/{name}.{version}` | A live item version. The object body is empty (0-size commit point). The version's random tail names its metadata at `metadata/{tail}` and payload at `data/{tail}`. |
+| `objects/{name}.{version}.DELETED` | A deletion marker for that exact version. The object body is empty. |
 
 **Key design details:**
 
 - `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
-- `{LDS_TIMESTAMP}` is a fixed-width, lexicographically sortable timestamp (see [LDS Timestamp Format](#lds-timestamp-format)).
-- The `.` between `{name}` and `{LDS_TIMESTAMP}` is the sole separator. Because LDS timestamps always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
-- `.DELETED` sorts lexicographically after the UUID hex suffix. Within one layer, a deletion marker wins over a live entry for the same name and version.
+- `{version}` is a fixed-width timestamp and random tail (see [LDS Timestamp Format](#lds-timestamp-format)). Versions order by timestamp, then tail, in byte order.
+- The `.` between `{name}` and `{version}` is the sole separator. Because versions always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
+- `.DELETED` sorts lexicographically after the version tail. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
 
@@ -67,8 +67,8 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 
 ```
 objects/sensors/temperature/station42.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000
-objects/sensors/temperature/station42.LDS20260308.120000.000000Z.550e8400e29b41d4a716446655440000.DELETED
-objects/models/v1.LDS20260301.000000.000001Z.a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6
+objects/sensors/temperature/station42.LDS20260308.120000.000000Z.9c21db87cf704e10baf8034d6d81c592.DELETED
+objects/models/v1.LDS20260301.000000.000001Z.a1b2c3d4e5f647b88c9d0e1f2a3b4c5d
 ```
 
 ### `metadata/` prefix
@@ -77,7 +77,7 @@ The `metadata/` prefix stores the JSON metadata document for each item version.
 
 | Key pattern | Description |
 |---|---|
-| `metadata/{UUID_HEX}` | JSON metadata document for the item version with this UUID. Written during `put()` before the `objects/` commit point. |
+| `metadata/{tail}` | JSON metadata document named by the version's random tail. Written during `put()` before the `objects/` commit point. |
 
 The metadata document contains all fields described in [Metadata Document Format](#metadata-document-format) — name, version, size, content type, user metadata, etc.
 
@@ -91,9 +91,9 @@ metadata/550e8400e29b41d4a716446655440000
 
 | Key pattern | Description |
 |---|---|
-| `data/{UUID_HEX}` | Raw data payload for one item version. `{UUID_HEX}` is a 32-char hyphen-free hex UUIDv4 generated at write time. |
+| `data/{tail}` | Raw data payload named by the version's random tail, a UUIDv4 generated at write time as 32 lowercase hex digits. |
 
-The UUID's uniform distribution across the key space ensures objects are evenly spread, enabling efficient parallelisation of bulk operations (e.g. garbage collection, export) by range-partitioning the UUID space.
+The version tail's random distribution keeps `data/` and `metadata/` keys evenly spread, enabling efficient parallelisation of bulk operations (e.g. garbage collection, export) by key range. It also keeps writers anywhere from producing the same version, so each version names its own payload and metadata keys.
 
 **Example key:**
 
@@ -110,11 +110,11 @@ URI includes a storage backend tag:
 
 | Form | Example |
 | --- | --- |
-| Absolute S3, versioned | `lds://s3:mybucket/myapp/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute S3, versioned | `lds://s3:mybucket/myapp/store/a/b?version=LDS20260308.143022.518734Z.550e8400e29b41d4a716446655440000` |
 | Absolute S3, latest | `lds://s3:mybucket/myapp/store/a/b` |
-| Absolute file, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z` |
+| Absolute file, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z.550e8400e29b41d4a716446655440000` |
 | Absolute file, latest | `lds://file:/data/store/a/b` |
-| Relative, versioned | `a/b?version=LDS20260308.143022.518734Z` |
+| Relative, versioned | `a/b?version=LDS20260308.143022.518734Z.550e8400e29b41d4a716446655440000` |
 | Relative, latest | `a/b` |
 
 For S3, the path combines the store's key prefix with the item name. For a
@@ -138,7 +138,7 @@ LDS timestamps are fixed-width, lexicographically sortable, microsecond-precisio
 LDS{YYYYMMDD}.{HHmmss}.{microseconds}Z
 ```
 
-**Example:** `LDS20260307.191028.123456Z` represents 2026-03-07 19:10:28.123456 UTC.
+**Timestamp part example:** `LDS20260307.191028.123456Z` represents 2026-03-07 19:10:28.123456 UTC.
 
 - **`LDS`** — literal prefix, identifies the format.
 - **`YYYYMMDD`** — 8-digit date, zero-padded.
@@ -146,20 +146,27 @@ LDS{YYYYMMDD}.{HHmmss}.{microseconds}Z
 - **`microseconds`** — 6-digit microsecond component, zero-padded.
 - **`Z`** — UTC suffix.
 
-Because all components are fixed-width and ordered from most to least significant, lexicographic string ordering is equivalent to chronological ordering. This property is exploited throughout the store (e.g. identifying the latest version of an item via a simple string comparison).
+Because all timestamp components are fixed-width and ordered from most to least significant, their lexicographic string ordering is equivalent to chronological ordering.
+
+A **version** appends `.` and a random UUIDv4 tail of 32 lowercase hex digits to this 26-character timestamp:
+
+```
+LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000
+```
+
+Versions are fixed-width, 59 characters long, and order by timestamp, then tail; this is their byte order. Versions written within one microsecond order randomly. A bare timestamp is never accepted where a version is expected; malformed versions produce `InvalidVersion`. Rust represents versions with `LdsVersion`: `timestamp()` is public, while the tail is not exposed.
 
 ---
 
 ## Metadata Document Format
 
-Each item version has a JSON metadata document stored at `metadata/{UUID_HEX}` with the following fields:
+Each item version has a JSON metadata document stored at `metadata/{tail}` with the following fields:
 
 | Field | Type | Description |
 |---|---|---|
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
-| `id` | string (UUID) | The UUIDv4 used as the key for the corresponding `data/` object. |
 | `name` | string | Item name (dots allowed; `.LDS` substring forbidden; slashes allowed). |
-| `version` | string (LDS) | LDS timestamp of this version. |
+| `version` | string (LDS) | Full 59-character version: timestamp, `.`, and random tail. |
 | `size` | integer | Size of the data payload in bytes. |
 | `content_type` | object | Content type descriptor (see below). |
 | `written_at` | string (ISO 8601) | Wall-clock UTC time at which this version was written. |
@@ -207,9 +214,8 @@ JSON items may optionally include a `compression` field. When absent (or `"none"
 ```json
 {
   "metadata_version": 1,
-  "id": "550e8400-e29b-41d4-a716-446655440000",
   "name": "sensors/temperature/station42",
-  "version": "LDS20260307.191028.123456Z",
+  "version": "LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000",
   "size": 1024,
   "content_type": {
     "content_type": "json"
@@ -230,10 +236,10 @@ A store can consist of multiple **layers**, each an independent store root. Laye
 
 - **Writes** always go to the last layer.
 - **Reads and listings** merge each name/version across layers: the highest layer index wins for the same name and version.
-- **Latest means newest live version:** unversioned reads choose the highest LDS timestamp whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
+- **Latest means newest live version:** unversioned reads choose the highest version whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
-> **Note on clock skew:** Last-writer-wins is determined by LDS timestamp. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Microsecond precision provides ample collision resistance given S3 write latencies are in the millisecond range.
+> **Note on clock skew:** Versions order by timestamp, then random tail. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Writes within one microsecond order randomly, not necessarily in write order.
 
 ---
 
@@ -283,7 +289,7 @@ while let Some((entry, layer_idx)) = stream.try_next().await? {
     println!("{} v{}", entry.name, entry.version);
 }
 
-// Full metadata listing — fetches SystemMetadata per item (id, size, content_type, etc.)
+// Full metadata listing — fetches SystemMetadata per item (size, content_type, etc.)
 let items: Vec<_> = store.list_with_metadata(Some("sensors"), false).try_collect().await?;
 let versions: Vec<_> = store.get_history_with_metadata("config/settings", false)?.try_collect().await?;
 
@@ -294,10 +300,8 @@ let results = store.batch_get_raw(&[("item1", None), ("item2", None)], None).awa
 let results = store.batch_get_feather(&[("embeddings/v1", None)], None).await;
 let results = store.batch_get_metadata(&[("item1", None)], None).await;
 
-// Choose either deletion form for the sensor write above:
+// Delete the explicit version from the sensor write above:
 store.delete("sensors/temperature/station42", &sensor_meta.version).await?;
-// Or delete by the UUID returned in that write's metadata:
-let (name, version) = store.delete_by_id(sensor_meta.id).await?;
 let outcomes = store.batch_delete(BatchDeleteSpec {
     all_versions: vec!["item1", "item2"],
     prefixes: vec!["prefix/"],
@@ -319,7 +323,7 @@ let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data
 marker writes finish, with concurrency bounded to 16 by default. It expands
 sources without collecting them. In Rust and Python, `versions` accepts only
 `(name, version)` pairs; each pair's merged winner is looked up so its deletion
-marker carries that version's UUID. Each explicit `versions` tuple and each live
+marker targets that exact version. Each explicit `versions` tuple and each live
 version actually yielded by `all_versions` or `prefixes` gets an outcome;
 repeated targets are not deduplicated. Expansion and writes overlap, so later
 listings may skip versions already deleted by this batch. Overlapping listings
@@ -332,7 +336,7 @@ The Python client wraps the Rust library via [PyO3](https://pyo3.rs/) / [Maturin
 
 ```python
 import asyncio
-from liminal_ds import LiminalDS, lds_to_datetime, datetime_to_lds
+from liminal_ds import LiminalDS, lds_to_datetime
 
 # Two ways to create a store:
 #   store = LiminalDS(["s3://..."])                # synchronous — blocks until ready
@@ -381,7 +385,7 @@ async def main():
     async for version in store.get_history("config/settings"):
         print(version["version"], version["is_deleted"])
 
-    # Full metadata listing — adds id, size, content_type, written_at, user_metadata.
+    # Full metadata listing — adds size, content_type, written_at, user_metadata.
     async for item in store.list(prefix="sensors", fetch_metadata=True):
         print(item["name"], item["size"], item["content_type"])
 
@@ -396,10 +400,8 @@ async def main():
     results = await store.batch_get_raw(["item1", "item2"])
     results = await store.batch_get_metadata(["lds://s3:mybucket/myapp/store/item1"])
 
-    # Choose either deletion form for the sensor write above:
+    # Delete the explicit version from the sensor write above:
     await store.delete("sensors/temperature/station42", version=sensor_meta["version"])
-    # Or delete by the hex UUID returned in that write's metadata:
-    await store.delete_by_id(sensor_meta["id"])
     async for outcome in store.batch_delete(all_versions=["item1", "item2"], prefixes=["sensors/"]):
         print(outcome)  # name, version (or None), error (message or None)
 
@@ -410,20 +412,19 @@ async def main():
     # All methods accept lds:// URIs in addition to bare item names.
     meta = await store.put_json("lds://s3:mybucket/myapp/store/config/settings", {"key": "value"})
 
-    # Utility: convert between LDS strings and Python datetime objects.
-    dt = lds_to_datetime("LDS20260307.191028.123456Z")
-    lds = datetime_to_lds(dt)
+    # Utility: extract a full version's timestamp as a Python datetime.
+    dt = lds_to_datetime("LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000")
 
 asyncio.run(main())
 ```
 
-All version parameters accept either an LDS timestamp string or a timezone-aware `datetime` object. Naive datetimes are rejected with a clear error.
+All Python version parameters accept full version strings. A bare timestamp is never a version; a malformed version raises `ValueError`, and a non-string version raises `TypeError`.
 
 ### Lineage
 
 Record provenance in `user_metadata["parents"]` as a list of version-pinned
 URI strings. Callers SHOULD use relative, versioned URIs for same-store parents,
-such as `inputs/raw?version=LDS20260308.143022.518734Z`, for portability when
+such as `inputs/raw?version=LDS20260308.143022.518734Z.550e8400e29b41d4a716446655440000`, for portability when
 copying the store to a new root, including between local storage and S3.
 Cross-store parents MUST use absolute, versioned `lds://` URIs and continue to
 point to the original store. The store preserves parents as written, without
@@ -464,7 +465,6 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
-| | `delete_by_id` | Delete one version by UUID (Rust returns its name and version; Python returns `None`) |
 | | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
 | **Lineage** | `get_lineage` | Trace data provenance across stores (free function) |
 
@@ -473,16 +473,14 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 Logical deletion always targets explicit versions. The valid `rm` forms are:
 
 ```bash
-lds rm NAME --version LDS20260307.191028.123456Z
-lds rm --id 550e8400e29b41d4a716446655440000
+lds rm NAME --version LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000
 lds rm NAME --all-versions
 lds rm -R PREFIX
 lds rm --hard -R PREFIX
 ```
 
-`--id` uses the default store and resolves the UUID through stored metadata.
 `--all-versions` and `-R` explicitly select bulk deletion. Bare `lds rm NAME`
-and combinations of `--version`, `--id`, `--all-versions`, or `-R` are usage
+and combinations of `--version`, `--all-versions`, or `-R` are usage
 errors. `--hard` requires `-R`; `--dry-run` previews hard deletion.
 
 Bulk logical deletion prints each outcome immediately: `deleted: NAME VERSION`
@@ -506,7 +504,7 @@ lds --store s3://mybucket/myapp/store rm --hard -R sensors/temperature
 The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides the same operation. The target can be a prefix, item name or unversioned `lds://` URI, and the store must have exactly one S3 or `file://` layer. It runs in two streaming phases:
 
 1. Logically delete every live version under the prefix through `batch_delete`, with 64 marker writes in flight. This phase finishes before any physical removal begins.
-2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then removing marker, metadata and data keys only for versions whose index removal succeeded. Nil-UUID markers have no index key and go directly into the second step.
+2. List the prefix again, including deleted versions. Never remove a version whose merged winner is still live: report it as skipped instead. Remove marked versions in batches of at most 250, first removing all index keys and waiting, then removing marker, metadata and data keys only for versions whose index removal succeeded.
 
 Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
 

@@ -6,6 +6,7 @@ use arrow::array::{Int32Array, StringArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use liminal_ds::{FeatherCompression, JsonCompression, ContentType, LiminalDsError, LiminalDS, SystemMetadata};
+use liminal_ds::object_key::{data_key, metadata_key, object_key};
 use uuid::Uuid;
 
 const TEST_BUCKET: &str = "test-liminal-ds";
@@ -48,22 +49,6 @@ async fn s3_object_exists(bucket: &str, key: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers to compute the keys that `put` would write, mirroring object_key.rs
-// ---------------------------------------------------------------------------
-
-fn data_key(id: &Uuid) -> String {
-    format!("data/{}", id.as_simple())
-}
-
-fn object_key(name: &str, version: &str, id: &Uuid) -> String {
-    format!("objects/{name}.{version}.{}", id.as_simple())
-}
-
-fn metadata_key(id: &Uuid) -> String {
-    format!("metadata/{}", id.as_simple())
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -101,22 +86,21 @@ async fn test_put_binary() {
     assert_eq!(meta.metadata_version, 1);
 
     // Verify data blob content.
-    let data_s3_key = format!("{}/{}", prefix, data_key(&meta.id));
+    let data_s3_key = format!("{}/{}", prefix, data_key(&meta.version));
     let fetched_data = fetch_s3_bytes(TEST_BUCKET, &data_s3_key).await;
     assert_eq!(fetched_data, data);
 
     // Verify the object index key exists and is 0-size.
-    let version_str = meta.version.to_string();
-    let obj_s3_key = format!("{}/{}", prefix, object_key("my/item", &version_str, &meta.id));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("my/item", &meta.version));
     let obj_bytes = fetch_s3_bytes(TEST_BUCKET, &obj_s3_key).await;
     assert!(obj_bytes.is_empty(), "object index key should be 0-size");
 
-    // Verify metadata blob exists at metadata/{id} and deserialises correctly.
-    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.id));
+    // Verify the metadata blob exists and deserialises correctly.
+    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.version));
     let meta_bytes = fetch_s3_bytes(TEST_BUCKET, &meta_s3_key).await;
     let parsed: SystemMetadata =
         serde_json::from_slice(&meta_bytes).expect("metadata key should be valid JSON metadata");
-    assert_eq!(parsed.id, meta.id);
+    assert_eq!(parsed.version, meta.version);
     assert_eq!(parsed.name, meta.name);
     assert_eq!(parsed.size, meta.size);
 }
@@ -144,8 +128,7 @@ async fn test_put_json() {
     assert_eq!(meta.content_type, ContentType::Json { compression: JsonCompression::None });
 
     // Verify the object index key exists.
-    let version_str = meta.version.to_string();
-    let obj_s3_key = format!("{}/{}", prefix, object_key("events/click", &version_str, &meta.id));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("events/click", &meta.version));
     assert!(
         s3_object_exists(TEST_BUCKET, &obj_s3_key).await,
         "object index key should exist in S3"
@@ -194,12 +177,10 @@ async fn test_put_writes_in_order() {
         .await
         .expect("put should succeed");
 
-    let version_str = meta.version.to_string();
-
     // All three keys must exist after a successful put.
-    let data_s3_key = format!("{}/{}", prefix, data_key(&meta.id));
-    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.id));
-    let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &version_str, &meta.id));
+    let data_s3_key = format!("{}/{}", prefix, data_key(&meta.version));
+    let meta_s3_key = format!("{}/{}", prefix, metadata_key(&meta.version));
+    let obj_s3_key = format!("{}/{}", prefix, object_key("order/check", &meta.version));
 
     assert!(
         s3_object_exists(TEST_BUCKET, &data_s3_key).await,
