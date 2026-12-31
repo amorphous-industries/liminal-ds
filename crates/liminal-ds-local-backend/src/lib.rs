@@ -1,12 +1,30 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use async_stream::try_stream;
 use bytes::Bytes;
-use futures_util::{future::BoxFuture, stream::BoxStream};
+use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt, TryStreamExt};
 use uuid::Uuid;
 
-use liminal_ds_storage::{Storage, StorageEntry, StorageError};
+use liminal_ds_storage::{Storage, StorageEntry, StorageError, StorageObject};
+
+// A dropped or failed write must not leave its staging file behind.
+struct PendingWrite {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+enum WriteSource {
+    Bytes(Bytes),
+    Key(String),
+}
 
 pub struct LocalStorage {
     root: PathBuf,
@@ -71,6 +89,32 @@ fn open_exact(
     } else {
         Ok(None)
     }
+}
+
+/// Open a validated key as an object, inspecting the same handle used for reads.
+fn open_object(
+    root: &Path,
+    path: &Path,
+    requested: &Path,
+) -> Result<(std::fs::File, u64), StorageError> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) {
+            StorageError::NotFound
+        } else {
+            io_error(path, error)
+        }
+    })?;
+    #[cfg(target_os = "macos")]
+    if true_relative_path(root, &file)? != requested {
+        return Err(StorageError::NotFound);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (root, requested);
+    let metadata = file.metadata().map_err(|error| io_error(path, error))?;
+    if metadata.is_dir() {
+        return Err(StorageError::NotFound);
+    }
+    Ok((file, metadata.len()))
 }
 
 async fn read_dir_if_present(path: &Path) -> Result<Option<tokio::fs::ReadDir>, StorageError> {
@@ -188,11 +232,60 @@ impl LocalStorage {
     }
 }
 
-impl Storage for LocalStorage {
-    fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
+impl LocalStorage {
+    fn atomic_write<'a>(
+        &'a self,
+        key: &'a str,
+        mut sources: BoxStream<'a, Result<WriteSource, StorageError>>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             let path = self.key_path(key)?;
             let temporary_directory = self.root.join(".tmp");
+            let staging_directory = temporary_directory.clone();
+            let mut pending = tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&staging_directory)
+                    .map_err(|error| io_error(&staging_directory, error))?;
+                let temporary = staging_directory.join(Uuid::new_v4().simple().to_string());
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)
+                    .map_err(|error| io_error(&temporary, error))?;
+                Ok::<_, StorageError>(PendingWrite {
+                    file,
+                    path: temporary,
+                })
+            })
+            .await
+            .map_err(|error| StorageError::Other(error.to_string()))??;
+            while let Some(source) = sources.try_next().await? {
+                let root = self.root.clone();
+                let source = match source {
+                    WriteSource::Bytes(data) => Ok(data),
+                    WriteSource::Key(key) => {
+                        // Validate before joining, including on case-sensitive systems.
+                        self.key_path(&key)?;
+                        Err(key)
+                    }
+                };
+                pending = tokio::task::spawn_blocking(move || {
+                    match source {
+                        Ok(data) => pending
+                            .file
+                            .write_all(&data)
+                            .map_err(|error| io_error(&pending.path, error))?,
+                        Err(key) => {
+                            let path = root.join(&key);
+                            let (mut input, _) = open_object(&root, &path, Path::new(&key))?;
+                            io::copy(&mut input, &mut pending.file)
+                                .map_err(|error| io_error(&path, error))?;
+                        }
+                    }
+                    Ok::<_, StorageError>(pending)
+                })
+                .await
+                .map_err(|error| StorageError::Other(error.to_string()))??;
+            }
             #[cfg(target_os = "macos")]
             let root = self.root.clone();
             #[cfg(target_os = "macos")]
@@ -200,19 +293,12 @@ impl Storage for LocalStorage {
             tokio::task::spawn_blocking(move || {
                 let parent = path.parent().expect("key has a parent directory");
                 std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-                std::fs::create_dir_all(&temporary_directory)
-                    .map_err(|error| io_error(&temporary_directory, error))?;
-                let temporary = temporary_directory.join(Uuid::new_v4().simple().to_string());
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)
-                    .map_err(|error| io_error(&temporary, error))?;
+                let temporary = &pending.path;
                 let result = (|| -> Result<(), StorageError> {
-                    file.write_all(&data)
-                        .map_err(|error| io_error(&temporary, error))?;
-                    file.sync_all()
-                        .map_err(|error| io_error(&temporary, error))?;
+                    pending
+                        .file
+                        .sync_all()
+                        .map_err(|error| io_error(temporary, error))?;
                     #[cfg(target_os = "macos")]
                     let _directory = {
                         let directory = std::fs::File::open(parent)
@@ -242,13 +328,10 @@ impl Storage for LocalStorage {
                         // Keep the directory locked until the checked rename completes.
                         directory
                     };
-                    std::fs::rename(&temporary, &path).map_err(|error| io_error(&path, error))?;
+                    std::fs::rename(temporary, &path).map_err(|error| io_error(&path, error))?;
                     Ok(())
                 })();
-                if let Err(error) = result {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(error);
-                }
+                result?;
 
                 // A visible directory may have an unsynced parent from a concurrent
                 // creator. Persist the rename and every ancestor through /, including
@@ -258,6 +341,73 @@ impl Storage for LocalStorage {
                     sync_directory(directory)?;
                 }
                 Ok(())
+            })
+            .await
+            .map_err(|error| StorageError::Other(error.to_string()))?
+        })
+    }
+}
+
+impl Storage for LocalStorage {
+    fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.atomic_write(
+            key,
+            Box::pin(futures_util::stream::once(async move {
+                Ok(WriteSource::Bytes(data))
+            })),
+        )
+    }
+
+    fn compose<'a>(
+        &'a self,
+        dest: &'a str,
+        mut sources: BoxStream<'a, Result<StorageObject, StorageError>>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let Some(first) = sources.try_next().await? else {
+                return self.put(dest, Bytes::new()).await;
+            };
+            let sources = futures_util::stream::once(async { Ok(first) }).chain(sources);
+            self.atomic_write(
+                dest,
+                Box::pin(sources.map_ok(|source| WriteSource::Key(source.key))),
+            )
+            .await
+        })
+    }
+
+    fn tag_disposable<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+        Box::pin(async move {
+            let path = self.key_path(key)?;
+            if range.start > range.end {
+                return Err(StorageError::Other("invalid byte range".into()));
+            }
+            if range.is_empty() {
+                return Ok(Bytes::new());
+            }
+            let root = self.root.clone();
+            let requested = PathBuf::from(key);
+            tokio::task::spawn_blocking(move || {
+                let (mut file, size) = open_object(&root, &path, &requested)?;
+                if range.end > size {
+                    return Err(StorageError::Other("byte range exceeds object size".into()));
+                }
+                file.seek(SeekFrom::Start(range.start))
+                    .map_err(|error| io_error(&path, error))?;
+                let length = usize::try_from(range.end - range.start)
+                    .map_err(|error| StorageError::Other(error.to_string()))?;
+                let mut data = vec![0; length];
+                file.read_exact(&mut data)
+                    .map_err(|error| io_error(&path, error))?;
+                Ok(Bytes::from(data))
             })
             .await
             .map_err(|error| StorageError::Other(error.to_string()))?
@@ -297,14 +447,42 @@ impl Storage for LocalStorage {
         })
     }
 
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        start_after: Option<&'a str>,
+    ) -> BoxStream<'a, Result<StorageObject, StorageError>> {
         Box::pin(try_stream! {
+            if start_after.is_some_and(|bound| prefix <= bound && !bound.starts_with(prefix)) {
+                return;
+            }
+            if prefix.starts_with(".tmp/") {
+                return;
+            }
             let entries = self.entries(prefix).await?;
             let mut stack = vec![entries.into_iter()];
             while let Some(entries) = stack.last_mut() {
                 match entries.next() {
-                    Some(StorageEntry::Key(key)) => yield key,
+                    Some(StorageEntry::Key(key)) => {
+                        if start_after.is_some_and(|bound| key.as_str() <= bound) {
+                            continue;
+                        }
+                        let path = self.root.join(&key);
+                        let size = tokio::fs::metadata(&path).await
+                            .map_err(|error| io_error(&path, error))?.len();
+                        yield StorageObject { key, size };
+                    }
                     Some(StorageEntry::Prefix(prefix)) => {
+                        if prefix == ".tmp/" {
+                            continue;
+                        }
+                        // A directory at/before the bound can still contain later
+                        // keys only when the bound lies within that slash-prefix.
+                        if start_after.is_some_and(|bound| {
+                            prefix.as_str() <= bound && !bound.starts_with(&prefix)
+                        }) {
+                            continue;
+                        }
                         stack.push(self.entries(&prefix).await?.into_iter());
                     }
                     None => { stack.pop(); }
@@ -410,7 +588,7 @@ mod tests {
             Err(StorageError::NotFound)
         ));
         assert!(storage
-            .list("objects/Sensors/")
+            .list("objects/Sensors/", None)
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -423,8 +601,15 @@ mod tests {
             .is_empty());
         assert_eq!(storage.get(key).await.unwrap(), Bytes::from_static(b"payload"));
         assert_eq!(
-            storage.list("objects/sensors/").try_collect::<Vec<_>>().await.unwrap(),
-            vec![key]
+            storage
+                .list("objects/sensors/", None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![StorageObject {
+                key: key.into(),
+                size: 7
+            }]
         );
         assert_eq!(
             storage
@@ -434,6 +619,71 @@ mod tests {
                 .unwrap(),
             vec![StorageEntry::Key(key.into())]
         );
+    }
+
+    #[tokio::test]
+    async fn range_reads_are_half_open() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(root.path().to_str().unwrap());
+        storage
+            .put("data/Foo", Bytes::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_range("data/Foo", 2..6).await.unwrap(),
+            Bytes::from_static(b"2345")
+        );
+        assert!(storage
+            .get_range("data/Foo", 3..3)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage.get_range("data/Foo", 0..10).await.unwrap(),
+            Bytes::from_static(b"0123456789")
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_concatenates_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(root.path().to_str().unwrap());
+        storage
+            .put("data/a", Bytes::from_static(b"abc"))
+            .await
+            .unwrap();
+        storage
+            .put("data/b", Bytes::from_static(b"defg"))
+            .await
+            .unwrap();
+        let source = |key: &str| StorageObject {
+            key: key.into(),
+            size: match key {
+                "data/a" => 3,
+                "data/b" => 4,
+                _ => unreachable!(),
+            },
+        };
+        storage
+            .compose(
+                "data/dest",
+                Box::pin(futures_util::stream::iter([
+                    Ok(source("data/b")),
+                    Ok(source("data/a")),
+                    Ok(source("data/b")),
+                ])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get("data/dest").await.unwrap(),
+            Bytes::from_static(b"defgabcdefg")
+        );
+        storage
+            .compose("data/empty", Box::pin(futures_util::stream::empty()))
+            .await
+            .unwrap();
+        assert!(storage.get("data/empty").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -450,6 +700,7 @@ mod tests {
             .unwrap()
             .is_empty());
         let keys = [
+            "objects/a-.LDS1",
             "objects/a.LDS1",
             "objects/a/b.LDS1",
             "objects/a0.LDS1",
@@ -464,12 +715,22 @@ mod tests {
         }
         for (prefix, expected) in [
             ("objects/", keys.to_vec()),
-            ("objects/a", keys[..4].to_vec()),
+            ("objects/a", keys[..5].to_vec()),
             ("objects/../objects/", Vec::new()),
         ] {
             assert_eq!(
-                storage.list(prefix).try_collect::<Vec<_>>().await.unwrap(),
+                storage
+                    .list(prefix, None)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
                 expected
+                    .into_iter()
+                    .map(|key| StorageObject {
+                        key: key.into(),
+                        size: 7
+                    })
+                    .collect::<Vec<_>>()
             );
         }
         for (prefix, expected) in [
@@ -477,6 +738,7 @@ mod tests {
             (
                 "objects/",
                 vec![
+                    StorageEntry::Key("objects/a-.LDS1".into()),
                     StorageEntry::Key("objects/a.LDS1".into()),
                     StorageEntry::Prefix("objects/a/".into()),
                     StorageEntry::Key("objects/a0.LDS1".into()),
@@ -487,6 +749,7 @@ mod tests {
             (
                 "objects/a",
                 vec![
+                    StorageEntry::Key("objects/a-.LDS1".into()),
                     StorageEntry::Key("objects/a.LDS1".into()),
                     StorageEntry::Prefix("objects/a/".into()),
                     StorageEntry::Key("objects/a0.LDS1".into()),
@@ -503,6 +766,40 @@ mod tests {
                 expected
             );
         }
+        for bound in keys.into_iter().chain([
+            "objects/a-",
+            "objects/a/",
+            "objects/a/a",
+            "objects/a0",
+            "objects/zz",
+        ]) {
+            let listed = storage
+                .list("objects/", Some(bound))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let expected = keys
+                .iter()
+                .filter(|key| **key > bound)
+                .map(|key| StorageObject {
+                    key: (*key).into(),
+                    size: 7,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(listed, expected, "bound {bound}");
+        }
+        storage.put("objects/zero", Bytes::new()).await.unwrap();
+        assert_eq!(
+            storage
+                .list("objects/zero", None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![StorageObject {
+                key: "objects/zero".into(),
+                size: 0
+            }]
+        );
         assert!(matches!(
             storage.get("missing").await,
             Err(StorageError::NotFound)

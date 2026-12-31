@@ -2015,6 +2015,8 @@ dependencies = [
  "futures-util",
  "liminal-ds",
  "liminal-ds-deleter",
+ "liminal-ds-s3-backend",
+ "liminal-ds-storage",
  "serde_json",
  "tokio",
  "tracing-subscriber",

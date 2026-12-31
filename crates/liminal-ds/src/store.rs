@@ -371,9 +371,9 @@ impl LiminalDS {
     ) -> Pin<Box<dyn Stream<Item = Result<ParsedObjectKey, LiminalDsError>> + Send + '_>> {
         let prefix = prefix.to_string();
         Box::pin(try_stream! {
-            let mut keys = self.storages[layer_idx].list(&prefix);
+            let mut keys = self.storages[layer_idx].list(&prefix, None);
             while let Some(key) = keys.next().await {
-                let key = key.map_err(storage_error)?;
+                let key = key.map_err(storage_error)?.key;
                 if let Some(parsed) = ParsedObjectKey::parse(&key) {
                     yield parsed;
                 }
@@ -1885,7 +1885,31 @@ mod tests {
             panic!("unexpected storage I/O");
         }
 
-        fn list<'a>(&'a self, _prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
+        fn get_range<'a>(
+            &'a self,
+            _key: &'a str,
+            _range: std::ops::Range<u64>,
+        ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn compose<'a>(
+            &'a self,
+            _dest: &'a str,
+            _sources: BoxStream<'a, Result<liminal_ds_storage::StorageObject, StorageError>>,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn tag_disposable<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+            panic!("unexpected storage I/O");
+        }
+
+        fn list<'a>(
+            &'a self,
+            _prefix: &'a str,
+            _start_after: Option<&'a str>,
+        ) -> BoxStream<'a, Result<liminal_ds_storage::StorageObject, StorageError>> {
             panic!("unexpected storage I/O");
         }
 

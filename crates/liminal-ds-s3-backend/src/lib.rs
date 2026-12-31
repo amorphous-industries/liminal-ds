@@ -1,17 +1,63 @@
-use std::time::Instant;
+use std::{ops::Range, time::Instant};
 
 use async_stream::try_stream;
 use aws_sdk_s3::{
-    error::SdkError, operation::get_object::GetObjectError,
-    operation::list_objects_v2::ListObjectsV2Output, primitives::ByteStream, Client,
+    error::ProvideErrorMetadata,
+    error::SdkError,
+    operation::list_objects_v2::ListObjectsV2Output,
+    primitives::ByteStream,
+    types::{CompletedMultipartUpload, CompletedPart, Tag, Tagging},
+    Client,
 };
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
 use tracing::{debug, warn};
 
-use liminal_ds_storage::{Storage, StorageEntry, StorageError};
+use liminal_ds_storage::{Storage, StorageEntry, StorageError, StorageObject};
 
 const LOG_TARGET: &str = "liminal_ds::storage::s3";
+const MIN_PART: u64 = 5 * 1024 * 1024;
+const MAX_PART: u64 = 5 * 1024 * 1024 * 1024;
+const MAX_PARTS: usize = 10_000;
+
+fn s3_error<E>(error: SdkError<E>) -> StorageError
+where
+    E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+{
+    if error
+        .as_service_error()
+        .is_some_and(|e| matches!(e.code(), Some("NoSuchKey" | "NotFound" | "NoSuchObject")))
+    {
+        StorageError::NotFound
+    } else {
+        StorageError::Other(error.to_string())
+    }
+}
+
+/// Encode the entire bucket/key path, preserving only path separators and
+/// RFC 3986 unreserved bytes. In particular, `%`, `?` and `#` are literal keys.
+fn copy_source(bucket: &str, key: &str) -> String {
+    let mut encoded = String::new();
+    for byte in format!("{bucket}/{key}").bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(char::from(byte));
+            }
+            _ => {
+                use std::fmt::Write;
+                write!(encoded, "%{byte:02X}").expect("write to string");
+            }
+        }
+    }
+    encoded
+}
+
+fn next_part(parts: &[CompletedPart]) -> Result<i32, StorageError> {
+    if parts.len() >= MAX_PARTS {
+        return Err(StorageError::Other("S3 compose exceeds 10000 parts".into()));
+    }
+    Ok(parts.len() as i32 + 1)
+}
 
 /// Cancels a pending page request when its stream is dropped.
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
@@ -81,10 +127,114 @@ impl S3Storage {
             .to_owned()
     }
 
+    async fn read_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        source_etag: Option<&str>,
+    ) -> Result<Bytes, StorageError> {
+        let response = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.join_key(key))
+            .range(format!("bytes={}-{}", range.start, range.end - 1))
+            .set_if_match(source_etag.map(str::to_owned))
+            .send()
+            .await
+            .map_err(s3_error)?;
+        let expected = range.end - range.start;
+        // S3 may truncate a range at EOF; never return a silently short read.
+        let expected_prefix = format!("bytes {}-{}/", range.start, range.end - 1);
+        if !response
+            .content_range()
+            .is_some_and(|value| value.starts_with(&expected_prefix))
+            || response
+                .content_length()
+                .and_then(|n| u64::try_from(n).ok())
+                != Some(expected)
+        {
+            return Err(StorageError::Other(
+                "S3 returned an inexact byte range".into(),
+            ));
+        }
+        let data = response
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?
+            .into_bytes();
+        if data.len() as u64 != expected {
+            return Err(StorageError::Other(
+                "S3 returned an inexact byte range body".into(),
+            ));
+        }
+        Ok(data)
+    }
+
+    async fn multipart_id(
+        &self,
+        dest: &str,
+        id: &mut Option<String>,
+    ) -> Result<String, StorageError> {
+        if let Some(id) = id {
+            return Ok(id.clone());
+        }
+        let response = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.bucket)
+            .key(self.join_key(dest))
+            .send()
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        let upload_id = response
+            .upload_id()
+            .ok_or_else(|| {
+                StorageError::Other("S3 create multipart upload omitted upload ID".into())
+            })?
+            .to_owned();
+        *id = Some(upload_id.clone());
+        Ok(upload_id)
+    }
+
+    async fn upload_buffer(
+        &self,
+        dest: &str,
+        id: &mut Option<String>,
+        parts: &mut Vec<CompletedPart>,
+        buffer: Vec<u8>,
+    ) -> Result<(), StorageError> {
+        let number = next_part(parts)?;
+        let upload_id = self.multipart_id(dest, id).await?;
+        let response = self
+            .client
+            .upload_part()
+            .bucket(&self.bucket)
+            .key(self.join_key(dest))
+            .upload_id(upload_id)
+            .part_number(number)
+            .body(ByteStream::from(buffer))
+            .send()
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        let etag = response
+            .e_tag()
+            .ok_or_else(|| StorageError::Other("S3 upload part omitted ETag".into()))?;
+        parts.push(
+            CompletedPart::builder()
+                .part_number(number)
+                .e_tag(etag)
+                .build(),
+        );
+        Ok(())
+    }
+
     fn pages<'a>(
         &'a self,
         prefix: &'a str,
         delimiter: Option<&'static str>,
+        start_after: Option<&'a str>,
     ) -> BoxStream<'a, Result<ListObjectsV2Output, StorageError>> {
         Box::pin(try_stream! {
             let started = Instant::now();
@@ -94,6 +244,7 @@ impl S3Storage {
                 .bucket(&self.bucket)
                 .prefix(&full_prefix)
                 .set_delimiter(delimiter.map(str::to_owned))
+                .set_start_after(start_after.map(|key| self.join_key(key)))
                 .send().await.map_err(|e| {
                     warn!(target: LOG_TARGET, error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 list failed");
                     StorageError::Other(e.to_string())
@@ -171,11 +322,7 @@ impl Storage for S3Storage {
                 .key(self.join_key(key))
                 .send().await.map_err(|e| {
                     warn!(target: LOG_TARGET, error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get failed");
-                    match &e {
-                        SdkError::ServiceError(service)
-                            if matches!(service.err(), GetObjectError::NoSuchKey(_)) => StorageError::NotFound,
-                        _ => StorageError::Other(e.to_string()),
-                    }
+                    s3_error(e)
                 })?;
             let data = response.body.collect().await.map_err(|e| {
                 warn!(target: LOG_TARGET, error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get body failed");
@@ -190,14 +337,200 @@ impl Storage for S3Storage {
         })
     }
 
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxStream<'a, Result<String, StorageError>> {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+        Box::pin(async move {
+            if range.start > range.end {
+                return Err(StorageError::Other("invalid byte range".into()));
+            }
+            if range.is_empty() {
+                return Ok(Bytes::new());
+            }
+            self.read_range(key, range, None).await
+        })
+    }
+
+    fn compose<'a>(
+        &'a self,
+        dest: &'a str,
+        mut sources: BoxStream<'a, Result<StorageObject, StorageError>>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let mut upload_id = None;
+            let result = async {
+                let mut parts = Vec::new();
+                let mut buffer = Vec::with_capacity(MIN_PART as usize);
+                while let Some(source) = sources.next().await {
+                    let source = source?;
+                    let head = self.client.head_object()
+                        .bucket(&self.bucket)
+                        .key(self.join_key(&source.key))
+                        .send().await.map_err(|error| {
+                            // HEAD may omit the service code for a missing object.
+                            if error.raw_response().is_some_and(|r| r.status().as_u16() == 404)
+                                && error.as_service_error().and_then(|e| e.code()).is_none()
+                            {
+                                StorageError::NotFound
+                            } else {
+                                s3_error(error)
+                            }
+                        })?;
+                    if head.content_length().and_then(|n| u64::try_from(n).ok())
+                        != Some(source.size)
+                    {
+                        return Err(StorageError::Other("S3 compose source size changed".into()));
+                    }
+                    let source_etag = if source.size == 0 {
+                        None
+                    } else {
+                        Some(head.e_tag().ok_or_else(|| {
+                            StorageError::Other("S3 compose source omitted ETag".into())
+                        })?)
+                    };
+                    let mut offset = 0;
+                    while offset < source.size {
+                        let remaining = source.size - offset;
+                        if buffer.is_empty() && remaining >= MIN_PART {
+                            let number = next_part(&parts)?;
+                            let id = self.multipart_id(dest, &mut upload_id).await?;
+                            let length = if remaining <= MAX_PART {
+                                remaining
+                            } else {
+                                MAX_PART.min(remaining - MIN_PART)
+                            };
+                            let response = self
+                                .client
+                                .upload_part_copy()
+                                .bucket(&self.bucket)
+                                .key(self.join_key(dest))
+                                .upload_id(id)
+                                .part_number(number)
+                                .copy_source(copy_source(&self.bucket, &self.join_key(&source.key)))
+                                .set_copy_source_if_match(source_etag.map(str::to_owned))
+                                .copy_source_range(format!(
+                                    "bytes={}-{}",
+                                    offset,
+                                    offset + length - 1
+                                ))
+                                .send()
+                                .await
+                                .map_err(s3_error)?;
+                            let etag = response
+                                .copy_part_result()
+                                .and_then(|part| part.e_tag())
+                                .ok_or_else(|| {
+                                    StorageError::Other("S3 copy part omitted ETag".into())
+                                })?;
+                            parts.push(
+                                CompletedPart::builder()
+                                    .part_number(number)
+                                    .e_tag(etag)
+                                    .build(),
+                            );
+                            offset += length;
+                        } else {
+                            let length = remaining.min(MIN_PART - buffer.len() as u64);
+                            let data = self
+                                .read_range(&source.key, offset..offset + length, source_etag)
+                                .await?;
+                            buffer.extend_from_slice(&data);
+                            drop(data);
+                            offset += length;
+                            if buffer.len() as u64 == MIN_PART {
+                                self.upload_buffer(
+                                    dest,
+                                    &mut upload_id,
+                                    &mut parts,
+                                    std::mem::take(&mut buffer),
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                if upload_id.is_none() {
+                    // Includes an empty stream and any number of empty sources.
+                    return self.put(dest, Bytes::from(buffer)).await;
+                }
+                if !buffer.is_empty() {
+                    self.upload_buffer(dest, &mut upload_id, &mut parts, buffer)
+                        .await?;
+                }
+                self.client
+                    .complete_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(self.join_key(dest))
+                    .upload_id(upload_id.as_deref().expect("multipart upload started"))
+                    .multipart_upload(
+                        CompletedMultipartUpload::builder()
+                            .set_parts(Some(parts))
+                            .build(),
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| StorageError::Other(e.to_string()))?;
+                Ok(())
+            }
+            .await;
+            if result.is_err() {
+                if let Some(id) = upload_id {
+                    if let Err(error) = self
+                        .client
+                        .abort_multipart_upload()
+                        .bucket(&self.bucket)
+                        .key(self.join_key(dest))
+                        .upload_id(id)
+                        .send()
+                        .await
+                    {
+                        warn!(target: LOG_TARGET, %error, "S3 compose abort failed");
+                    }
+                }
+            }
+            result
+        })
+    }
+
+    fn tag_disposable<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let tag = Tag::builder()
+                .key("lds-staging")
+                .value("committed")
+                .build()
+                .map_err(|e| StorageError::Other(e.to_string()))?;
+            let tagging = Tagging::builder()
+                .tag_set(tag)
+                .build()
+                .map_err(|e| StorageError::Other(e.to_string()))?;
+            self.client
+                .put_object_tagging()
+                .bucket(&self.bucket)
+                .key(self.join_key(key))
+                .tagging(tagging)
+                .send()
+                .await
+                .map_err(s3_error)?;
+            Ok(())
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        start_after: Option<&'a str>,
+    ) -> BoxStream<'a, Result<StorageObject, StorageError>> {
         Box::pin(try_stream! {
-            let mut pages = self.pages(prefix, None);
+            let mut pages = self.pages(prefix, None, start_after);
             while let Some(page) = pages.next().await {
                 let page = page?;
                 for object in page.contents() {
                     if let Some(key) = object.key() {
-                        yield self.relative_key(key);
+                        let size = object.size().and_then(|n| u64::try_from(n).ok())
+                            .ok_or_else(|| StorageError::Other("S3 listing has missing or negative size".into()))?;
+                        yield StorageObject { key: self.relative_key(key), size };
                     }
                 }
             }
@@ -209,7 +542,7 @@ impl Storage for S3Storage {
         prefix: &'a str,
     ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
         Box::pin(try_stream! {
-            let mut pages = self.pages(prefix, Some("/"));
+            let mut pages = self.pages(prefix, Some("/"), None);
             while let Some(page) = pages.next().await {
                 let page = page?;
                 let mut entries: Vec<StorageEntry> = page.contents().iter()
