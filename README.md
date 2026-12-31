@@ -22,6 +22,7 @@ LiminalDS is a distributed, append-only data store built on top of S3 or local f
   - [Method Reference](#method-reference)
   - [Hard Deletion (`liminal-ds-deleter`)](#hard-deletion-liminal-ds-deleter)
 - [Operating a Root](#operating-a-root)
+  - [S3 permissions](#s3-permissions)
 - [Development](#development)
 
 ---
@@ -646,6 +647,30 @@ that a later purge can remove. Cleanup streams per-tail outcomes (JSONL with
 These operations do not collect orphaned `data/` or `metadata/` from failed
 publication. Uncommitted staging remains until explicitly abandoned;
 a follower cannot distinguish a slow writer from a dead one.
+
+### S3 permissions
+
+Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
+(`arn:aws:s3:::{bucket}/{root}/*`) for the operations a principal performs:
+
+| Operation | S3 actions |
+|---|---|
+| Reads: `get`, `list`, history, `read_range`, following | `s3:ListBucket`, `s3:GetObject` |
+| Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
+| Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
+| Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |
+
+Two of these fail silently, because commit treats them as best-effort:
+
+- Without `s3:PutObjectTagging`, commits succeed but staging is never tagged,
+  so the lifecycle rule never expires it. It accumulates until
+  `lds purge-staging` runs; the only signal is a logged warning.
+- Without `s3:AbortMultipartUpload`, a failed commit leaves its upload parts
+  for the `AbortIncompleteMultipartUpload` rule.
+
+Configuring the lifecycle rules themselves (`s3:PutLifecycleConfiguration`)
+is a bucket-administration task, not something LDS does. The S3 integration
+tests also need `s3:GetObjectTagging` to verify tags.
 
 ## Development
 

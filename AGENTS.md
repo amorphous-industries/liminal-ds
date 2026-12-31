@@ -48,6 +48,8 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 
 Run recipes from the root. Python tests and notebook execution need an installed extension; build it with `make dev` and rebuild after Rust changes. Install the relevant package/test dependencies in your virtual environment too. S3 integration tests and notebooks require AWS credentials and the `test-liminal-ds` bucket; unit tests do not.
 
+Code that starts using a new S3 action must add it to the [S3 permissions](README.md#s3-permissions) table and to CI's IAM role `github-actions-integration-tests` (inline policy `s3-test-liminal-ds`). CI's role lists actions explicitly, so a missing one fails only in CI; gremlins never run S3 tests.
+
 | Target | Runs |
 | --- | --- |
 | `make check` | Ruff lint and format checks for Python packages and notebooks, plus pyright in the bindings package |
