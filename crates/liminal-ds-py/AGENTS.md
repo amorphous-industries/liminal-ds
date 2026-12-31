@@ -38,7 +38,7 @@ and the async iterators returned by listing/history and batch deletion.
 - `get_metadata(uri)` fetches metadata without the data blob. Getters with a
   `version` argument accept a full 59-character LDS version string: timestamp,
   `.`, and a random UUIDv4 tail encoded as 32 lowercase hex digits. Bare
-  timestamps are rejected; malformed versions produce `InvalidVersion`.
+  timestamps are rejected; malformed versions raise `ValueError`.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
   hierarchical=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;

@@ -418,7 +418,7 @@ async def main():
 asyncio.run(main())
 ```
 
-All Python version parameters accept full version strings. A bare timestamp is never a version; malformed versions produce `InvalidVersion`.
+All Python version parameters accept full version strings. A bare timestamp is never a version; a malformed version raises `ValueError`, and a non-string version raises `TypeError`.
 
 ### Lineage
 
