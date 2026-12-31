@@ -40,34 +40,35 @@ Relative to each root, a version is stored under three keys:
 
 | Key | Contents |
 |---|---|
-| `data/{uuid}` | the payload |
-| `metadata/{uuid}` | the `SystemMetadata` JSON document |
-| `objects/{name}.{version}.{uuid}` | nothing: a zero-byte index key |
+| `data/{tail}` | the payload |
+| `metadata/{tail}` | the `SystemMetadata` JSON document |
+| `objects/{name}.{version}` | nothing: a zero-byte index key |
 
 A write puts them in that order, and the index key is the commit point. A
 failure before it leaves an orphaned `data/` or `metadata/` object that no
 listing reaches. Orphans are invisible and cost only space. LDS has no garbage
-collector yet. The UUID's random distribution keeps `data/` and `metadata/`
-evenly spread, so a future collector or bulk export can split the work by UUID
-range.
+collector yet.
 
-**Why there is a UUID level of indirection.**
-- **No overwrites:** the payload and metadata are never written at a path
-  derived from the name, so a write never overwrites anything a reader might be
-  in the middle of reading.
-- **Cheap index:** the index key is a single zero-byte object, which every
-  backend can create atomically.
-- **Self-describing:** the index key's name carries everything a listing needs:
-  name, version and UUID.
+**Why the version has a random tail.** The tail is a UUIDv4 encoded as 32
+lowercase hex digits.
+- **Independent writers:** randomness keeps writers anywhere from producing the
+  same version or sharing payload and metadata keys. A tail derived from the
+  name or content would let two writers share keys and overwrite data a reader
+  might be in the middle of reading.
+- **Spread keys:** the random tail keeps `data/` and `metadata/` evenly spread,
+  so a future collector or bulk export can split work by key range.
+- **Self-describing versions:** a version names its own payload and metadata
+  keys through its tail. The index key carries the name and complete version;
+  a listing needs no separate identity lookup.
 
-**Deletion is a marker.** `objects/{name}.{version}.{uuid}.DELETED` marks that
+**Deletion is a marker.** `objects/{name}.{version}.DELETED` marks that
 version deleted. It sorts immediately after its index key, so a listing sees a
 version and its marker next to each other and decides between them without a
 second lookup. Within one layer, a marker wins over a live entry for the same
 name and version.
 
 **Deletion targets versions, never names.** A deletion names one version, by
-name and version or by UUID, and hides exactly that version. LDS has no
+name and version, and hides exactly that version. LDS has no
 operation that deletes "an item" or "the latest version". Deleting every
 version of a name, or everything under a prefix, is an explicit, separate
 request: `batch_delete`'s `all_versions` or `prefixes`, and the CLI's flags for
@@ -85,8 +86,9 @@ map safely onto local paths.
 
 Names are limited to **187 UTF-8 bytes per `/`-separated segment** and
 **512 UTF-8 bytes in total**. Every backend must accept the same names so that a
-store can move between them. The segment limit reserves 68 bytes for the version,
-UUID and deletion-marker suffix within a filesystem's 255-byte component limit.
+store can move between them. The segment limit reserves 68 bytes for the
+separator, 59-character version and deletion-marker suffix within a filesystem's
+255-byte component limit.
 The total limit leaves 436 bytes for the root prefix within S3's 1024-byte key
 limit, after `objects/` and the 68-byte suffix.
 
@@ -95,19 +97,26 @@ copied or layered under another root without rewriting anything.
 
 ## 3. Versions and time
 
-A version is an LDS timestamp, `LDS20260307.191028.123456Z`: UTC with microsecond
-precision and fixed width, so byte order is time order. The version is part of
-the index key, so a listing returns an item's versions oldest first with no
-sorting.
+A version is a 26-character LDS timestamp, a `.`, and a random UUIDv4 tail
+encoded as 32 lowercase hex digits:
+`LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000`.
+It is fixed-width at 59 characters. The timestamp part is UTC with microsecond
+precision. Versions order by timestamp, then tail; this is their byte order.
+The version is part of the index key, so a listing returns an item's versions
+oldest first with no sorting.
 
-**Among live versions, the highest timestamp is the latest: last writer wins.** This makes
+The Rust type is `LdsVersion`. Its public `timestamp()` exposes the timestamp;
+the tail is not exposed. A bare timestamp is never a version and is never
+accepted where one is expected. Malformed versions produce `InvalidVersion`.
+
+**Among live versions, the highest version is the latest: last writer wins.** This makes
 reads deterministic with no coordination, at a known cost: a writer whose clock
 runs ahead can win over a later write. Writers are expected to use NTP-synced
 clocks.
 
-Timestamps come from the wall clock (`LdsTimestamp::now()`), so two writes of one
-name within the same microsecond can get the same version. The merge then picks
-the higher UUID. That is deterministic, but not necessarily in write order.
+Timestamps come from the wall clock. Writes within the same microsecond have
+independent random tails, so they have distinct versions and order randomly,
+not necessarily in write order.
 
 ## 4. Layering and the merge
 
@@ -124,8 +133,6 @@ then picks one winner per `(name, version)`:
 
 1. The highest layer wins.
 2. Within a layer, a deletion marker wins over a live entry.
-3. Two live entries in one layer (a pathological duplicate) are resolved by the
-   higher UUID, with a warning.
 
 A deleted winner is dropped unless the caller asked to include deletions.
 
@@ -247,8 +254,8 @@ in `liminal-ds-deleter`:
   250 versions. All index keys in a batch are removed and the request completes
   before any marker, metadata or data is removed. Only versions whose index
   removal succeeded enter that second step, so a failure never leaves an index
-  pointing at removed data. Nil-UUID markers have no index and enter the second
-  step directly. Local empty-directory pruning stays within the layout roots.
+  pointing at removed data. Local empty-directory pruning stays within the
+  layout roots.
 - **Outcomes stream too:** validation errors are returned up front; per-version
   outcomes report removal and failed keys, plans, live skips or marker failures.
   A terminal listing or request error ends the stream. Memory stays bounded by

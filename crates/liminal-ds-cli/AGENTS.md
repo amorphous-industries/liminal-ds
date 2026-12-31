@@ -31,7 +31,6 @@ Other commands retain their existing JSON shapes; `cat` retains its content outp
 `rm` requires an explicit target form:
 
 - `lds rm NAME --version V` deletes one version.
-- `lds rm --id UUID` deletes one version by UUID on the default store.
 - `lds rm NAME --all-versions` deletes every version of that name.
 - `lds rm -R PREFIX` deletes all versions under a prefix.
 - `lds rm --hard -R PREFIX [--dry-run]` physically deletes a prefix.
@@ -54,8 +53,9 @@ Text mode prints one line per outcome, with failures and skips on stderr;
 stderr: removed, planned, skipped, failed, keys deleted and keys failed.
 Per-version failures keep the existing exit status; terminal errors propagate.
 
-The version, ID, all-versions and recursive selectors are mutually exclusive;
-`--id` takes no NAME. Invalid combinations return exit code 2.
+The version, all-versions and recursive selectors are mutually exclusive.
+Versions must be full 59-character timestamp-plus-random-tail strings.
+Invalid combinations return exit code 2.
 
 ## Checks
 
