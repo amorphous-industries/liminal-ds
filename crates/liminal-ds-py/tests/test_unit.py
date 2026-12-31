@@ -170,6 +170,32 @@ class TestLdsToDatetime:
 
 class TestVersionedReads:
     @pytest.mark.asyncio
+    async def test_stream_stored_bytes(self, tmp_path):
+        store = await liminal_ds.LiminalDS.create([tmp_path.as_uri()])
+        first = b"first version"
+        v1 = await store.put("item", first, "binary")
+        chunk_size = 8 * 1024 * 1024
+        payload = bytes(range(256)) * (chunk_size * 2 // 256) + b"final"
+        v2 = await store.put("item", payload, "binary")
+
+        meta, stream = await store.stream("item")
+        assert meta == await store.get_metadata("item", version=v2["version"])
+        chunks = [chunk async for chunk in stream]
+        assert [len(chunk) for chunk in chunks] == [chunk_size, chunk_size, 5]
+        assert b"".join(chunks) == payload
+
+        _, stream = await store.stream("item", range=(3, 10))
+        assert b"".join([chunk async for chunk in stream]) == payload[3:10]
+        _, stream = await store.stream("item", range=(len(payload) - 3, len(payload) + 10))
+        assert b"".join([chunk async for chunk in stream]) == payload[-3:]
+        _, stream = await store.stream("item", version=v1["version"], range=(0, 4))
+        assert b"".join([chunk async for chunk in stream]) == first[:4]
+
+        await store.delete("item", v2["version"])
+        with pytest.raises(KeyError):
+            await store.stream("item", version=v2["version"])
+
+    @pytest.mark.asyncio
     async def test_versioned_local_read(self, tmp_path):
         store = await liminal_ds.LiminalDS.create([tmp_path.as_uri()])
         meta = await store.put("item", b"value", "binary")

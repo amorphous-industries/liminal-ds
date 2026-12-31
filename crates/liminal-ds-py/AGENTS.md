@@ -39,6 +39,10 @@ and the async iterators returned by listing/history and batch deletion.
   `version` argument accept a full 59-character LDS version string: timestamp,
   `.`, and a random UUIDv4 tail encoded as 32 lowercase hex digits. Bare
   timestamps are rejected; malformed versions raise `ValueError`.
+- `stream(name, version=None, range=None)` returns metadata and an async
+  iterator of raw stored byte chunks of at most 8 MiB, without decoding or
+  decompression. The optional `(start, end)` byte range is half-open, with
+  `end` clipped to the payload size.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
   hierarchical=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;

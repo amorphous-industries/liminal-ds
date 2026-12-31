@@ -525,7 +525,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_feather` | Read Feather as RecordBatch |
 | | `get_dataframe` | Read Feather as pandas DataFrame (Python only) |
 | | `get_metadata` | Read metadata without fetching the data payload |
-| | `stream` | Read stored bytes whole or by half-open range as lazy chunks of at most 8 MiB, with metadata and serving layer; no decoding or decompression (Rust only) |
+| | `stream` | Read stored bytes whole or by half-open range as lazy chunks of at most 8 MiB, with metadata and serving layer; no decoding or decompression |
 | **Batch read** | `batch_get` | Batch read with auto-deserialization (Python only) |
 | | `batch_get_raw` | Batch read raw bytes |
 | | `batch_get_json` | Batch read JSON (Python only) |
