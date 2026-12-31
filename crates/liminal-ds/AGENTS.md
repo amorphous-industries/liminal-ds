@@ -123,9 +123,11 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   them. `StreamReader::next` uses the watch channel for durable length and
   committed `SystemMetadata`, never index-key reads. After an abandoned writer,
   it drains synced bytes and returns `Pending`. `Committed(SystemMetadata)` and
-  `Deleted` repeat forever. Followers seek staging strictly after the current
-  end-offset key, making at most one LIST per call; exact index/marker GETs
-  detect publication and deletion without another LIST.
+  `Deleted` repeat forever. After initial start-event verification, followers
+  seek staging strictly after the current end-offset key with one staging LIST,
+  then use a ranged GET for bytes or an exact-version index LIST to detect
+  publication, including marker-only deletion. No separate marker GET is made
+  until committed metadata is cached.
   Closing a writer does not imply commit and cannot distinguish a dead
   writer from a slow one for remote followers.
 - `StreamWriter` exposes `uri`, `version`, `append`, `sync` and `commit`.
@@ -165,6 +167,45 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   (also returned when a start event exists without its head). Length checks
   contiguity over the listed suffix; range reads check it over the requested
   span. No reopening/resuming streams is provided.
+
+### Discovery and staging inspection
+
+- `stream_status(uri)` requires an absolute, versioned URI and resolves its own
+  layer, like `durable_length`. It returns `StreamStatus::Uncommitted`,
+  `Committed` or `Deleted`; a deletion marker proves publication. Without either
+  a start event or an index key, it returns `ItemNotFound`.
+- `list_uncommitted_streams(prefix: Option<&str>)` streams matching start events
+  in name/version key order, merging layers and reporting duplicate events only
+  once from the highest layer. A merge join against the ordinary merged index
+  listing **including deleted versions** excludes all published versions.
+  Entries carry name, version, absolute URI, layer index, content type, user
+  metadata and durable length (`None` for missing or broken staging). Metadata
+  and staged length are read as each entry is yielded. Open streams are included:
+  discovery cannot distinguish a slow writer from an abandoned one.
+- `staged_streams(layer)` uses a delimited `staging/` listing, holding one stream
+  at a time. Each entry carries its tail, optional name/version from its head,
+  and `StagedStreamState`. A stream with segments but no head is orphaned.
+  Classification GETs the start event and lists the exact name/version index
+  prefix on that layer only; another layer does not determine its state.
+- `staging_keys(layer, tail)` streams the head and all segment keys under
+  `staging/{tail}` in key order. Fixed-width tails make this exactly one stream.
+  None of these inspection methods deletes or rewrites anything, and ordinary
+  listings and history still include only committed versions.
+
+| Start event | Index key or deletion marker | Staging state |
+| --- | --- | --- |
+| present | absent | `Uncommitted` |
+| present | present | `Committed` |
+| absent | any | `Orphaned` |
+
+After the initial start-event verification, an uncommitted poll returning
+`Pending` costs one staging LIST and one exact-version index LIST; a poll
+returning bytes costs one staging LIST and one ranged GET. The index LIST detects
+publication including marker-only deletion, without a separate marker GET.
+Listings may paginate. Only once committed metadata is cached does a follower
+use a separate deletion-marker GET before reading composed data.
+Discovery and staging inspection stay streaming: one merge head per layer,
+one entry from each side of the merge join, or one staging stream at a time.
 
 ## Tests
 

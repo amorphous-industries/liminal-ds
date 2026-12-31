@@ -22,7 +22,8 @@ use crate::layer::{Layer, Location};
 use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
-    validate_item_name, ParsedObjectKey, PrefixEntry,
+    validate_item_name, ParsedObjectKey, PrefixEntry, parse_stream_event_key,
+    staging_entry_tail, staging_tail_prefix, stream_event_key, STAGING_ROOT, STREAM_EVENT_ROOT,
 };
 use crate::version::LdsVersion;
 use crate::uri::{
@@ -49,6 +50,64 @@ pub(crate) async fn publish_version(
         .put(&object_key(&metadata.name, &metadata.version), Bytes::new())
         .await
         .map_err(storage_error)
+}
+
+pub(crate) async fn stream_index_status(
+    storage: &dyn Storage,
+    name: &str,
+    version: &LdsVersion,
+) -> Result<Option<StreamStatus>, LiminalDsError> {
+    let key = object_key(name, version);
+    let deleted = deletion_key(name, version);
+    let mut listing = storage.list(&key, None);
+    let mut status = None;
+    while let Some(object) = listing.try_next().await.map_err(storage_error)? {
+        if object.key == deleted {
+            return Ok(Some(StreamStatus::Deleted));
+        }
+        if object.key == key {
+            status = Some(StreamStatus::Committed);
+        }
+    }
+    Ok(status)
+}
+
+/// Publication status on the stream URI's own layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStatus {
+    Uncommitted,
+    Committed,
+    Deleted,
+}
+
+/// Staging classification on one layer. Deleted versions are committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedStreamState {
+    Uncommitted,
+    Committed,
+    Orphaned,
+}
+
+/// An unpublished stream, including open writers.
+#[derive(Debug, Clone)]
+pub struct UncommittedStream {
+    pub name: String,
+    pub version: LdsVersion,
+    pub uri: LdsUri,
+    pub layer_idx: usize,
+    pub content_type: ContentType,
+    pub user_metadata: serde_json::Value,
+    /// Absent when staging is missing or broken.
+    pub durable_length: Option<u64>,
+}
+
+/// One stream's staging, with identity absent when there is no head.
+#[derive(Debug, Clone)]
+pub struct StagedStream {
+    pub tail: String,
+    pub name: Option<String>,
+    pub version: Option<LdsVersion>,
+    pub state: StagedStreamState,
 }
 
 /// A node in a lineage graph returned by [`get_lineage`].
@@ -305,17 +364,149 @@ impl LiminalDS {
         name: &str,
         version: &LdsVersion,
     ) -> Result<bool, LiminalDsError> {
-        let key = object_key(name, version);
-        let deleted = deletion_key(name, version);
-        let mut listing = self.storages[index].list(&key, None);
-        let mut committed = false;
-        while let Some(object) = listing.try_next().await.map_err(storage_error)? {
-            if object.key == deleted {
-                return Err(LiminalDsError::ItemNotFound { name: name.to_string() });
-            }
-            committed |= object.key == key;
+        match stream_index_status(self.storages[index].as_ref(), name, version).await? {
+            Some(StreamStatus::Deleted) => Err(LiminalDsError::ItemNotFound { name: name.to_string() }),
+            Some(_) => Ok(true),
+            None => Ok(false),
         }
-        Ok(committed)
+    }
+
+    /// Returns publication status on the absolute, versioned URI's own layer.
+    pub async fn stream_status(&self, uri: &str) -> Result<StreamStatus, LiminalDsError> {
+        let (index, name, version) = self.resolve_stream_target(uri)?;
+        if let Some(status) = stream_index_status(self.storages[index].as_ref(), &name, &version).await? {
+            return Ok(status);
+        }
+        self.get_object_bytes(index, &stream_event_key(&name, &version), &name).await?;
+        Ok(StreamStatus::Uncommitted)
+    }
+
+    /// Discovers unpublished streams in index-key order, merging all layers.
+    /// Open writers are included; missing or broken staging has no durable length.
+    pub fn list_uncommitted_streams(
+        &self,
+        prefix: Option<&str>,
+    ) -> futures_util::stream::BoxStream<'_, Result<UncommittedStream, LiminalDsError>> {
+        let name_prefix = prefix.unwrap_or_default().to_owned();
+        let event_prefix = format!("{STREAM_EVENT_ROOT}{name_prefix}");
+        let streams = self.storages.iter().enumerate().map(|(layer_idx, storage)| {
+            let event_prefix = event_prefix.clone();
+            Box::pin(try_stream! {
+                let mut keys = storage.list(&event_prefix, None);
+                while let Some(object) = keys.try_next().await.map_err(storage_error)? {
+                    if let Some(entry) = parse_stream_event_key(&object.key) {
+                        yield (entry, layer_idx);
+                    }
+                }
+            }) as futures_util::stream::BoxStream<'_, Result<(ListEntry, usize), LiminalDsError>>
+        }).collect();
+        let mut events = adjacency_dedup(kway_merge(streams), true);
+        let mut objects = self.list_flat(prefix, true);
+        Box::pin(try_stream! {
+            let mut object = objects.try_next().await?;
+            while let Some((event, layer_idx)) = events.try_next().await? {
+                if !event.name.starts_with(&name_prefix) {
+                    continue;
+                }
+                let event_key = object_key(&event.name, &event.version);
+                while object.as_ref().is_some_and(|(entry, _)| {
+                    object_key(&entry.name, &entry.version) < event_key
+                }) {
+                    object = objects.try_next().await?;
+                }
+                if object.as_ref().is_some_and(|(entry, _)| {
+                    entry.name == event.name && entry.version == event.version
+                }) {
+                    continue;
+                }
+                let bytes = self.get_object_bytes(
+                    layer_idx, &stream_event_key(&event.name, &event.version), &event.name,
+                ).await?;
+                let (content_type, user_metadata) = crate::stream::decode_stream_start(&bytes)?;
+                let uri = LdsUri::absolute(&self.layers[layer_idx], &event.name, &event.version);
+                let durable_length = match crate::stream::staged_length(
+                    self.storages[layer_idx].as_ref(), &event.name, &event.version, &uri.to_string(),
+                ).await {
+                    Ok(length) => Some(length),
+                    Err(LiminalDsError::StagingMissing { .. }
+                        | LiminalDsError::ItemNotFound { .. }
+                        | LiminalDsError::Serialization(_)) => None,
+                    Err(error) => Err(error)?,
+                };
+                yield UncommittedStream {
+                    name: event.name, version: event.version, uri, layer_idx,
+                    content_type, user_metadata,
+                    durable_length,
+                };
+            }
+        })
+    }
+
+    fn staging_storage(&self, layer: usize) -> Result<&dyn Storage, LiminalDsError> {
+        self.storages.get(layer).map(|storage| storage.as_ref()).ok_or_else(|| {
+            LiminalDsError::InvalidParameter {
+                name: "layer".into(), reason: format!("layer {layer} does not exist"),
+            }
+        })
+    }
+
+    /// Classifies each stream in one layer's staging, holding one tail at a time.
+    pub fn staged_streams(
+        &self,
+        layer: usize,
+    ) -> futures_util::stream::BoxStream<'_, Result<StagedStream, LiminalDsError>> {
+        Box::pin(try_stream! {
+            let storage = self.staging_storage(layer)?;
+            let mut listing = storage.list_delimited(STAGING_ROOT);
+            let mut previous = None;
+            while let Some(entry) = listing.try_next().await.map_err(storage_error)? {
+                let key = match entry {
+                    StorageEntry::Key(key) | StorageEntry::Prefix(key) => key,
+                };
+                let Some((tail, is_head)) = staging_entry_tail(&key) else { continue };
+                if previous.as_deref() == Some(tail) {
+                    continue;
+                }
+                let mut stream = StagedStream {
+                    tail: tail.to_string(), name: None, version: None,
+                    state: StagedStreamState::Orphaned,
+                };
+                if is_head {
+                    let (name, version) = crate::stream::staged_identity(storage, &key, tail).await?;
+                    stream.state = match storage.get(&stream_event_key(&name, &version)).await {
+                        Ok(_) => if stream_index_status(storage, &name, &version).await?.is_some() {
+                            StagedStreamState::Committed
+                        } else {
+                            StagedStreamState::Uncommitted
+                        },
+                        Err(StorageError::NotFound) => StagedStreamState::Orphaned,
+                        Err(error) => Err(storage_error(error))?,
+                    };
+                    stream.name = Some(name);
+                    stream.version = Some(version);
+                }
+                previous = Some(stream.tail.clone());
+                yield stream;
+            }
+        })
+    }
+
+    /// Streams the head and every segment key for exactly one tail on one layer.
+    pub fn staging_keys<'a>(
+        &'a self,
+        layer: usize,
+        tail: &'a str,
+    ) -> futures_util::stream::BoxStream<'a, Result<String, LiminalDsError>> {
+        Box::pin(try_stream! {
+            let storage = self.staging_storage(layer)?;
+            let prefix = staging_tail_prefix(tail).ok_or_else(|| LiminalDsError::InvalidParameter {
+                name: "tail".into(), reason: "expected 32 lowercase hexadecimal digits".into(),
+            })?;
+            let mut listing = storage.list(&prefix, None);
+            while let Some(object) = listing.try_next().await.map_err(storage_error)? {
+                yield object.key;
+            }
+        })
     }
 
     async fn stream_committed_size(

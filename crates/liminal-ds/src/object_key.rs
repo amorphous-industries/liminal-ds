@@ -1,5 +1,8 @@
 use crate::error::LiminalDsError;
-use crate::version::LdsVersion;
+use crate::version::{LdsVersion, is_valid_tail};
+
+pub(crate) const STREAM_EVENT_ROOT: &str = "events/stream/";
+pub(crate) const STAGING_ROOT: &str = "staging/";
 
 /// Validates that an item name is nonempty, contains neither `.LDS` (the
 /// separator between name and version in object keys) nor NUL, and has no
@@ -70,12 +73,46 @@ pub fn metadata_key(version: &LdsVersion) -> String {
 
 /// Returns the start-event key for an append stream.
 pub fn stream_event_key(name: &str, version: &LdsVersion) -> String {
-    format!("events/stream/{name}.{version}")
+    format!("{STREAM_EVENT_ROOT}{name}.{version}")
+}
+
+/// Parses a stream start-event key into its name and version.
+pub(crate) fn parse_stream_event_key(key: &str) -> Option<ListEntry> {
+    let rest = key.strip_prefix(STREAM_EVENT_ROOT)?;
+    let (name, token) = rest.split_once(".LDS")?;
+    Some(ListEntry {
+        name: name.to_string(),
+        version: format!("LDS{token}").parse().ok()?,
+        is_deleted: false,
+    })
+}
+
+/// Returns the staging prefix covering exactly one fixed-width tail.
+pub(crate) fn staging_tail_prefix(tail: &str) -> Option<String> {
+    if is_valid_tail(tail) {
+        Some(format!("{STAGING_ROOT}{tail}"))
+    } else {
+        None
+    }
+}
+
+/// Parses a head key or segment directory from a delimited staging listing.
+pub(crate) fn staging_entry_tail(key: &str) -> Option<(&str, bool)> {
+    let rest = key.strip_prefix(STAGING_ROOT)?;
+    let (tail, head) = if let Some(tail) = rest.strip_suffix(".head") {
+        (tail, true)
+    } else {
+        (rest.strip_suffix('/')?, false)
+    };
+    if !is_valid_tail(tail) {
+        return None;
+    }
+    Some((tail, head))
 }
 
 /// Returns the prefix containing a stream's ordered segments.
 pub fn staging_prefix(version: &LdsVersion) -> String {
-    format!("staging/{}/", version.tail())
+    format!("{STAGING_ROOT}{}/", version.tail())
 }
 
 /// Returns a segment key, ordered by its exclusive end offset.
@@ -95,7 +132,7 @@ pub(crate) fn staging_segment_end(version: &LdsVersion, key: &str) -> Option<u64
 
 /// Returns the durable head key for an append stream.
 pub fn staging_head_key(version: &LdsVersion) -> String {
-    format!("staging/{}.head", version.tail())
+    format!("{STAGING_ROOT}{}.head", version.tail())
 }
 
 /// A parsed object key, representing either a live version or a deletion marker.

@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::object_key::{
-    data_key, deletion_key, metadata_key, object_key, staging_head_key, staging_prefix,
+    data_key, deletion_key, metadata_key, staging_head_key, staging_prefix,
     staging_segment_end, staging_segment_key, stream_event_key,
 };
-use crate::store::publish_version;
+use crate::store::{publish_version, stream_index_status, StreamStatus};
 use crate::{ContentType, Layer, LdsUri, LdsVersion, LiminalDsError, SystemMetadata};
 
 fn storage_error(error: StorageError) -> LiminalDsError {
@@ -26,10 +26,36 @@ struct PendingSegment {
 }
 
 #[derive(Serialize, Deserialize)]
+struct StreamStart {
+    content_type: ContentType,
+    user_metadata: serde_json::Value,
+}
+
+pub(crate) fn decode_stream_start(
+    bytes: &[u8],
+) -> Result<(ContentType, serde_json::Value), LiminalDsError> {
+    let start: StreamStart = serde_json::from_slice(bytes)?;
+    Ok((start.content_type, start.user_metadata))
+}
+
+#[derive(Serialize, Deserialize)]
 struct Head<N, V> {
     name: N,
     version: V,
     length: u64,
+}
+
+pub(crate) async fn staged_identity(
+    storage: &dyn Storage,
+    head_key: &str,
+    tail: &str,
+) -> Result<(String, LdsVersion), LiminalDsError> {
+    let bytes = storage.get(head_key).await.map_err(storage_error)?;
+    let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
+    if head.version.tail().to_string() != tail {
+        return Err(LiminalDsError::Serialization("staging head tail mismatch".into()));
+    }
+    Ok((head.name, head.version))
 }
 
 fn stream_segment_bounds(
@@ -266,36 +292,34 @@ impl StreamFollower {
             Err(error @ LiminalDsError::ItemNotFound { .. }) => Err(error),
             Err(error) => return Err(error),
         };
-        let committed = match &staged {
-            Ok(Some(_)) => false,
-            Ok(None) | Err(LiminalDsError::StagingMissing { .. })
-                | Err(LiminalDsError::ItemNotFound { .. }) => {
-                match self.cursor.storage.get(&object_key(&self.name, &self.cursor.version)).await {
-                    Ok(_) => true,
-                    Err(StorageError::NotFound) => false,
-                    Err(error) => return Err(storage_error(error)),
-                }
-            }
-            Err(_) => return staged.map(|_| FollowEvent::Pending),
-        };
-        // Check after the live index on fallback, or after reading staged bytes.
-        // Accept neither bytes nor a new offset until this fallible check succeeds.
-        if self.probe_deleted().await? {
-            return Ok(FollowEvent::Deleted);
-        }
-        if committed {
-            let bytes = self.cursor.storage.get(&metadata_key(&self.cursor.version))
-                .await.map_err(storage_error)?;
-            let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
-            self.committed = Some(metadata.clone());
-            return self.cursor.committed_next(metadata).await;
-        }
-        match staged? {
-            Some((bytes, stop)) => {
+        let staging_error = match staged {
+            Ok(Some((bytes, stop))) => {
                 self.cursor.offset = stop;
-                Ok(FollowEvent::Bytes(bytes))
+                return Ok(FollowEvent::Bytes(bytes));
             }
-            None => Ok(FollowEvent::Pending),
+            Ok(None) => None,
+            Err(error @ (LiminalDsError::StagingMissing { .. }
+                | LiminalDsError::ItemNotFound { .. })) => Some(error),
+            Err(error) => return Err(error),
+        };
+        match stream_index_status(
+            self.cursor.storage.as_ref(), &self.name, &self.cursor.version,
+        ).await? {
+            Some(StreamStatus::Deleted) => {
+                self.cursor.terminal = Some(FollowEvent::Deleted);
+                Ok(FollowEvent::Deleted)
+            }
+            Some(_) => {
+                let bytes = self.cursor.storage.get(&metadata_key(&self.cursor.version))
+                    .await.map_err(storage_error)?;
+                let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+                self.committed = Some(metadata.clone());
+                self.cursor.committed_next(metadata).await
+            }
+            None => match staging_error {
+                Some(error) => Err(error),
+                None => Ok(FollowEvent::Pending),
+            },
         }
     }
 }
@@ -354,8 +378,7 @@ pub struct StreamWriter {
     layer: Layer,
     name: String,
     version: LdsVersion,
-    content_type: ContentType,
-    user_metadata: serde_json::Value,
+    start: StreamStart,
     buffer: BytesMut,
     pending: Option<PendingSegment>,
     length: u64,
@@ -376,22 +399,17 @@ impl StreamWriter {
             layer,
             name,
             version: LdsVersion::new(),
-            content_type,
-            user_metadata,
+            start: StreamStart { content_type, user_metadata },
             buffer: BytesMut::new(),
             pending: None,
             length: 0,
             state,
         };
-        let event = serde_json::json!({
-            "content_type": writer.content_type,
-            "user_metadata": writer.user_metadata,
-        });
         writer
             .storage
             .put(
                 &stream_event_key(&writer.name, &writer.version),
-                Bytes::from(serde_json::to_vec(&event)?),
+                Bytes::from(serde_json::to_vec(&writer.start)?),
             )
             .await
             .map_err(storage_error)?;
@@ -516,8 +534,8 @@ impl StreamWriter {
             self.name.clone(),
             self.version,
             self.length,
-            self.content_type.clone(),
-            self.user_metadata.clone(),
+            self.start.content_type.clone(),
+            self.start.user_metadata.clone(),
         );
         publish_version(
             self.storage.as_ref(), &metadata, Bytes::from(serde_json::to_vec(&metadata)?),
@@ -549,8 +567,10 @@ impl StreamWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::ops::Range;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use futures_util::{future::BoxFuture, stream::BoxStream};
     use liminal_ds_local_backend::LocalStorage;
@@ -563,6 +583,9 @@ mod tests {
         inner: LocalStorage,
         fail_segment: AtomicBool,
         fail_tags: bool,
+        gets: Mutex<HashMap<String, usize>>,
+        lists: AtomicUsize,
+        ranges: AtomicUsize,
     }
 
     impl Storage for FailingStorage {
@@ -579,6 +602,7 @@ mod tests {
         }
 
         fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+            *self.gets.lock().unwrap().entry(key.to_string()).or_default() += 1;
             self.inner.get(key)
         }
 
@@ -587,6 +611,7 @@ mod tests {
             key: &'a str,
             range: Range<u64>,
         ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+            self.ranges.fetch_add(1, Ordering::SeqCst);
             self.inner.get_range(key, range)
         }
 
@@ -611,6 +636,7 @@ mod tests {
             prefix: &'a str,
             start_after: Option<&'a str>,
         ) -> BoxStream<'a, Result<StorageObject, StorageError>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list(prefix, start_after)
         }
 
@@ -634,6 +660,9 @@ mod tests {
             inner: LocalStorage::new(path),
             fail_segment: AtomicBool::new(fail_segment),
             fail_tags,
+            gets: Mutex::new(HashMap::new()),
+            lists: AtomicUsize::new(0),
+            ranges: AtomicUsize::new(0),
         });
         (dir, root, storage)
     }
@@ -651,6 +680,44 @@ mod tests {
         .await
         .unwrap()
         .0
+    }
+
+    #[tokio::test]
+    async fn uncommitted_follower_only_requests_staging_and_publication() {
+        let (_dir, root, storage) = local_storage(false, false);
+        let mut writer = create_writer(storage.clone(), &root).await;
+        let version = *writer.version();
+        let mut follower = StreamFollower::new(
+            storage.clone(), "events".into(), version, writer.uri().to_string(), 0,
+        );
+
+        assert!(matches!(follower.next().await.unwrap(), FollowEvent::Pending));
+        assert_eq!(*storage.gets.lock().unwrap(), HashMap::from([
+            (stream_event_key("events", &version), 1),
+        ]));
+        assert_eq!(storage.lists.load(Ordering::SeqCst), 2);
+        assert_eq!(storage.ranges.load(Ordering::SeqCst), 0);
+        storage.gets.lock().unwrap().clear();
+        storage.lists.store(0, Ordering::SeqCst);
+
+        for _ in 0..2 {
+            assert!(matches!(follower.next().await.unwrap(), FollowEvent::Pending));
+        }
+        assert!(storage.gets.lock().unwrap().is_empty());
+        assert_eq!(storage.lists.load(Ordering::SeqCst), 4);
+        assert_eq!(storage.ranges.load(Ordering::SeqCst), 0);
+        storage.gets.lock().unwrap().clear();
+        storage.lists.store(0, Ordering::SeqCst);
+
+        writer.append(b"durable bytes");
+        writer.sync().await.unwrap();
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), b"durable bytes"),
+            _ => panic!("expected newly durable bytes"),
+        }
+        assert!(storage.gets.lock().unwrap().is_empty());
+        assert_eq!(storage.lists.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.ranges.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
