@@ -33,6 +33,7 @@ backend-neutral.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization of the timestamp part of a version.
 - `LdsVersion` is the 59-character timestamp-plus-random-UUIDv4-tail version. Its public `timestamp()` exposes the timestamp; the tail is not exposed. Bare timestamps are not versions; malformed versions produce `InvalidVersion`.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
+- `src/stream.rs`: public `StreamWriter`, re-exported from `lib.rs`; owns its storage handle and write layer, without borrowing the store.
 - `src/metadata.rs`: `SystemMetadata`, content types, compression enums and serialization.
 - `src/feather.rs`: Feather v2/Arrow IPC encoding and decoding.
 - `src/json_codec.rs`: compression and decompression of serialized JSON bytes.
@@ -54,6 +55,7 @@ Physical deletion belongs to the hard-delete crate.
 - `put`: stores `Bytes` with `ContentType` and JSON user metadata, returning
   `SystemMetadata`. It has no separate `mime_type` or `compression` arguments;
   those details belong to `ContentType`.
+- `create_stream`: public append-stream creation; validates like `put` and returns a `StreamWriter` (see below).
 - `get`: raw bytes, metadata and serving layer index; `get_metadata`: metadata
   and layer index without fetching the payload. Both accept an optional version.
 - `put_json` / `get_json`: serialize/compress and deserialize/decompress
@@ -90,6 +92,22 @@ Physical deletion belongs to the hard-delete crate.
 The free function `get_lineage` walks `user_metadata["parents"]` across supplied
 stores and returns URI-keyed `LineageNode`s, with optional depth, freshness checks
 and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
+
+## Append streams
+
+- `create_stream` writes `events/stream/{name}.{version}` with `content_type`
+  and `user_metadata`, then `staging/{tail}.head` with name, version and length 0.
+  Key helpers belong in `object_key.rs`; staging and events never appear in
+  ordinary listings.
+- `StreamWriter` exposes `uri`, `version`, `append`, `sync` and `commit`.
+  `append` buffers bytes without I/O. `sync` durably writes segments at
+  `staging/{tail}/{end:020}` and advances the head; retain pending state across
+  failures so retries neither lose nor duplicate bytes.
+- `commit` flushes pending bytes and publishes an ordinary, `get`-readable
+  version using the normal data → metadata → index commit order. Only after
+  publication, best-effort disposal tagging marks every segment and the head for cleanup;
+  cleanup failure must not undo the commit.
+- No stream readers or reopening/resuming streams in this scope.
 
 ## Tests
 

@@ -190,6 +190,26 @@ pub struct SystemMetadata {
     pub user_metadata: serde_json::Value,
 }
 
+impl SystemMetadata {
+    pub(crate) fn new(
+        name: String,
+        version: LdsVersion,
+        size: u64,
+        content_type: ContentType,
+        user_metadata: serde_json::Value,
+    ) -> Self {
+        Self {
+            metadata_version: 1,
+            name,
+            version,
+            size,
+            content_type,
+            written_at: Utc::now(),
+            user_metadata,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

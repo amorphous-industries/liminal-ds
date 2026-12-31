@@ -68,6 +68,26 @@ pub fn metadata_key(version: &LdsVersion) -> String {
     format!("metadata/{}", version.tail())
 }
 
+/// Returns the start-event key for an append stream.
+pub fn stream_event_key(name: &str, version: &LdsVersion) -> String {
+    format!("events/stream/{name}.{version}")
+}
+
+/// Returns the prefix containing a stream's ordered segments.
+pub fn staging_prefix(version: &LdsVersion) -> String {
+    format!("staging/{}/", version.tail())
+}
+
+/// Returns a segment key, ordered by its exclusive end offset.
+pub fn staging_segment_key(version: &LdsVersion, end: u64) -> String {
+    format!("{}{end:020}", staging_prefix(version))
+}
+
+/// Returns the durable head key for an append stream.
+pub fn staging_head_key(version: &LdsVersion) -> String {
+    format!("staging/{}.head", version.tail())
+}
+
 /// A parsed object key, representing either a live version or a deletion marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedObjectKey {

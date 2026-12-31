@@ -7,7 +7,6 @@ use std::time::Instant;
 use arrow::array::RecordBatch;
 use async_stream::try_stream;
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::{Stream, TryStreamExt, stream::{self, StreamExt}};
 use liminal_ds_local_backend::LocalStorage;
 #[cfg(feature = "s3")]
@@ -34,6 +33,21 @@ fn storage_error(error: StorageError) -> LiminalDsError {
         StorageError::NotFound => LiminalDsError::Storage("object not found".to_string()),
         StorageError::Other(message) => LiminalDsError::Storage(message),
     }
+}
+
+pub(crate) async fn publish_version(
+    storage: &dyn Storage,
+    metadata: &SystemMetadata,
+    metadata_bytes: Bytes,
+) -> Result<(), LiminalDsError> {
+    storage
+        .put(&metadata_key(&metadata.version), metadata_bytes)
+        .await
+        .map_err(storage_error)?;
+    storage
+        .put(&object_key(&metadata.name, &metadata.version), Bytes::new())
+        .await
+        .map_err(storage_error)
 }
 
 /// A node in a lineage graph returned by [`get_lineage`].
@@ -227,15 +241,9 @@ impl LiminalDS {
         let storage = &self.storages[layer_idx];
 
         let version = LdsVersion::new();
-        let metadata = SystemMetadata {
-            metadata_version: 1,
-            name: name.clone(),
-            version,
-            size: data.len() as u64,
-            content_type,
-            written_at: Utc::now(),
-            user_metadata,
-        };
+        let metadata = SystemMetadata::new(
+            name.clone(), version, data.len() as u64, content_type, user_metadata,
+        );
 
         let metadata_bytes = Bytes::from(serde_json::to_vec(&metadata)?);
         let put_start = Instant::now();
@@ -243,14 +251,28 @@ impl LiminalDS {
         // Step 1: write data blob.
         storage.put(&data_key(&version), data).await.map_err(storage_error)?;
 
-        // Step 2: write metadata blob.
-        storage.put(&metadata_key(&version), metadata_bytes).await.map_err(storage_error)?;
-
-        // Step 3: write 0-size object index key (commit point).
-        storage.put(&object_key(&name, &version), Bytes::new()).await.map_err(storage_error)?;
+        publish_version(storage.as_ref(), &metadata, metadata_bytes).await?;
 
         info!(%name, %version, total_ms = put_start.elapsed().as_millis() as u64, "put succeeded");
         Ok(metadata)
+    }
+
+    /// Creates an unpublished append stream on the write layer.
+    ///
+    /// Appends stay in memory until `sync`; `commit` publishes an ordinary version.
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        content_type: ContentType,
+        user_metadata: serde_json::Value,
+    ) -> Result<crate::StreamWriter, LiminalDsError> {
+        let (layer_idx, layer) = self.write_target()?;
+        let name = validate_write_target(name, layer)?;
+        validate_parent_uris(&user_metadata)?;
+        crate::StreamWriter::create(
+            Arc::clone(&self.storages[layer_idx]), layer.clone(), name,
+            content_type, user_metadata,
+        ).await
     }
 
     /// Fetches an object using a layer-relative key and returns its body bytes.
