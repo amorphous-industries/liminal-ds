@@ -510,9 +510,17 @@ pub async fn hard_delete(
 }
 
 fn stream_item_text(value: &str) -> String {
+    let categories = CodePointMapData::<GeneralCategory>::new();
     let mut text = String::new();
     for ch in value.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        // Format controls such as U+202E could visually disguise the item.
+        if matches!(
+            categories.get(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) {
             text.extend(ch.escape_debug());
         } else {
             text.push(ch);
@@ -1197,6 +1205,8 @@ mod tests {
             ("hard delete stderr", hard_stderr, "".into()),
             ("JSON scalars", json_text(&json!([1e-7, 1e20, 1e-5, 1.0, -0.0, "\u{7f}"]), false, 0),
                 "[1e-07, 1e+20, 1e-05, 1.0, -0.0, \"\\u007f\"]".into()),
+            ("stream item text", stream_item_text("a\u{202e}b\u{2028}c\nd"),
+                "a\\u{202e}b\\u{2028}c\\nd".into()),
             ("dict repr", python_repr(&json!({"value": "\u{2028}\u{200b}"})),
                 "{'value': '\\u2028\\u200b'}".into()),
             ("metadata JSON", json_text(&record, true, 0), json_expected.to_owned()),

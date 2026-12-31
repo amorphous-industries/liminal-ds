@@ -7,7 +7,7 @@ use futures_util::TryStreamExt;
 use liminal_ds::object_key::{
     data_key, metadata_key, object_key, staging_head_key, staging_prefix, stream_event_key,
 };
-use liminal_ds::{ContentType, LiminalDS};
+use liminal_ds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
 use liminal_ds_deleter::{
     abandon_stream, hard_delete, purge_staging, HardDeleteError, HardDeleteStatus, StagingStatus,
 };
@@ -136,6 +136,13 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
     for metadata in &versions {
         assert!(!path.join(stream_event_key("nested/item", &metadata.version)).exists());
     }
+    // The stream's staging survives hard deletion, but it is no longer a stream.
+    assert!(path.join(staging_head_key(&versions[0].version)).exists());
+    let stream_uri = LdsUri::absolute(&store.layers()[0], "nested/item", &versions[0].version);
+    assert!(matches!(
+        store.durable_length(&stream_uri.to_string()).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
     assert_eq!(
         store.get("keep", None).await.unwrap().0,
         Bytes::from_static(b"keep this")

@@ -121,7 +121,9 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
 - Following has no background polling, sleeps or timers. Callers decide when to
   retry after `Pending`; a colocated reader's `changed` notification can wake
   them. `StreamReader::next` uses the watch channel for durable length and
-  committed `SystemMetadata`, never index-key reads. After an abandoned writer,
+  committed `SystemMetadata`. Only when a staged read fails before a commit
+  notification does it list the exact-version index, to detect a publication
+  it was not told about (or deletion). After an abandoned writer,
   it drains synced bytes and returns `Pending`. `Committed(SystemMetadata)` and
   `Deleted` repeat forever. After initial start-event verification, followers
   seek staging strictly after the current end-offset key with one staging LIST,
@@ -139,6 +141,8 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   publication, best-effort disposal tagging marks every segment and the head for cleanup;
   cleanup failure must not undo the commit.
 - `durable_length(uri)` returns the durable byte length before or after commit.
+  Before commit it requires the start event, so staging left by hard deletion
+  is `ItemNotFound`.
   `read_range(uri, start..end)` streams raw byte chunks, clipped to the durable
   length, holding only one segment's overlapping bytes at a time. Empty ranges
   validate the URI, then yield nothing and perform no I/O. Neither method follows

@@ -529,11 +529,14 @@ impl LiminalDS {
 
     /// Returns a stream's durable length on the layer named by its absolute,
     /// versioned URI, before or after commit. A head is only a seek hint.
+    /// Before commit, a missing start event is `ItemNotFound` even if staging remains.
     pub async fn durable_length(&self, uri: &str) -> Result<u64, LiminalDsError> {
         let (index, name, version) = self.resolve_stream_target(uri)?;
         if self.stream_is_committed(index, &name, &version).await? {
             return self.stream_committed_size(index, &name, &version).await;
         }
+        // Hard deletion leaves staging behind; without a start event it is not a stream.
+        crate::stream::require_start_event(self.storages[index].as_ref(), &name, &version).await?;
         let staged = match crate::stream::staged_length(
             self.storages[index].as_ref(), &name, &version, uri,
         ).await {

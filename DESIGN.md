@@ -246,8 +246,9 @@ segment whose end exceeds that offset. Its listed byte size gives its start.
 One seeking LIST therefore finds the containing segment without scanning any
 predecessors. Range reads check contiguity across the requested span.
 
-**The head is a hint, not authority.** `durable_length` reads the head and
-verifies a nonzero hint with a segment LIST whose `start_after` is the key for
+**The head is a hint, not authority.** Before commit, `durable_length` first
+requires the start event: hard deletion removes it but leaves staging, so a
+missing start event is `ItemNotFound`. It then reads the head and verifies a nonzero hint with a segment LIST whose `start_after` is the key for
 hint minus one. If the hinted segment exists, it anchors a contiguous suffix;
 its predecessors are not scanned. If absent, the reader lists from the start.
 A zero hint also lists from the start. The head can lag or run ahead of the
@@ -265,7 +266,10 @@ Terminal events repeat. Callers decide when to poll again; there are no backgrou
 timers. Once publication is observed, the follower preserves its offset and
 reads the composed data in chunks of at most 8 MiB, no longer needing staging.
 The writing program's `StreamReader` instead learns durable length and commit
-from a watch channel, without index reads; `changed` wakes local consumers
+from a watch channel, without index reads while staging is readable. If a
+staged read fails before the writer announces a commit (cleanup can follow a
+visible index before the notification, or a cancelled commit never sends it),
+one exact-version index LIST detects publication or deletion. `changed` wakes local consumers
 (notifications can coalesce). After a dropped writer it drains synced bytes,
 then returns `Pending`; `changed` returns immediately once the writer is gone.
 
@@ -450,7 +454,7 @@ is a file operation, so the difference between paths matters little.
 | `get(name)`, latest | 3: LIST of the item's versions → metadata GET → data GET. The LIST grows with the item's history. |
 | `get(name, version)` | 3: a narrow LIST of that version's keys → metadata GET → data GET |
 | `get_metadata` | the same minus the data GET |
-| `durable_length`, before commit | index LIST → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
+| `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
 | `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and a ranged data GET only for unread overlapping bytes. |
 | `read_range`, after commit | index LIST → metadata GET → one ranged data GET if the range overlaps the payload |

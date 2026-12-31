@@ -76,7 +76,7 @@ fn stream_segment_bounds(
     Ok((start, end))
 }
 
-async fn require_start_event(
+pub(crate) async fn require_start_event(
     storage: &dyn Storage,
     name: &str,
     version: &LdsVersion,
@@ -331,7 +331,9 @@ impl StreamFollower {
 /// The writing program's reader, notified without polling index keys.
 pub struct StreamReader {
     cursor: StreamCursor,
+    name: String,
     state: watch::Receiver<WriterState>,
+    committed: Option<SystemMetadata>,
 }
 
 impl StreamReader {
@@ -341,14 +343,16 @@ impl StreamReader {
         let _ = self.state.changed().await;
     }
 
-    /// Reads only bytes announced durable by the writer. No index LIST or GET
-    /// is needed; after commit, staging is never needed either.
+    /// Reads only bytes announced durable by the writer. While staging is
+    /// readable no index LIST or GET is needed; after commit, staging is never
+    /// needed either. When staging fails before the writer announces a commit,
+    /// one exact-version index LIST detects publication or deletion.
     pub async fn next(&mut self) -> Result<FollowEvent, LiminalDsError> {
         if let Some(event) = &self.cursor.terminal {
             return Ok(event.clone());
         }
         let state = self.state.borrow().clone();
-        if let Some(metadata) = state.committed {
+        if let Some(metadata) = self.committed.clone().or(state.committed) {
             return self.cursor.committed_next(metadata).await;
         }
         if self.cursor.offset >= state.length {
@@ -360,13 +364,31 @@ impl StreamReader {
                 Ok(FollowEvent::Bytes(bytes))
             }
             result => {
-                // Publication and cleanup may have raced the staging read.
+                // Publication and cleanup may have raced the staging read, and
+                // the index can be visible before (or without) the writer's notice.
                 let state = self.state.borrow().clone();
                 if let Some(metadata) = state.committed {
                     return self.cursor.committed_next(metadata).await;
                 }
-                result?;
-                Err(self.cursor.missing())
+                match stream_index_status(
+                    self.cursor.storage.as_ref(), &self.name, &self.cursor.version,
+                ).await? {
+                    Some(StreamStatus::Deleted) => {
+                        self.cursor.terminal = Some(FollowEvent::Deleted);
+                        Ok(FollowEvent::Deleted)
+                    }
+                    Some(_) => {
+                        let bytes = self.cursor.storage.get(&metadata_key(&self.cursor.version))
+                            .await.map_err(storage_error)?;
+                        let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+                        self.committed = Some(metadata.clone());
+                        self.cursor.committed_next(metadata).await
+                    }
+                    None => {
+                        result?;
+                        Err(self.cursor.missing())
+                    }
+                }
             }
         }
     }
@@ -422,7 +444,9 @@ impl StreamWriter {
             cursor: StreamCursor::new(
                 Arc::clone(&writer.storage), writer.version, writer.uri().to_string(), 0,
             ),
+            name: writer.name.clone(),
             state: receiver,
+            committed: None,
         };
         Ok((writer, reader))
     }
@@ -591,6 +615,7 @@ mod tests {
         inner: LocalStorage,
         fail_segment: AtomicBool,
         fail_tags: bool,
+        hang_after_index: AtomicBool,
         gets: Mutex<HashMap<String, usize>>,
         lists: AtomicUsize,
         ranges: AtomicUsize,
@@ -605,7 +630,13 @@ mod tests {
                 {
                     return Err(StorageError::Other("injected segment put failure".into()));
                 }
-                self.inner.put(key, data).await
+                let hang = key.starts_with("objects/") && self.hang_after_index.load(Ordering::SeqCst);
+                self.inner.put(key, data).await?;
+                if hang {
+                    // The write is visible, but its caller never learns of it.
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
             })
         }
 
@@ -668,6 +699,7 @@ mod tests {
             inner: LocalStorage::new(path),
             fail_segment: AtomicBool::new(fail_segment),
             fail_tags,
+            hang_after_index: AtomicBool::new(false),
             gets: Mutex::new(HashMap::new()),
             lists: AtomicUsize::new(0),
             ranges: AtomicUsize::new(0),
@@ -688,6 +720,34 @@ mod tests {
         .await
         .unwrap()
         .0
+    }
+
+    #[tokio::test]
+    async fn reader_finds_unannounced_publication_after_staging_cleanup() {
+        let (dir, root, storage) = local_storage(false, false);
+        let (mut writer, mut reader) = StreamWriter::create(
+            storage.clone(),
+            Layer::parse(&root).unwrap(),
+            "events".into(),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        writer.append(b"durable bytes");
+        writer.sync().await.unwrap();
+
+        // Publish the index, then stop commit before it notifies the reader.
+        storage.hang_after_index.store(true, Ordering::SeqCst);
+        let commit = tokio::time::timeout(std::time::Duration::from_millis(500), writer.commit());
+        assert!(commit.await.is_err());
+        std::fs::remove_dir_all(dir.path().join("staging")).unwrap();
+
+        match reader.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), b"durable bytes"),
+            _ => panic!("expected committed bytes"),
+        }
+        assert!(matches!(reader.next().await.unwrap(), FollowEvent::Committed(_)));
     }
 
     #[tokio::test]
