@@ -22,11 +22,14 @@ overwritten. Deletion is a marker, and physical removal is a separate tool.
 Three properties shape the rest of the design:
 
 - **Storage is dumb and enormous.** A store may hold billions of objects. The only
-  operations LDS needs from storage are put, get and an ordered prefix listing.
+  operations LDS needs from storage are byte writes, reads (including ranges),
+  ordered prefix listings, streaming composition and disposal tagging.
   LDS keeps no separate index, database or lock service, and it needs none to be
   correct.
 - **Readers never see partial writes.** Each version has a single commit point.
-  Before that point the version doesn't exist; after it the version is complete.
+  Before that point ordinary reads and listings don't see the version; after it
+  the version is complete. Explicit stream readers can read durable staging
+  before publication.
 - **Layers compose.** A store is an ordered list of roots, read as one merged
   store and written at the top. Copy-on-write clones and overlays are just
   stores with another layer on top.
@@ -36,7 +39,7 @@ between writers in different processes (see section 9).
 
 ## 2. Keys and the commit point
 
-Relative to each root, a version is stored under three keys:
+Relative to each root, a committed version is stored under three keys:
 
 | Key | Contents |
 |---|---|
@@ -47,7 +50,30 @@ Relative to each root, a version is stored under three keys:
 A write puts them in that order, and the index key is the commit point. A
 failure before it leaves an orphaned `data/` or `metadata/` object that no
 listing reaches. Orphans are invisible and cost only space. LDS has no garbage
-collector yet.
+collector for these objects yet.
+
+Append streams also use these root-relative keys:
+
+| Key | Contents | Boundary |
+|---|---|---|
+| `events/stream/{name}.{version}` | start event: content type and user metadata | persistent store fact |
+| `staging/{tail}/{end:020}` | nonempty segment ending at exclusive byte offset `end` | scratch space |
+| `staging/{tail}.head` | JSON name, version and durable-length hint | scratch space |
+
+`events/` holds facts about versions, keyed by `{name}.{version}`, with one
+event type per prefix; `stream` is the first. Events are written once and never
+hidden or deleted by publication or logical deletion. Physical removal belongs
+only to the deleter: hard delete removes a version's start event, and explicit
+abandonment removes an unpublished stream's start event.
+
+**Why a separate start fact.** Creation remains true after commit, so its event
+can stay forever. A start marker in `objects/` would have to be removed at
+commit or stay behind saying something false. Keeping facts in `events/` also
+keeps unpublished streams out of ordinary listings.
+
+`staging/` is scratch space outside the store. LDS never deletes from it;
+operators and the separate deleter reclaim it. The head is replaceable, unlike
+the persistent start event.
 
 **Why the version has a random tail.** The tail is a UUIDv4 encoded as 32
 lowercase hex digits.
@@ -192,13 +218,104 @@ development and modest stores, so it reads and sorts one directory at a time in
 memory instead, and stays plain files. Its listings still reach the store as one
 ordered stream, so the store and everything above it keep the rule.
 
+## 5.1. Append streams
+
+**Lifecycle.** `create_stream` allocates a version on the write layer, writes
+its start event and a zero-length head, and returns a `StreamWriter` and an
+in-program `StreamReader`. `append` buffers raw bytes without I/O or an automatic
+size threshold. `sync` writes one segment, then updates the head and notifies
+the reader. `commit` consumes the writer, flushes pending bytes, streams the
+segments into `compose` at `data/{tail}`, then writes metadata, then the
+zero-byte index key. The result is an ordinary version readable by `get`.
+Dropping the writer does not commit it; there is no reopen/resume API.
+
+**Sync rules.** There is one writer per stream. Failure and cancellation both
+preserve the pending segment's bytes and end-offset key. Dropping an in-flight
+sync future leaves the writer holding the attempt, which the next sync resumes.
+After an I/O error, the next sync starts a fresh attempt, rewriting the same
+segment before updating the head, even if only the head write failed. Retrying
+uses the same key, without loss or duplication of bytes. Later appends wait for
+a subsequent sync. An empty sync writes nothing, and segments are never empty.
+Writer memory is bounded by bytes buffered since sync plus one pending segment;
+callers choose when to sync.
+
+**Why end-offset keys.** Each segment key contains its exclusive end offset,
+zero-padded to 20 decimal digits, so numeric and byte order agree. A LIST with
+`start_after` equal to the requested offset's segment key finds the first
+segment whose end exceeds that offset. Its listed byte size gives its start.
+One seeking LIST therefore finds the containing segment without scanning any
+predecessors. Range reads check contiguity across the requested span.
+
+**The head is a hint, not authority.** `durable_length` reads the head and
+verifies a nonzero hint with a segment LIST whose `start_after` is the key for
+hint minus one. If the hinted segment exists, it anchors a contiguous suffix;
+its predecessors are not scanned. If absent, the reader lists from the start.
+A zero hint also lists from the start. The head can lag or run ahead of the
+segments; only listed segments establish length. A missing head with an existing
+start event, or a gap in the checked span, produces `StagingMissing`.
+
+**Following.** `follow_stream(uri, from)` returns an independently owned
+`StreamFollower`. Its `next` yields `FollowEvent::Bytes`, `Pending`,
+`Committed(SystemMetadata)` after all bytes are read, or `Deleted`.
+Terminal events repeat. Callers decide when to poll again; there are no background
+timers. Once publication is observed, the follower preserves its offset and
+reads the composed data in chunks of at most 8 MiB, no longer needing staging.
+The writing program's `StreamReader` instead learns durable length and commit
+from a watch channel, without index reads; `changed` wakes local consumers
+(notifications can coalesce). After a dropped writer it drains synced bytes,
+then returns `Pending`; `changed` returns immediately once the writer is gone.
+
+**Layers.** A stream lives on one root. Its URI is absolute and versioned;
+stream reads resolve the longest matching configured root, not a merge across
+layers. `durable_length`, `read_range`, `stream_status` and `follow_stream`
+require that URI. `read_range` yields raw chunks in `[start, end)`, clipped to
+available durable bytes; it does not poll. Empty ranges validate the URI but
+perform no I/O.
+
+**Discovery and classification.** `list_uncommitted_streams` merges start events
+across layers and merge-joins them against the ordinary index, including deleted
+versions, to exclude published versions. It includes active writers. Length is
+unavailable when the length check detects missing or malformed staging: only
+`StagingMissing`, `ItemNotFound` and `Serialization` errors from `staged_length`
+map to an absent length; other errors propagate. A numeric length does not
+guarantee that all earlier segments are readable: finding the hinted segment
+skips its predecessors. For example, a hint of 10 and an intact segment `[5,10)`
+can yield length 10 even when `[0,5)` is missing. `stream_status` reports
+`Uncommitted`, `Committed` or `Deleted` on the URI's own layer.
+`staged_streams(layer)` classifies one tail at a time using its head identity,
+start event and index on that layer; `staging_keys(layer, tail)` streams its keys.
+
+| Staging identity and facts | Classification |
+|---|---|
+| Head and start event, no index or deletion marker | Uncommitted |
+| Head and start event, index or deletion marker present | Committed (including deleted versions) |
+| No head, or no start event | Orphaned |
+
+**Cleanup.** After publication, commit best-effort tags all segments and the
+head as disposable; tagging failures cannot fail commit. S3 lifecycle rules can
+remove tagged objects. `purge_staging` in the deleter covers what tags miss,
+removing committed and orphaned staging, never publication keys or start events.
+Uncommitted staging is kept, even if its writer is dead. To purge that staging,
+explicitly use `abandon_stream`: it removes the start event first, then staging,
+so interruption leaves orphans a later purge can remove. Both operations require
+a single-layer store, support dry runs, and keep bounded cleanup batches and
+failure samples. Neither coordinates with writers.
+
 ## 6. Storage backends
 
 The store reaches storage only through the `Storage` trait (`liminal-ds-storage`),
-which has four operations on root-relative keys:
+which has these operations on root-relative keys:
 - `put`: write, replacing any existing value;
 - `get`: read, with `NotFound` for a missing key;
-- `list`: every key under a prefix, in byte order;
+- `get_range`: exactly the requested half-open range; an end beyond the object
+  is an error, not a short read; empty ranges do no I/O;
+- `compose`: atomically and durably concatenate streamed sources in supplied
+  order, without collecting them; a missing source is `NotFound`, and no sources
+  writes an empty object;
+- `tag_disposable`: mark an existing object safe for operator cleanup; backends
+  without tags may make it a no-op;
+- `list`: every key and byte size under a prefix, in byte order, optionally
+  strictly after an exclusive `start_after` key;
 - `list_delimited`: keys and `/`-terminated common prefixes, in byte order.
 
 The trait knows nothing about LDS key formats. It moves opaque bytes under opaque
@@ -226,6 +343,14 @@ It also means a backend's internal workarounds never leak into LDS semantics.
   - It is optional: the `s3` Cargo feature, on by default, so local-only builds
     compile no AWS SDK.
   - A store loads AWS configuration only when it has an S3 layer.
+  - `compose` uses multipart copy for aligned source ranges, buffering small
+    pieces into 5 MiB upload parts; totals below 5 MiB use PUT. It retains at
+    most 10,000 part descriptors, not a source listing. On error, it makes a
+    best-effort abort if it has an upload ID. Abort failure is logged, and the
+    original error is returned. An operator `AbortIncompleteMultipartUpload`
+    lifecycle rule covers incomplete uploads left by failed aborts, cancellation
+    or crashes.
+  - `tag_disposable` replaces the tag set with `lds-staging=committed`.
 - **Local (`liminal-ds-local-backend`):**
   - It maps keys to files under a `file:///abs/path` root, always built.
   - Each write goes to a temporary file, is synced, renamed into place, and its
@@ -234,6 +359,9 @@ It also means a backend's internal workarounds never leak into LDS semantics.
   - Each key lives at its own relative path, with no derived state beside it,
     so a local store can be copied to cloud storage with a plain sync that
     excludes `.tmp/`.
+  - `compose` copies source files one at a time into the same atomic,
+    synced temporary-file path as `put`, with bounded memory.
+  - `tag_disposable` is a successful no-op; use the deleter to reclaim staging.
   - Listings read and sort one directory at a time in memory (see section 5).
   - Local stores need local disks and a case-sensitive filesystem. No NFS, no
     Windows.
@@ -252,10 +380,11 @@ in `liminal-ds-deleter`:
   and concurrent writes can leave versions live, which are reported as skipped.
 - **Index keys go first:** deleted versions are removed in batches of at most
   250 versions. All index keys in a batch are removed and the request completes
-  before any marker, metadata or data is removed. Only versions whose index
-  removal succeeded enter that second step, so a failure never leaves an index
-  pointing at removed data. Local empty-directory pruning stays within the
-  layout roots.
+  before start events are removed. Only versions whose index removal succeeded
+  proceed. The marker, metadata and data are removed only after successful
+  start-event removal, so a partial deletion cannot advertise staged bytes as
+  uncommitted or leave an index pointing at removed data. Local empty-directory
+  pruning stays within the layout roots.
 - **Outcomes stream too:** validation errors are returned up front; per-version
   outcomes report removal and failed keys, plans, live skips or marker failures.
   A terminal listing or request error ends the stream. Memory stays bounded by
@@ -265,6 +394,9 @@ in `liminal-ds-deleter`:
   behind a `hard-delete` feature that only the deleter turns on. Builds of
   `liminal-ds` alone, including the Python wheel, contain no physical-deletion
   code. CI's `make feature-check` enforces this.
+
+`purge_staging` and `abandon_stream` also live in `liminal-ds-deleter`, not
+in `Storage` or the core library (see section 5.1).
 
 ## 7. URIs and lineage
 
@@ -306,12 +438,23 @@ is a file operation, so the difference between paths matters little.
 | `get(name)`, latest | 3: LIST of the item's versions → metadata GET → data GET. The LIST grows with the item's history. |
 | `get(name, version)` | 3: a narrow LIST of that version's keys → metadata GET → data GET |
 | `get_metadata` | the same minus the data GET |
+| `durable_length`, before commit | index LIST → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. |
+| `durable_length`, after commit | index LIST → metadata GET |
+| `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. |
+| `read_range`, after commit | index LIST → metadata GET → one ranged data GET if the range overlaps the payload |
+| Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |
+| Follower poll, after caching committed metadata | deletion-marker GET, then at most one ranged data GET; cached terminal events do no I/O |
 | `list`, `get_history` | one paginated LIST per layer, merged as it streams. With metadata: one GET per entry, run concurrently. |
 
 The batch reads run single-item reads concurrently, 64 at a time by default.
 
-A read always confirms the version is live, by listing it, before it returns the
-payload. No read path skips the deletion check.
+Ordinary reads confirm the version is live by listing it before returning the
+payload. `durable_length` and nonempty `read_range` paths also check the exact-version
+index first. Stream followers may yield staged bytes before checking publication
+or deletion, checking the index when staging is exhausted or missing. Once they
+cache committed metadata they probe the deletion marker before reading data;
+in-program readers rely on writer notifications instead. LISTs above may
+paginate; empty `read_range` requests do no I/O.
 
 ## 9. Async runtime
 
@@ -333,9 +476,14 @@ Two consequences for callers:
   compare-and-set and no locks. Two processes writing one name both succeed, and
   last-writer-wins picks one. Applications that need exclusion provide it
   themselves.
+- **Writer liveness.** A follower cannot tell a slow writer from a dead one.
+  `Pending` is not EOF, and uncommitted discovery includes active writers.
+  Abandoning a stream relies on the caller knowing its writer is gone; there
+  is no lease or fencing to make abandonment safe against an active writer.
 - **Clock skew.** Last-writer-wins trusts writers' clocks.
 - **Space reclamation.** Logical deletion frees nothing. Hard deletion is an
-  explicit tool, and orphans from failed writes are never collected.
+  explicit tool. Staging has separate cleanup, but orphaned `data/` and
+  `metadata/` from failed writes are not collected.
 - **Long histories.** Reading an item's latest version lists all of its
   versions, so the cost grows with its history.
 - **Query.** There's no index over metadata. Finding items by metadata means
