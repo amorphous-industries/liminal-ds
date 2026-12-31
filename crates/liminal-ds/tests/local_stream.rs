@@ -4,7 +4,7 @@ use futures_util::TryStreamExt;
 use liminal_ds::{
     object_key::{
         data_key, deletion_key, metadata_key, object_key, staging_head_key, staging_prefix,
-        staging_segment_key, stream_event_key,
+        staging_segment_key, staging_tail, stream_event_key,
     },
     ContentType, FollowEvent, LdsUri, LdsVersion, LiminalDS, LiminalDsError,
     StagedStreamState, StreamStatus,
@@ -412,7 +412,15 @@ async fn local_stream_ranges_before_and_after_commit() {
             Err(LiminalDsError::ReadLayerMismatch { .. })
         ));
     }
+    let mut range = reader.read_range(&uri, 1..10);
+    let mut bytes = range.try_next().await.unwrap().unwrap().to_vec();
     writer.commit().await.unwrap();
+    fs::remove_dir_all(nested.join(staging_prefix(&version))).unwrap();
+    fs::remove_file(nested.join(staging_head_key(&version))).unwrap();
+    while let Some(chunk) = range.try_next().await.unwrap() {
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(bytes, b"bcDEFGHij");
     assert_stream_ranges(&reader, &uri).await;
     store.delete("ranges", &version).await.unwrap();
     assert!(matches!(
@@ -568,9 +576,9 @@ async fn local_stream_discovery_and_staging_classification() {
     fs::remove_file(dir.path().join(stream_event_key("orphaned", orphaned.version())))
         .unwrap();
 
-    let entries: Vec<_> = store.list_uncommitted_streams(None).try_collect().await.unwrap();
-    assert_eq!(entries.len(), 1);
-    let entry = &entries[0];
+    let mut entries = store.list_uncommitted_streams(None);
+    let entry = entries.try_next().await.unwrap().unwrap();
+    assert!(entries.try_next().await.unwrap().is_none());
     assert_eq!(entry.name, "open/live");
     assert_eq!(entry.version, *open.version());
     assert_eq!(entry.uri.to_string(), open_uri);
@@ -578,32 +586,38 @@ async fn local_stream_discovery_and_staging_classification() {
     assert_eq!(entry.content_type, binary_type());
     assert_eq!(entry.user_metadata, user_metadata);
     assert_eq!(entry.durable_length, Some(11));
-    let filtered: Vec<_> = store.list_uncommitted_streams(Some("open/"))
-        .try_collect().await.unwrap();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].name, "open/live");
+    let mut filtered = store.list_uncommitted_streams(Some("open/"));
+    assert_eq!(filtered.try_next().await.unwrap().unwrap().name, "open/live");
+    assert!(filtered.try_next().await.unwrap().is_none());
     assert!(store.list_uncommitted_streams(Some("open/live."))
         .try_next().await.unwrap().is_none());
 
-    let staged: Vec<_> = store.staged_streams(0).try_collect().await.unwrap();
-    assert_eq!(staged.len(), 4);
-    assert!(staged.windows(2).all(|pair| pair[0].tail < pair[1].tail));
-    for (version, name, state) in versions {
-        let prefix = staging_prefix(&version);
-        let tail = prefix.strip_prefix("staging/").unwrap().trim_end_matches('/');
-        let entry = staged.iter().find(|entry| entry.tail == tail).unwrap();
-        assert_eq!(entry.name.as_deref(), Some(name));
-        assert_eq!(entry.version, Some(version));
-        assert_eq!(entry.state, state);
+    let mut staged = store.staged_streams(0);
+    let mut previous_tail = None;
+    for _ in 0..versions.len() {
+        let entry = staged.try_next().await.unwrap().unwrap();
+        if let Some(previous) = previous_tail {
+            assert!(previous < entry.tail);
+        }
+        let (version, name, state) = versions.iter()
+            .find(|(version, _, _)| Some(*version) == entry.version).unwrap();
+        assert_eq!(entry.tail, staging_tail(version));
+        assert_eq!(entry.name.as_deref(), Some(*name));
+        assert_eq!(entry.version, Some(*version));
+        assert_eq!(entry.state, *state);
+        previous_tail = Some(entry.tail);
     }
-    let prefix = staging_prefix(&committed_version);
-    let tail = prefix.strip_prefix("staging/").unwrap().trim_end_matches('/');
-    let keys: Vec<_> = store.staging_keys(0, tail).try_collect().await.unwrap();
-    assert_eq!(keys, vec![
+    assert!(staged.try_next().await.unwrap().is_none());
+    let tail = staging_tail(&committed_version);
+    let mut keys = store.staging_keys(0, &tail);
+    for expected in [
         staging_head_key(&committed_version),
         staging_segment_key(&committed_version, 5),
         staging_segment_key(&committed_version, 11),
-    ]);
+    ] {
+        assert_eq!(keys.try_next().await.unwrap(), Some(expected));
+    }
+    assert!(keys.try_next().await.unwrap().is_none());
     assert_eq!(store.stream_status(&open_uri).await.unwrap(), StreamStatus::Uncommitted);
     assert_eq!(store.stream_status(&committed_uri).await.unwrap(), StreamStatus::Committed);
     assert_eq!(store.stream_status(&deleted_uri).await.unwrap(), StreamStatus::Deleted);
@@ -630,9 +644,9 @@ async fn local_stream_discovery_deduplicates_copied_layers() {
         fs::copy(lower.path().join(key), destination).unwrap();
     }
     let store = LiminalDS::new(vec![file_root(&lower), file_root(&upper)]).await.unwrap();
-    let entries: Vec<_> = store.list_uncommitted_streams(None).try_collect().await.unwrap();
-    assert_eq!(entries.len(), 1);
-    let entry = &entries[0];
+    let mut entries = store.list_uncommitted_streams(None);
+    let entry = entries.try_next().await.unwrap().unwrap();
+    assert!(entries.try_next().await.unwrap().is_none());
     assert_eq!(entry.name, "copied/live");
     assert_eq!(entry.version, version);
     assert_eq!(entry.layer_idx, 1);

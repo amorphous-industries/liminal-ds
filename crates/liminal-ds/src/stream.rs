@@ -49,13 +49,17 @@ pub(crate) async fn staged_identity(
     storage: &dyn Storage,
     head_key: &str,
     tail: &str,
-) -> Result<(String, LdsVersion), LiminalDsError> {
-    let bytes = storage.get(head_key).await.map_err(storage_error)?;
+) -> Result<Option<(String, LdsVersion)>, LiminalDsError> {
+    let bytes = match storage.get(head_key).await {
+        Ok(bytes) => bytes,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(error) => return Err(storage_error(error)),
+    };
     let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
     if head.version.tail().to_string() != tail {
         return Err(LiminalDsError::Serialization("staging head tail mismatch".into()));
     }
-    Ok((head.name, head.version))
+    Ok(Some((head.name, head.version)))
 }
 
 fn stream_segment_bounds(
@@ -89,7 +93,7 @@ pub(crate) async fn staged_length(
     name: &str,
     version: &LdsVersion,
     uri: &str,
-) -> Result<u64, LiminalDsError> {
+) -> Result<(u64, u64), LiminalDsError> {
     let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
     let bytes = match storage.get(&staging_head_key(version)).await {
         Ok(bytes) => bytes,
@@ -129,7 +133,7 @@ pub(crate) async fn staged_length(
         previous = Some(end);
         first = listing.try_next().await.map_err(storage_error)?;
     }
-    Ok(length)
+    Ok((length, hint))
 }
 
 pub(crate) fn staged_range<'a>(
@@ -513,11 +517,15 @@ impl StreamWriter {
         let prefix = staging_prefix(&self.version);
         let mut listing = self.storage.list(&prefix, None);
         let length = self.length;
+        let version = self.version;
         let sources = try_stream! {
             let mut size = 0u64;
             while let Some(object) = listing.try_next().await? {
                 size = size.checked_add(object.size)
                     .ok_or_else(|| StorageError::Other("stream length overflow".into()))?;
+                if object.size == 0 || staging_segment_end(&version, &object.key) != Some(size) {
+                    Err(StorageError::Other("stream segments are not contiguous".into()))?;
+                }
                 yield object;
             }
             if size != length {

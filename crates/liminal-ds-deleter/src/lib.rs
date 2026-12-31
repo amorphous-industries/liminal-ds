@@ -9,7 +9,7 @@ use std::pin::Pin;
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use liminal_ds::object_key::{
-    data_key, deletion_key, metadata_key, object_key, staging_prefix, stream_event_key,
+    data_key, deletion_key, metadata_key, object_key, staging_tail, stream_event_key,
 };
 use liminal_ds::{
     BatchDeleteSpec, LdsUri, LdsVersion, LiminalDS, ListEntry, Location, StagedStream,
@@ -127,11 +127,6 @@ pub async fn abandon_stream(
         store, &remove, &tail, Some(stream_event_key(&name, &version)), dry_run,
     ).await?;
     Ok(StagingOutcome { tail, name: Some(name), version: Some(version), result })
-}
-
-fn staging_tail(version: &LdsVersion) -> String {
-    staging_prefix(version).rsplit('/').find(|part| !part.is_empty())
-        .expect("staging prefix contains a tail").to_owned()
 }
 
 fn staging_outcome(stream: StagedStream, result: StagingStatus) -> StagingOutcome {

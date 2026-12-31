@@ -156,13 +156,20 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   Listings paginate if necessary. Staged length checks validate the decoded
   head's name and full version, returning `ItemNotFound` on mismatch. A missing
   head requires an exact name/version event GET: a missing event returns
-  `ItemNotFound`; an existing event returns `StagingMissing`.
+  `ItemNotFound`; an existing event returns `StagingMissing`. A staged length
+  below the hint or `StagingMissing` conditionally adds one exact-version index
+  recheck; publication uses metadata size, otherwise the original length or
+  error is returned. The hint is never authoritative; deletion propagates.
 - Nonempty staged ranged reads cost one index LIST plus one fixed exact
   name/version event GET (returning `ItemNotFound` if absent), then one segment
   LIST seeking strictly after the start-offset key and one ranged GET per
   overlapping segment. Requests depend
   on the requested segments/pages, not preceding stream length. No head read or
-  scan from the beginning is needed.
+  scan from the beginning is needed. If staged EOF or `StagingMissing` leaves
+  the range unfinished, one exact-version index recheck detects publication or
+  deletion. Publication adds a metadata GET and, for a nonempty remaining span,
+  one ranged data GET from the next unread byte. Otherwise the original EOF or
+  staging error is retained. There is no polling or replay.
 - `StagingMissing { uri }` means staging segments are missing or not contiguous
   (also returned when a start event exists without its head). Length checks
   contiguity over the listed suffix; range reads check it over the requested
@@ -184,11 +191,14 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   discovery cannot distinguish a slow writer from an abandoned one.
 - `staged_streams(layer)` uses a delimited `staging/` listing, holding one stream
   at a time. Each entry carries its tail, optional name/version from its head,
-  and `StagedStreamState`. A stream with segments but no head is orphaned.
+  and `StagedStreamState`. Each distinct valid tail gets an exact head GET,
+  even if only its segment directory was listed. A stream with segments and
+  a confirmed absent head is orphaned; malformed heads fail closed.
   Classification GETs the start event and lists the exact name/version index
   prefix on that layer only; another layer does not determine its state.
 - `staging_keys(layer, tail)` streams the head and all segment keys under
-  `staging/{tail}` in key order. Fixed-width tails make this exactly one stream.
+  `staging/{tail}/` in key order, after an exact head GET yields an existing
+  head first. Per-tail listing never scans sibling tails.
   None of these inspection methods deletes or rewrites anything, and ordinary
   listings and history still include only committed versions.
 

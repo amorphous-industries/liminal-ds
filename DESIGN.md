@@ -253,6 +253,10 @@ its predecessors are not scanned. If absent, the reader lists from the start.
 A zero hint also lists from the start. The head can lag or run ahead of the
 segments; only listed segments establish length. A missing head with an existing
 start event, or a gap in the checked span, produces `StagingMissing`.
+If the staged length is shorter than the head hint or staging is missing,
+`durable_length` rechecks the exact-version index once. Publication switches
+to the metadata size; otherwise the original length or error is retained.
+The hint never becomes an authoritative length.
 
 **Following.** `follow_stream(uri, from)` returns an independently owned
 `StreamFollower`. Its `next` yields `FollowEvent::Bytes`, `Pending`,
@@ -270,7 +274,11 @@ stream reads resolve the longest matching configured root, not a merge across
 layers. `durable_length`, `read_range`, `stream_status` and `follow_stream`
 require that URI. `read_range` yields raw chunks in `[start, end)`, clipped to
 available durable bytes; it does not poll. Empty ranges validate the URI but
-perform no I/O.
+perform no I/O. If a staged range ends or reports `StagingMissing` before its
+requested end, it rechecks the exact-version index once. On publication it
+resumes from the next unread byte in the composed data, clipped to metadata
+size, without replaying bytes or polling; otherwise it preserves staged EOF
+or the original error. Both conditional rechecks propagate logical deletion.
 
 **Discovery and classification.** `list_uncommitted_streams` merges start events
 across layers and merge-joins them against the ordinary index, including deleted
@@ -283,7 +291,11 @@ skips its predecessors. For example, a hint of 10 and an intact segment `[5,10)`
 can yield length 10 even when `[0,5)` is missing. `stream_status` reports
 `Uncommitted`, `Committed` or `Deleted` on the URI's own layer.
 `staged_streams(layer)` classifies one tail at a time using its head identity,
-start event and index on that layer; `staging_keys(layer, tail)` streams its keys.
+start event and index on that layer. Every discovered tail gets an exact head
+GET, including tails seen only as segment directories; only an absent head
+permits classification without an identity. `staging_keys(layer, tail)` GETs
+the exact head and then streams the slash-terminated segment directory, never
+listing sibling tails.
 
 | Staging identity and facts | Classification |
 |---|---|
@@ -438,9 +450,9 @@ is a file operation, so the difference between paths matters little.
 | `get(name)`, latest | 3: LIST of the item's versions → metadata GET → data GET. The LIST grows with the item's history. |
 | `get(name, version)` | 3: a narrow LIST of that version's keys → metadata GET → data GET |
 | `get_metadata` | the same minus the data GET |
-| `durable_length`, before commit | index LIST → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. |
+| `durable_length`, before commit | index LIST → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
-| `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. |
+| `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and a ranged data GET only for unread overlapping bytes. |
 | `read_range`, after commit | index LIST → metadata GET → one ranged data GET if the range overlaps the payload |
 | Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |
 | Follower poll, after caching committed metadata | deletion-marker GET, then at most one ranged data GET; cached terminal events do no I/O |

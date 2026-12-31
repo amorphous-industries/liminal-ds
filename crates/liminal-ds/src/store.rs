@@ -23,7 +23,8 @@ use crate::metadata::{ContentType, FeatherCompression, JsonCompression, SystemMe
 use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
     validate_item_name, ParsedObjectKey, PrefixEntry, parse_stream_event_key,
-    staging_entry_tail, staging_tail_prefix, stream_event_key, STAGING_ROOT, STREAM_EVENT_ROOT,
+    staging_entry_tail, staging_head_key_for_tail, staging_tail_prefix, stream_event_key,
+    STAGING_ROOT, STREAM_EVENT_ROOT,
 };
 use crate::version::LdsVersion;
 use crate::uri::{
@@ -427,7 +428,7 @@ impl LiminalDS {
                 let durable_length = match crate::stream::staged_length(
                     self.storages[layer_idx].as_ref(), &event.name, &event.version, &uri.to_string(),
                 ).await {
-                    Ok(length) => Some(length),
+                    Ok((length, _)) => Some(length),
                     Err(LiminalDsError::StagingMissing { .. }
                         | LiminalDsError::ItemNotFound { .. }
                         | LiminalDsError::Serialization(_)) => None,
@@ -463,7 +464,7 @@ impl LiminalDS {
                 let key = match entry {
                     StorageEntry::Key(key) | StorageEntry::Prefix(key) => key,
                 };
-                let Some((tail, is_head)) = staging_entry_tail(&key) else { continue };
+                let Some(tail) = staging_entry_tail(&key) else { continue };
                 if previous.as_deref() == Some(tail) {
                     continue;
                 }
@@ -471,8 +472,8 @@ impl LiminalDS {
                     tail: tail.to_string(), name: None, version: None,
                     state: StagedStreamState::Orphaned,
                 };
-                if is_head {
-                    let (name, version) = crate::stream::staged_identity(storage, &key, tail).await?;
+                let head_key = staging_head_key_for_tail(tail).expect("listing tail is valid");
+                if let Some((name, version)) = crate::stream::staged_identity(storage, &head_key, tail).await? {
                     stream.state = match storage.get(&stream_event_key(&name, &version)).await {
                         Ok(_) => if stream_index_status(storage, &name, &version).await?.is_some() {
                             StagedStreamState::Committed
@@ -502,6 +503,12 @@ impl LiminalDS {
             let prefix = staging_tail_prefix(tail).ok_or_else(|| LiminalDsError::InvalidParameter {
                 name: "tail".into(), reason: "expected 32 lowercase hexadecimal digits".into(),
             })?;
+            let head_key = staging_head_key_for_tail(tail).expect("tail was validated");
+            match storage.get(&head_key).await {
+                Ok(_) => yield head_key,
+                Err(StorageError::NotFound) => {},
+                Err(error) => Err(storage_error(error))?,
+            }
             let mut listing = storage.list(&prefix, None);
             while let Some(object) = listing.try_next().await.map_err(storage_error)? {
                 yield object.key;
@@ -527,7 +534,19 @@ impl LiminalDS {
         if self.stream_is_committed(index, &name, &version).await? {
             return self.stream_committed_size(index, &name, &version).await;
         }
-        crate::stream::staged_length(self.storages[index].as_ref(), &name, &version, uri).await
+        let staged = match crate::stream::staged_length(
+            self.storages[index].as_ref(), &name, &version, uri,
+        ).await {
+            Ok((length, hint)) if length >= hint => return Ok(length),
+            Ok((length, _)) => Ok(length),
+            Err(error @ LiminalDsError::StagingMissing { .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if self.stream_is_committed(index, &name, &version).await? {
+            self.stream_committed_size(index, &name, &version).await
+        } else {
+            staged
+        }
     }
 
     /// Streams raw bytes in `[start, end)`, clipped to the durable length.
@@ -544,21 +563,38 @@ impl LiminalDS {
                 return;
             }
             let storage = &self.storages[index];
-            if self.stream_is_committed(index, &name, &version).await? {
-                let size = self.stream_committed_size(index, &name, &version).await?;
-                let end = range.end.min(size);
-                if range.start < end {
-                    yield storage.get_range(&data_key(&version), range.start..end)
-                        .await.map_err(storage_error)?;
+            let mut offset = range.start;
+            if !self.stream_is_committed(index, &name, &version).await? {
+                let chunks = crate::stream::staged_range(
+                    storage.as_ref(), &name, &version, uri, range.clone(),
+                );
+                futures_util::pin_mut!(chunks);
+                let missing = loop {
+                    match chunks.try_next().await {
+                        Ok(Some(chunk)) => {
+                            offset += chunk.len() as u64;
+                            yield chunk;
+                            if offset >= range.end {
+                                return;
+                            }
+                        }
+                        Ok(None) => break None,
+                        Err(error @ LiminalDsError::StagingMissing { .. }) => break Some(error),
+                        Err(error) => Err(error)?,
+                    }
+                };
+                if !self.stream_is_committed(index, &name, &version).await? {
+                    if let Some(error) = missing {
+                        Err(error)?;
+                    }
+                    return;
                 }
-                return;
             }
-            let chunks = crate::stream::staged_range(
-                storage.as_ref(), &name, &version, uri, range,
-            );
-            futures_util::pin_mut!(chunks);
-            while let Some(chunk) = chunks.try_next().await? {
-                yield chunk;
+            let size = self.stream_committed_size(index, &name, &version).await?;
+            let end = range.end.min(size);
+            if offset < end {
+                yield storage.get_range(&data_key(&version), offset..end)
+                    .await.map_err(storage_error)?;
             }
         })
     }

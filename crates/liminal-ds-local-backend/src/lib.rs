@@ -468,8 +468,11 @@ impl Storage for LocalStorage {
                             continue;
                         }
                         let path = self.root.join(&key);
-                        let size = tokio::fs::metadata(&path).await
-                            .map_err(|error| io_error(&path, error))?.len();
+                        let size = match tokio::fs::metadata(&path).await {
+                            Ok(metadata) => metadata.len(),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                            Err(error) => Err(io_error(&path, error))?,
+                        };
                         yield StorageObject { key, size };
                     }
                     Some(StorageEntry::Prefix(prefix)) => {
@@ -773,33 +776,29 @@ mod tests {
             "objects/a0",
             "objects/zz",
         ]) {
-            let listed = storage
-                .list("objects/", Some(bound))
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            let expected = keys
-                .iter()
-                .filter(|key| **key > bound)
-                .map(|key| StorageObject {
-                    key: (*key).into(),
-                    size: 7,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(listed, expected, "bound {bound}");
+            let mut listed = storage.list("objects/", Some(bound));
+            for key in keys.iter().filter(|key| **key > bound) {
+                assert_eq!(
+                    listed.try_next().await.unwrap(),
+                    Some(StorageObject {
+                        key: (*key).into(),
+                        size: 7,
+                    }),
+                    "bound {bound}"
+                );
+            }
+            assert_eq!(listed.try_next().await.unwrap(), None, "bound {bound}");
         }
         storage.put("objects/zero", Bytes::new()).await.unwrap();
+        let mut listed = storage.list("objects/zero", None);
         assert_eq!(
-            storage
-                .list("objects/zero", None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap(),
-            vec![StorageObject {
+            listed.try_next().await.unwrap(),
+            Some(StorageObject {
                 key: "objects/zero".into(),
-                size: 0
-            }]
+                size: 0,
+            })
         );
+        assert_eq!(listed.try_next().await.unwrap(), None);
         assert!(matches!(
             storage.get("missing").await,
             Err(StorageError::NotFound)

@@ -87,27 +87,28 @@ pub(crate) fn parse_stream_event_key(key: &str) -> Option<ListEntry> {
     })
 }
 
-/// Returns the staging prefix covering exactly one fixed-width tail.
+/// Returns the segment directory prefix for one validated tail.
 pub(crate) fn staging_tail_prefix(tail: &str) -> Option<String> {
     if is_valid_tail(tail) {
-        Some(format!("{STAGING_ROOT}{tail}"))
+        Some(format!("{STAGING_ROOT}{tail}/"))
     } else {
         None
     }
 }
 
 /// Parses a head key or segment directory from a delimited staging listing.
-pub(crate) fn staging_entry_tail(key: &str) -> Option<(&str, bool)> {
+pub(crate) fn staging_entry_tail(key: &str) -> Option<&str> {
     let rest = key.strip_prefix(STAGING_ROOT)?;
-    let (tail, head) = if let Some(tail) = rest.strip_suffix(".head") {
-        (tail, true)
-    } else {
-        (rest.strip_suffix('/')?, false)
-    };
+    let tail = rest.strip_suffix(".head").or_else(|| rest.strip_suffix('/'))?;
     if !is_valid_tail(tail) {
         return None;
     }
-    Some((tail, head))
+    Some(tail)
+}
+
+/// Returns the staging identifier for an append stream.
+pub fn staging_tail(version: &LdsVersion) -> String {
+    version.tail().to_string()
 }
 
 /// Returns the prefix containing a stream's ordered segments.
@@ -132,7 +133,16 @@ pub(crate) fn staging_segment_end(version: &LdsVersion, key: &str) -> Option<u64
 
 /// Returns the durable head key for an append stream.
 pub fn staging_head_key(version: &LdsVersion) -> String {
-    format!("{STAGING_ROOT}{}.head", version.tail())
+    staging_head_key_for_tail(&staging_tail(version)).expect("version has a valid tail")
+}
+
+/// Returns the exact head key for a validated staging tail.
+pub(crate) fn staging_head_key_for_tail(tail: &str) -> Option<String> {
+    if is_valid_tail(tail) {
+        Some(format!("{STAGING_ROOT}{tail}.head"))
+    } else {
+        None
+    }
 }
 
 /// A parsed object key, representing either a live version or a deletion marker.
