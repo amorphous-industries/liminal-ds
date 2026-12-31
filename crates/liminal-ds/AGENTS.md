@@ -107,7 +107,35 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   version using the normal data → metadata → index commit order. Only after
   publication, best-effort disposal tagging marks every segment and the head for cleanup;
   cleanup failure must not undo the commit.
-- No stream readers or reopening/resuming streams in this scope.
+- `durable_length(uri)` returns the durable byte length before or after commit.
+  `read_range(uri, start..end)` streams raw byte chunks, clipped to the durable
+  length, holding only one segment's overlapping bytes at a time. Empty ranges
+  validate the URI, then yield nothing and perform no I/O. Neither method follows
+  or polls a writer.
+- Both require an absolute, versioned `lds://` URI (such as `writer.uri().to_string()`).
+  Relative or unversioned input is `InvalidLdsUri`; an unmatched root is
+  `ReadLayerMismatch`. The longest matching layer root owns all reads; these
+  operations do not merge layers. Each nonempty read first makes one narrow
+  index LIST; a deletion marker returns `ItemNotFound`.
+- Committed length costs that LIST plus one metadata GET. A committed range
+  adds one ranged data GET if it overlaps the payload. Uncommitted length adds
+  one head GET and one segment LIST when the hint is correct, seeking directly
+  to the hinted segment, regardless of earlier stream length. A zero or
+  ahead-of-segments hint lists from the start; an ahead hint needs a second LIST.
+  Listings paginate if necessary. Staged length checks validate the decoded
+  head's name and full version, returning `ItemNotFound` on mismatch. A missing
+  head requires an exact name/version event GET: a missing event returns
+  `ItemNotFound`; an existing event returns `StagingMissing`.
+- Nonempty staged ranged reads cost one index LIST plus one fixed exact
+  name/version event GET (returning `ItemNotFound` if absent), then one segment
+  LIST seeking strictly after the start-offset key and one ranged GET per
+  overlapping segment. Requests depend
+  on the requested segments/pages, not preceding stream length. No head read or
+  scan from the beginning is needed.
+- `StagingMissing { uri }` means staging segments are missing or not contiguous
+  (also returned when a start event exists without its head). Length checks
+  contiguity over the listed suffix; range reads check it over the requested
+  span. No reopening/resuming streams is provided.
 
 ## Tests
 

@@ -1,13 +1,15 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_stream::try_stream;
 use bytes::{Bytes, BytesMut};
-use futures_util::{future::BoxFuture, stream, StreamExt, TryStreamExt};
+use futures_util::{future::BoxFuture, stream, Stream, StreamExt, TryStreamExt};
 use liminal_ds_storage::{Storage, StorageError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::object_key::{
-    data_key, staging_head_key, staging_prefix, staging_segment_key, stream_event_key,
+    data_key, staging_head_key, staging_prefix, staging_segment_end, staging_segment_key,
+    stream_event_key,
 };
 use crate::store::publish_version;
 use crate::{ContentType, Layer, LdsUri, LdsVersion, LiminalDsError, SystemMetadata};
@@ -22,11 +24,120 @@ struct PendingSegment {
     attempt: Option<BoxFuture<'static, Result<(), LiminalDsError>>>,
 }
 
-#[derive(Serialize)]
-struct Head<'a> {
+#[derive(Serialize, Deserialize)]
+struct Head<N, V> {
+    name: N,
+    version: V,
+    length: u64,
+}
+
+fn stream_segment_bounds(
+    version: &LdsVersion,
+    object: &liminal_ds_storage::StorageObject,
+    uri: &str,
+) -> Result<(u64, u64), LiminalDsError> {
+    let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
+    let end = staging_segment_end(version, &object.key).ok_or_else(missing)?;
+    let start = end.checked_sub(object.size).ok_or_else(missing)?;
+    if start == end {
+        return Err(missing());
+    }
+    Ok((start, end))
+}
+
+async fn require_start_event(
+    storage: &dyn Storage,
+    name: &str,
+    version: &LdsVersion,
+) -> Result<(), LiminalDsError> {
+    storage.get(&stream_event_key(name, version)).await.map_err(|error| match error {
+        StorageError::NotFound => LiminalDsError::ItemNotFound { name: name.to_string() },
+        other => storage_error(other),
+    })?;
+    Ok(())
+}
+
+pub(crate) async fn staged_length(
+    storage: &dyn Storage,
+    name: &str,
+    version: &LdsVersion,
+    uri: &str,
+) -> Result<u64, LiminalDsError> {
+    let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
+    let bytes = match storage.get(&staging_head_key(version)).await {
+        Ok(bytes) => bytes,
+        Err(StorageError::NotFound) => {
+            require_start_event(storage, name, version).await?;
+            return Err(missing());
+        }
+        Err(error) => return Err(storage_error(error)),
+    };
+    let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
+    if head.name != name || head.version != *version {
+        return Err(LiminalDsError::ItemNotFound { name: name.to_string() });
+    }
+    let hint = head.length;
+    let prefix = staging_prefix(version);
+    let seek = staging_segment_key(version, hint.saturating_sub(1));
+    let mut listing = storage.list(&prefix, if hint > 0 { Some(&seek) } else { None });
+    let mut first = listing.try_next().await.map_err(storage_error)?;
+    let mut previous = Some(0);
+    if hint > 0 {
+        let hint_key = staging_segment_key(version, hint);
+        if first.as_ref().is_some_and(|object| object.key == hint_key) {
+            // The hinted segment anchors this suffix; its predecessors aren't scanned.
+            previous = None;
+        } else {
+            listing = storage.list(&prefix, None);
+            first = listing.try_next().await.map_err(storage_error)?;
+        }
+    }
+    let mut length = 0;
+    while let Some(object) = first {
+        let (start, end) = stream_segment_bounds(version, &object, uri)?;
+        if previous.is_some_and(|offset| offset != start) {
+            return Err(missing());
+        }
+        length = end;
+        previous = Some(end);
+        first = listing.try_next().await.map_err(storage_error)?;
+    }
+    Ok(length)
+}
+
+pub(crate) fn staged_range<'a>(
+    storage: &'a dyn Storage,
     name: &'a str,
     version: &'a LdsVersion,
-    length: u64,
+    uri: &'a str,
+    range: Range<u64>,
+) -> impl Stream<Item = Result<Bytes, LiminalDsError>> + Send + 'a {
+    try_stream! {
+        require_start_event(storage, name, version).await?;
+        let prefix = staging_prefix(version);
+        let seek = staging_segment_key(version, range.start);
+        let mut listing = storage.list(&prefix, Some(&seek));
+        let mut offset = range.start;
+        let mut first = true;
+        while let Some(object) = listing.try_next().await.map_err(storage_error)? {
+            let (start, end) = stream_segment_bounds(version, &object, uri)?;
+            if (first && start > offset) || (!first && start != offset) {
+                Err(LiminalDsError::StagingMissing { uri: uri.to_string() })?;
+            }
+            first = false;
+            let stop = range.end.min(end);
+            let bytes = storage.get_range(&object.key, (offset - start)..(stop - start))
+                .await.map_err(|error| match error {
+                    StorageError::NotFound => LiminalDsError::StagingMissing { uri: uri.to_string() },
+                    other => storage_error(other),
+                })?;
+            yield bytes;
+            if end >= range.end {
+                break;
+            }
+            offset = end;
+        }
+    }
 }
 
 /// An unpublished append stream, owned independently of its store.

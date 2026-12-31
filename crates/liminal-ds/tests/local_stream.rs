@@ -6,7 +6,7 @@ use liminal_ds::{
         data_key, metadata_key, object_key, staging_head_key, staging_prefix, staging_segment_key,
         stream_event_key,
     },
-    ContentType, LdsUri, LdsVersion, LiminalDS,
+    ContentType, LdsUri, LdsVersion, LiminalDS, LiminalDsError,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -141,6 +141,137 @@ async fn local_stream_sync_and_commit_round_trip() {
         (name, version, 0)
     );
     assert!(entries.try_next().await.unwrap().is_none());
+}
+
+async fn assert_stream_ranges(store: &LiminalDS, uri: &str) {
+    assert_eq!(store.durable_length(uri).await.unwrap(), 12);
+    for (range, expected) in [
+        (1..3, b"bc".as_slice()),
+        (0..12, b"abcDEFGHijkl".as_slice()),
+        (4..10, b"EFGHij".as_slice()),
+        (10..20, b"kl".as_slice()),
+        (12..20, b"".as_slice()),
+        (20..25, b"".as_slice()),
+        (4..4, b"".as_slice()),
+    ] {
+        let bytes = store
+            .read_range(uri, range.clone())
+            .try_fold(Vec::new(), |mut bytes, chunk| async move {
+                bytes.extend_from_slice(&chunk);
+                Ok(bytes)
+            })
+            .await
+            .unwrap();
+        assert_eq!(bytes, expected, "range {range:?}");
+    }
+}
+
+#[tokio::test]
+async fn local_stream_ranges_before_and_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let root = format!("file://{}", nested.canonicalize().unwrap().to_str().unwrap());
+    let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
+    let mut writer = store
+        .create_stream("ranges", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let uri = writer.uri().to_string();
+    let version = *writer.version();
+    for segment in [b"abc".as_slice(), b"DEFGH".as_slice(), b"ijkl".as_slice()] {
+        writer.append(segment);
+        writer.sync().await.unwrap();
+    }
+    // Resolve the writer's URI on a separately opened store with nested roots.
+    // The shorter root must not turn the item name into "nested/ranges".
+    let reader = LiminalDS::new(vec![file_root(&dir), root]).await.unwrap();
+    assert_stream_ranges(&reader, &uri).await;
+
+    for invalid in [
+        format!("ranges?version={version}"),
+        uri.split_once('?').unwrap().0.to_string(),
+    ] {
+        assert!(matches!(
+            reader.durable_length(&invalid).await,
+            Err(LiminalDsError::InvalidLdsUri { .. })
+        ));
+        for range in [0..0, 0..1] {
+            assert!(matches!(
+                reader.read_range(&invalid, range).try_next().await,
+                Err(LiminalDsError::InvalidLdsUri { .. })
+            ));
+        }
+    }
+    let unmatched = format!("lds://s3:unmatched-root/ranges?version={version}");
+    assert!(matches!(
+        reader.durable_length(&unmatched).await,
+        Err(LiminalDsError::ReadLayerMismatch { .. })
+    ));
+    for range in [0..0, 0..1] {
+        assert!(matches!(
+            reader.read_range(&unmatched, range).try_next().await,
+            Err(LiminalDsError::ReadLayerMismatch { .. })
+        ));
+    }
+    writer.commit().await.unwrap();
+    assert_stream_ranges(&reader, &uri).await;
+    store.delete("ranges", &version).await.unwrap();
+    assert!(matches!(
+        reader.durable_length(&uri).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+    assert!(matches!(
+        reader.read_range(&uri, 0..12).try_next().await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn local_stream_length_hints_and_segment_contiguity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let mut writer = store
+        .create_stream("hints", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let uri = writer.uri().to_string();
+    let version = *writer.version();
+    for segment in [b"abc".as_slice(), b"DEFGH".as_slice(), b"ijkl".as_slice()] {
+        writer.append(segment);
+        writer.sync().await.unwrap();
+    }
+    let head = dir.path().join(staging_head_key(&version));
+    let write_head = |length| {
+        fs::write(
+            &head,
+            serde_json::to_vec(&json!({"name": "hints", "version": version, "length": length}))
+                .unwrap(),
+        )
+        .unwrap();
+    };
+    write_head(3);
+    assert_eq!(store.durable_length(&uri).await.unwrap(), 12);
+
+    write_head(12);
+    let last = dir.path().join(staging_segment_key(&version, 12));
+    fs::remove_file(&last).unwrap();
+    assert_eq!(store.durable_length(&uri).await.unwrap(), 8);
+
+    fs::write(last, b"ijkl").unwrap();
+    fs::remove_file(dir.path().join(staging_segment_key(&version, 8))).unwrap();
+    // A lagging hint makes the length lookup traverse the missing middle segment.
+    write_head(3);
+    assert!(matches!(
+        store.durable_length(&uri).await,
+        Err(LiminalDsError::StagingMissing { .. })
+    ));
+    let mut chunks = store.read_range(&uri, 1..12);
+    assert_eq!(chunks.try_next().await.unwrap().unwrap().as_ref(), b"bc");
+    assert!(matches!(
+        chunks.try_next().await,
+        Err(LiminalDsError::StagingMissing { .. })
+    ));
 }
 
 #[tokio::test]

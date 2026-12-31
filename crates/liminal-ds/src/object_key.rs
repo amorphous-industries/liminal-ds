@@ -83,6 +83,16 @@ pub fn staging_segment_key(version: &LdsVersion, end: u64) -> String {
     format!("{}{end:020}", staging_prefix(version))
 }
 
+/// Parses a stream segment's exclusive end offset.
+pub(crate) fn staging_segment_end(version: &LdsVersion, key: &str) -> Option<u64> {
+    let prefix = staging_prefix(version);
+    let end = key.strip_prefix(&prefix)?;
+    if end.len() != 20 || !end.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    end.parse().ok()
+}
+
 /// Returns the durable head key for an append stream.
 pub fn staging_head_key(version: &LdsVersion) -> String {
     format!("staging/{}.head", version.tail())

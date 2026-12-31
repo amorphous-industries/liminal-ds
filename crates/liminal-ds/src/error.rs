@@ -20,6 +20,9 @@ pub enum LiminalDsError {
     #[error("Item not found: '{name}'")]
     ItemNotFound { name: String },
 
+    #[error("Stream staging is missing or not contiguous: '{uri}'")]
+    StagingMissing { uri: String },
+
     #[error("Unsupported content type: '{content_type}'")]
     UnsupportedContentType { content_type: String },
 

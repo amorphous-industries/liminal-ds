@@ -1,4 +1,5 @@
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -273,6 +274,93 @@ impl LiminalDS {
             Arc::clone(&self.storages[layer_idx]), layer.clone(), name,
             content_type, user_metadata,
         ).await
+    }
+
+    fn resolve_stream_target(&self, input: &str) -> Result<(usize, String, LdsVersion), LiminalDsError> {
+        let uri = LdsUri::parse(input)?;
+        if !uri.is_absolute() || !uri.is_versioned() {
+            return Err(LiminalDsError::InvalidLdsUri {
+                value: input.to_string(),
+                reason: "stream reads require an absolute, versioned lds:// URI".into(),
+            });
+        }
+        let (index, _, name) = uri.resolve_best_layer(&self.layers)
+            .ok_or_else(|| LiminalDsError::ReadLayerMismatch { uri: input.to_string() })?;
+        validate_item_name(&name)?;
+        Ok((index, name, uri.version.expect("versioned URI")))
+    }
+
+    async fn stream_is_committed(
+        &self,
+        index: usize,
+        name: &str,
+        version: &LdsVersion,
+    ) -> Result<bool, LiminalDsError> {
+        let key = object_key(name, version);
+        let deleted = deletion_key(name, version);
+        let mut listing = self.storages[index].list(&key, None);
+        let mut committed = false;
+        while let Some(object) = listing.try_next().await.map_err(storage_error)? {
+            if object.key == deleted {
+                return Err(LiminalDsError::ItemNotFound { name: name.to_string() });
+            }
+            committed |= object.key == key;
+        }
+        Ok(committed)
+    }
+
+    async fn stream_committed_size(
+        &self,
+        index: usize,
+        name: &str,
+        version: &LdsVersion,
+    ) -> Result<u64, LiminalDsError> {
+        let bytes = self.get_object_bytes(index, &metadata_key(version), name).await?;
+        let metadata: SystemMetadata = serde_json::from_slice(&bytes)?;
+        Ok(metadata.size)
+    }
+
+    /// Returns a stream's durable length on the layer named by its absolute,
+    /// versioned URI, before or after commit. A head is only a seek hint.
+    pub async fn durable_length(&self, uri: &str) -> Result<u64, LiminalDsError> {
+        let (index, name, version) = self.resolve_stream_target(uri)?;
+        if self.stream_is_committed(index, &name, &version).await? {
+            return self.stream_committed_size(index, &name, &version).await;
+        }
+        crate::stream::staged_length(self.storages[index].as_ref(), &name, &version, uri).await
+    }
+
+    /// Streams raw bytes in `[start, end)`, clipped to the durable length.
+    /// Requires an absolute, versioned URI. Empty ranges validate it but perform no I/O.
+    /// Uncommitted reads seek directly to the first overlapping segment.
+    pub fn read_range<'a>(
+        &'a self,
+        uri: &'a str,
+        range: Range<u64>,
+    ) -> futures_util::stream::BoxStream<'a, Result<Bytes, LiminalDsError>> {
+        Box::pin(try_stream! {
+            let (index, name, version) = self.resolve_stream_target(uri)?;
+            if range.start >= range.end {
+                return;
+            }
+            let storage = &self.storages[index];
+            if self.stream_is_committed(index, &name, &version).await? {
+                let size = self.stream_committed_size(index, &name, &version).await?;
+                let end = range.end.min(size);
+                if range.start < end {
+                    yield storage.get_range(&data_key(&version), range.start..end)
+                        .await.map_err(storage_error)?;
+                }
+                return;
+            }
+            let chunks = crate::stream::staged_range(
+                storage.as_ref(), &name, &version, uri, range,
+            );
+            futures_util::pin_mut!(chunks);
+            while let Some(chunk) = chunks.try_next().await? {
+                yield chunk;
+            }
+        })
     }
 
     /// Fetches an object using a layer-relative key and returns its body bytes.
