@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use liminal_ds::{feather, ContentType, LiminalDS};
+use liminal_ds::{feather, ContentType, JsonCompression, LiminalDS};
 use serde_json::{json, Value};
 
 struct TempDir(PathBuf);
@@ -37,7 +37,6 @@ fn rejects_invalid_command_arguments() {
         vec!["rm", "item", "--all-versions", "--hard"],
         vec!["rm", "item", "-R", "--dry-run"],
         vec!["ls", "--uncommitted", "-R"],
-        vec!["cat", "item", "--range", "2..7"],
     ];
     for args in rejected {
         let result = Command::new(env!("CARGO_BIN_EXE_lds"))
@@ -124,6 +123,42 @@ async fn local_stream_commands() -> Result<(), Box<dyn std::error::Error>> {
         let range = run(&["cat", uri, "--range", "2..7"]);
         assert_eq!(range.stdout, b"\0def\xff");
         assert!(range.stderr.is_empty());
+    }
+
+    let json_name = "items/document";
+    let binary_name = "items/binary";
+    store
+        .put_json(
+            json_name,
+            &json!({"message": "stored bytes, not decoded JSON"}),
+            JsonCompression::Zstd,
+            json!({}),
+        )
+        .await?;
+    store
+        .put(binary_name, b"ab\0def\xffhij".as_slice().into(), binary_type(), json!({}))
+        .await?;
+    let download = files.0.join("range.bin");
+    let download_path = download.to_str().expect("temporary path is UTF-8");
+    for name in [json_name, binary_name] {
+        let (stored, meta, _) = store.get(name, None).await?;
+        let version = meta.version.to_string();
+        for options in [vec![], vec!["--version", version.as_str()]] {
+            let mut args = vec!["cat", "--range", "2..7", name];
+            args.extend(options);
+            let range = run(&args);
+            assert_eq!(range.stdout, stored[2..7]);
+            assert!(range.stderr.is_empty());
+        }
+        let result = run(&["--json", "get", "--range", "2..7", name, "-o", download_path]);
+        assert_eq!(std::fs::read(&download)?, stored[2..7]);
+        assert!(result.stderr.is_empty());
+        let record: Value = serde_json::from_slice(&result.stdout)?;
+        let info = run(&["--json", "info", name]);
+        assert_eq!(record, json!({
+            "file": download_path,
+            "metadata": serde_json::from_slice::<Value>(&info.stdout)?,
+        }));
     }
 
     let preview = run(&["--json", "purge-staging", "--dry-run"]);

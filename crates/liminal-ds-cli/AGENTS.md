@@ -60,11 +60,21 @@ Per-version failures keep the existing exit status; terminal errors propagate.
 be combined with `-l`, `-a`, `-R` or `--limit` (exit code 2).
 
 `lds cat URI` prints an uncommitted stream's durable bytes when URI is absolute
-and versioned and `--version` is absent. `lds cat --range START..END URI`
-prints raw bytes in `[START, END)` for an uncommitted or committed stream,
-clipped to its durable length. The range requires an absolute, versioned URI
-and cannot be combined with `--version`; invalid targets exit with code 2.
-Other `cat` targets retain their content-type rendering.
+and versioned and `--version` is absent.
+`lds cat --range START..END NAME [--version V]` accepts any item target and
+prints stored bytes in `[START, END)`, clipped to payload size, without decoding
+or decompression. For an absolute, versioned URI with no `--version`, an
+uncommitted stream instead uses
+`read_range`, clipped to its durable length. Every other ranged target uses
+`store.stream`; the CLI writes each chunk as it arrives. Without `--range`,
+`cat` retains its current behavior, including content-type rendering for
+committed items.
+
+`lds get --range START..END NAME -o FILE [--version V]` uses `store.stream`
+and writes each chunk directly to the file, raw and never decoded, then prints
+the same output record as an unranged `get`. It cannot read uncommitted append
+streams. Both commands use the same `START..END` parser; suffix and open-ended
+ranges are not supported. `get` without `--range` keeps its existing behavior.
 
 `lds purge-staging [--dry-run]` cleans staging in the default store.
 `lds abandon URI [--dry-run]` abandons one stream; its writer must be gone.

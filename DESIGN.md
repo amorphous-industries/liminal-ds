@@ -454,13 +454,23 @@ is a file operation, so the difference between paths matters little.
 | `get(name)`, latest | 3: LIST of the item's versions → metadata GET → data GET. The LIST grows with the item's history. |
 | `get(name, version)` | 3: a narrow LIST of that version's keys → metadata GET → data GET |
 | `get_metadata` | the same minus the data GET |
+| `stream(name, version, range)` | `get_metadata` cost, then one ranged data GET per chunk of at most 8 MiB; empty clipped ranges make no data requests |
 | `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
-| `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and a ranged data GET only for unread overlapping bytes. |
-| `read_range`, after commit | index LIST → metadata GET → one ranged data GET if the range overlaps the payload |
+| `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and one ranged data GET per chunk of at most 8 MiB, only for unread overlapping bytes. |
+| `read_range`, after commit | index LIST → metadata GET → one ranged data GET per chunk of at most 8 MiB if the range overlaps the payload |
 | Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |
 | Follower poll, after caching committed metadata | deletion-marker GET, then at most one ranged data GET; cached terminal events do no I/O |
 | `list`, `get_history` | one paginated LIST per layer, merged as it streams. With metadata: one GET per entry, run concurrently. |
+
+`stream` resolves and pins a live committed version before returning metadata,
+its serving layer and a lazy stream of stored bytes. It does not decode or
+decompress any content type. Its optional half-open range is clipped to metadata
+size; no range means the whole payload. Each chunk is requested only when polled,
+without rechecking liveness. The same private committed-read helper serves
+`stream` and `read_range`; one crate-private 8 MiB chunk-size constant also
+bounds committed follower reads. Uncommitted append streams have no index key
+and cannot be read with `stream`.
 
 The batch reads run single-item reads concurrently, 64 at a time by default.
 

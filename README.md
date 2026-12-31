@@ -525,6 +525,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `get_feather` | Read Feather as RecordBatch |
 | | `get_dataframe` | Read Feather as pandas DataFrame (Python only) |
 | | `get_metadata` | Read metadata without fetching the data payload |
+| | `stream` | Read stored bytes whole or by half-open range as lazy chunks of at most 8 MiB, with metadata and serving layer; no decoding or decompression (Rust only) |
 | **Batch read** | `batch_get` | Batch read with auto-deserialization (Python only) |
 | | `batch_get_raw` | Batch read raw bytes |
 | | `batch_get_json` | Batch read JSON (Python only) |
@@ -555,12 +556,19 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
   writers. It cannot be combined with `-l`, `-a`, `-R` or `--limit`.
 - `lds cat URI` prints an unpublished stream's durable bytes when the URI is
   absolute and versioned and `--version` is absent.
-- `lds cat --range START..END URI` prints raw bytes in `[START, END)`, clipped
-  to durable length, before or after commit. It requires an absolute, versioned
-  URI and cannot be combined with `--version`.
+- `lds cat --range START..END NAME [--version V]` accepts any item target,
+  including names and `lds://` URIs, and prints stored bytes in `[START, END)`,
+  clipped to payload size. An absolute, versioned URI with no `--version` can
+  also read an uncommitted stream, clipped to its durable length.
+- `lds get --range START..END NAME -o FILE [--version V]` writes the stored
+  bytes in `[START, END)` directly to the file as chunks arrive, then prints
+  the same output record as an unranged `get`. It reads committed items only.
 
-Stream output is raw, flushed chunk by chunk, without decoding, JSON wrapping or
-added newlines. Other `cat` targets keep their content-type rendering.
+Ranges are raw: compressed JSON stays compressed, and no content type is decoded.
+Both range forms require explicit start and end offsets; suffix and open-ended
+ranges are not supported. Streaming `cat` output is flushed chunk by chunk,
+without JSON wrapping or added newlines. Without `--range`, `cat` keeps its
+content-type rendering for committed items and `get` keeps its existing behavior.
 Uncommitted discovery emits one record at a time (JSONL with `--json`). If the
 length check detects missing or malformed staging, length is unavailable (`-`
 in text, `null` in JSONL); other errors propagate. A numeric length does not
@@ -655,7 +663,7 @@ Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
 
 | Operation | S3 actions |
 |---|---|
-| Reads: `get`, `list`, history, `read_range`, following | `s3:ListBucket`, `s3:GetObject` |
+| Reads: `get`, `stream`, `list`, history, `read_range`, following | `s3:ListBucket`, `s3:GetObject` |
 | Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
 | Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
 | Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |
