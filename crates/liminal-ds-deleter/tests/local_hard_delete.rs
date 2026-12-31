@@ -4,9 +4,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use liminal_ds::object_key::{data_key, metadata_key, object_key};
+use liminal_ds::object_key::{
+    data_key, metadata_key, object_key, staging_head_key, staging_prefix, stream_event_key,
+};
 use liminal_ds::{ContentType, LiminalDS};
-use liminal_ds_deleter::{hard_delete, HardDeleteStatus};
+use liminal_ds_deleter::{
+    abandon_stream, hard_delete, purge_staging, HardDeleteError, HardDeleteStatus, StagingStatus,
+};
 
 // Include directory entries and file contents so a dry run must leave everything intact.
 fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -39,18 +43,34 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
         .await
         .unwrap();
     let mut versions = Vec::new();
-    for _ in 0..3 {
-        let metadata = store
-            .put(
-                "nested/item",
-                Bytes::from_static(b"payload"),
-                ContentType::Binary {
-                    mime_type: "application/octet-stream".to_string(),
-                },
-                serde_json::Value::Null,
-            )
-            .await
-            .unwrap();
+    for index in 0..3 {
+        let metadata = if index == 0 {
+            let (mut writer, _reader) = store
+                .create_stream(
+                    "nested/item",
+                    ContentType::Binary {
+                        mime_type: "application/octet-stream".to_string(),
+                    },
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            writer.append(b"payload");
+            writer.sync().await.unwrap();
+            writer.commit().await.unwrap()
+        } else {
+            store
+                .put(
+                    "nested/item",
+                    Bytes::from_static(b"payload"),
+                    ContentType::Binary {
+                        mime_type: "application/octet-stream".to_string(),
+                    },
+                    serde_json::Value::Null,
+                )
+                .await
+                .unwrap()
+        };
         versions.push(metadata);
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -86,7 +106,7 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
         let HardDeleteStatus::Planned { key_count } = outcome.result else {
             panic!("expected a planned version");
         };
-        assert_eq!(key_count, 4);
+        assert_eq!(key_count, 5);
         planned += 1;
         planned_keys += key_count;
     }
@@ -113,12 +133,16 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
     }
     assert_eq!(removed, 3);
     assert_eq!(deleted_keys, planned_keys);
+    for metadata in &versions {
+        assert!(!path.join(stream_event_key("nested/item", &metadata.version)).exists());
+    }
     assert_eq!(
         store.get("keep", None).await.unwrap().0,
         Bytes::from_static(b"keep this")
     );
 
-    // Only the unrelated item's files remain, with no nested directories left behind.
+    // Only the unrelated item's published files remain in these directories.
+    // Committed staging is handled separately by purge_staging.
     for key in [
         object_key("keep", &keep.version),
         data_key(&keep.version),
@@ -133,6 +157,135 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
             .collect();
         assert_eq!(remaining, vec![path.join(relative)]);
     }
+}
+
+#[tokio::test]
+async fn purge_staging_keeps_open_streams_and_removes_committed_and_orphaned_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let store = LiminalDS::new(vec![format!("file://{}", path.display())])
+        .await
+        .unwrap();
+    let mut streams = Vec::new();
+    for name in ["open", "committed", "orphan"] {
+        let (mut writer, _reader) = store
+            .create_stream(
+                name,
+                ContentType::Binary {
+                    mime_type: "application/octet-stream".into(),
+                },
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+        writer.append(b"first");
+        writer.sync().await.unwrap();
+        writer.append(b"second");
+        writer.sync().await.unwrap();
+        streams.push(writer);
+    }
+    let orphan = streams.pop().unwrap();
+    let committed = streams.pop().unwrap();
+    let open = streams.pop().unwrap();
+    let versions = [*open.version(), *committed.version(), *orphan.version()];
+    let open_uri = open.uri().to_string();
+    committed.commit().await.unwrap();
+    fs::remove_file(path.join(stream_event_key("orphan", orphan.version()))).unwrap();
+    let before = snapshot(&path);
+
+    let mut dry = purge_staging(&store, true).await.unwrap();
+    let mut planned = 0;
+    let mut kept = 0;
+    while let Some(outcome) = dry.try_next().await.unwrap() {
+        if outcome.version == Some(versions[0]) {
+            kept += 1;
+            assert!(matches!(outcome.result, StagingStatus::Kept));
+        } else {
+            assert!(matches!(outcome.result, StagingStatus::Planned { key_count: 3 }));
+            planned += 1;
+        }
+    }
+    assert_eq!((kept, planned), (1, 2));
+    assert_eq!(snapshot(&path), before);
+
+    let mut real = purge_staging(&store, false).await.unwrap();
+    let mut removed = 0;
+    let mut kept = 0;
+    while let Some(outcome) = real.try_next().await.unwrap() {
+        if outcome.version == Some(versions[0]) {
+            kept += 1;
+            assert!(matches!(outcome.result, StagingStatus::Kept));
+        } else {
+            let StagingStatus::Removed { keys_deleted, failed_keys, failed_key_count } = outcome.result else {
+                panic!("expected removed staging");
+            };
+            assert_eq!(keys_deleted, 3);
+            assert!(failed_keys.is_empty());
+            assert_eq!(failed_key_count, 0);
+            removed += 1;
+        }
+    }
+    assert_eq!((kept, removed), (1, 2));
+    // Purging removes only staging, not the committed data or its start event.
+    let expected: Vec<_> = before.into_iter().filter(|(key, _)| {
+        ![versions[1], versions[2]].iter().any(|version| {
+            key.starts_with(staging_prefix(version).trim_end_matches('/'))
+                || key == Path::new(&staging_head_key(version))
+        })
+    }).collect();
+    assert_eq!(snapshot(&path), expected);
+    let chunks: Vec<_> = store.read_range(&open_uri, 0..11).try_collect().await.unwrap();
+    assert_eq!(chunks.concat(), b"firstsecond");
+    assert_eq!(store.get("committed", None).await.unwrap().0.as_ref(), b"firstsecond");
+}
+
+#[tokio::test]
+async fn abandon_stream_plans_then_removes_open_stream_and_refuses_committed_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let store = LiminalDS::new(vec![format!("file://{}", path.display())])
+        .await
+        .unwrap();
+    let (mut writer, _reader) = store.create_stream(
+        "open",
+        ContentType::Binary { mime_type: "application/octet-stream".into() },
+        serde_json::Value::Null,
+    ).await.unwrap();
+    writer.append(b"payload");
+    writer.sync().await.unwrap();
+    let version = *writer.version();
+    let uri = writer.uri().to_string();
+    drop(writer);
+    let before = snapshot(&path);
+    let dry = abandon_stream(&store, &uri, true).await.unwrap();
+    assert!(matches!(dry.result, StagingStatus::Planned { key_count: 3 }));
+    assert_eq!(snapshot(&path), before);
+
+    let real = abandon_stream(&store, &uri, false).await.unwrap();
+    assert_eq!(real.name.as_deref(), Some("open"));
+    assert_eq!(real.version, Some(version));
+    let StagingStatus::Removed { keys_deleted, failed_keys, failed_key_count } = real.result else {
+        panic!("expected abandoned stream");
+    };
+    assert_eq!(keys_deleted, 3);
+    assert!(failed_keys.is_empty());
+    assert_eq!(failed_key_count, 0);
+    assert!(!path.join(stream_event_key("open", &version)).exists());
+    assert!(!path.join(staging_head_key(&version)).exists());
+    assert!(!path.join(staging_prefix(&version)).exists());
+    assert!(store.list_uncommitted_streams(None).try_next().await.unwrap().is_none());
+
+    let (mut committed, _reader) = store.create_stream(
+        "committed",
+        ContentType::Binary { mime_type: "application/octet-stream".into() },
+        serde_json::Value::Null,
+    ).await.unwrap();
+    committed.append(b"keep");
+    let uri = committed.uri().to_string();
+    committed.commit().await.unwrap();
+    let before = snapshot(&path);
+    assert!(matches!(abandon_stream(&store, &uri, false).await, Err(HardDeleteError::InvalidTarget(_))));
+    assert_eq!(snapshot(&path), before);
 }
 
 #[tokio::test]
@@ -168,7 +321,7 @@ async fn hard_delete_removes_versions_across_multiple_batches() {
         else {
             panic!("expected a removed version");
         };
-        assert_eq!(keys_deleted.len(), 4);
+        assert_eq!(keys_deleted.len(), 5);
         assert!(failed_keys.is_empty());
         removed += 1;
     }

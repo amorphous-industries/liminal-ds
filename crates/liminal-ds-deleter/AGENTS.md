@@ -14,8 +14,10 @@ Disable default features for local-only deletion without the AWS SDK. Without
 
 ## API and boundaries
 
-Its public API is `hard_delete(store, target, dry_run)`, `HardDeleteOutcome`,
-`HardDeleteStatus` and `HardDeleteError`. It accepts a prefix, item name or
+Its public API includes `hard_delete(store, target, dry_run)`, `HardDeleteOutcome`,
+`HardDeleteStatus`, `purge_staging(store, dry_run)`,
+`abandon_stream(store, uri, dry_run)`, `StagingOutcome`, `StagingStatus` and
+`HardDeleteError`. Hard deletion accepts a prefix, item name or
 unversioned absolute `lds://s3:{bucket}/{path}` or `lds://file:/abs/path/item`
 URI for a store with exactly one S3 or `file://` layer. Validation errors are
 returned up front. Success returns a stream of per-version outcomes: removed
@@ -30,7 +32,7 @@ enumerate versions and write logical deletion markers. It decides which keys
 to remove and in what order, then calls the backend crates' `hard-delete`
 functions to remove S3 objects and local files. It never reaches S3 or the
 filesystem itself and has no AWS client of its own. The local backend prunes
-empty directories beneath `objects/`, `metadata/`, and `data/`, preserving
+empty directories beneath the layout roots, preserving
 those layout roots and the store root. Only the deleter enables the backend
 `hard-delete` features. All-local deletion does not require AWS credentials.
 It is not exposed to Python.
@@ -44,15 +46,35 @@ Hard deletion streams (see "Scale" in the
   is never removed, including one whose marker failed or a concurrent new write;
   it produces a skipped outcome.
 - Deleted versions form batches of at most 250. Remove all index keys first and
-  wait, then remove marker, metadata and data keys only for versions whose index
-  removal succeeded.
+  wait, then remove stream start events only for versions whose index removal
+  succeeded. Wait again, then remove marker, metadata and data only for versions
+  whose index and event removals both succeeded. This keeps deleted streams
+  deleted during partial removal. Absent start events need no lookup.
   Prune empty local directories for each batch's removed keys.
 - Dry runs skip phase 1 and stream plans instead of removing keys.
 - Memory stays bounded by one batch plus listing state; outcomes are streamed,
   never accumulated with the target.
 
+## Staging cleanup
+
+Both cleanup functions require exactly one layer and use the same backend
+checks as hard deletion. `purge_staging` streams one `StagingOutcome` per
+stream: uncommitted staging is always kept; committed and orphaned staging is
+removed. It touches only `staging/`, never publication keys or start events.
+
+`abandon_stream` accepts an absolute, versioned stream URI and requires its
+status to be uncommitted. The caller must know that the writer is gone; this
+operation does not coordinate with writers. It returns one `StagingOutcome`,
+removing the start event first and then staging. If event removal fails, staging
+is untouched. An interrupted run can leave orphaned staging for a later purge.
+
+Cleanup streams keys through batches of at most 1,000, never collecting a
+stream's keys or the list of streams. Removed outcomes report a successful-key
+count, the total failed-key count and a sample of at most 1,000 failed keys.
+Listing and request failures stop work with an error. Dry runs write nothing
+and report planned key counts; abandonment includes the start event in its count.
+
 ## Tests
 
-- `cargo test -p liminal-ds-deleter --lib` runs the key-planning unit test; `make rust-test` includes it.
 - `cargo test -p liminal-ds-deleter --test local_hard_delete` runs local hard-delete tests without AWS credentials; `make rust-test` includes it.
 - `../liminal-ds-s3-integration/tests/integration_hard_delete.rs` contains the S3 integration test. Run it with `cargo test -p liminal-ds-s3-integration --test integration_hard_delete -- --ignored` against `test-liminal-ds` with AWS credentials; `make integration-test` includes it. Do not run this without authorized S3 access.

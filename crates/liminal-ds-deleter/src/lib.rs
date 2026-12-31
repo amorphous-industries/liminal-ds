@@ -8,11 +8,201 @@ use std::pin::Pin;
 
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use liminal_ds::object_key::{data_key, deletion_key, metadata_key, object_key};
-use liminal_ds::{BatchDeleteSpec, LdsUri, LiminalDS, ListEntry, Location};
+use liminal_ds::object_key::{
+    data_key, deletion_key, metadata_key, object_key, staging_prefix, stream_event_key,
+};
+use liminal_ds::{
+    BatchDeleteSpec, LdsUri, LdsVersion, LiminalDS, ListEntry, Location, StagedStream,
+    StagedStreamState, StreamStatus,
+};
 use thiserror::Error;
 
 const BATCH_SIZE: usize = 250;
+const KEY_BATCH_SIZE: usize = 1_000;
+
+/// One stream's staging cleanup outcome. Orphans may have no identity.
+#[derive(Debug)]
+pub struct StagingOutcome {
+    pub tail: String,
+    pub name: Option<String>,
+    pub version: Option<LdsVersion>,
+    pub result: StagingStatus,
+}
+
+/// Cleanup counts stay bounded even when a stream has arbitrarily many keys.
+#[derive(Debug)]
+pub enum StagingStatus {
+    Kept,
+    Planned { key_count: usize },
+    Removed {
+        keys_deleted: usize,
+        /// Root-relative sample of at most 1,000 failed keys.
+        failed_keys: Vec<String>,
+        /// Total failures, including any beyond the sample.
+        failed_key_count: usize,
+    },
+}
+
+fn single_location(store: &LiminalDS) -> Result<&Location, HardDeleteError> {
+    let layers = store.layers();
+    if layers.len() != 1 {
+        return Err(HardDeleteError::LayerCount(layers.len()));
+    }
+    let location = layers[0].location();
+    #[cfg(not(feature = "s3"))]
+    if matches!(location, Location::S3 { .. }) {
+        return Err(HardDeleteError::BackendNotBuilt);
+    }
+    Ok(location)
+}
+
+/// Removes committed and orphaned staging on a single layer; uncommitted
+/// staging is always kept. Only staging keys are touched. Listing or request
+/// failures terminate the stream. Dropping the stream cancels further work.
+pub async fn purge_staging(
+    store: &LiminalDS,
+    dry_run: bool,
+) -> Result<
+    Pin<Box<dyn Stream<Item = Result<StagingOutcome, HardDeleteError>> + Send + '_>>,
+    HardDeleteError,
+> {
+    let remove = key_remover(single_location(store)?);
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let producer = async move {
+        let work = async {
+            let mut streams = store.staged_streams(0);
+            while let Some(stream) = streams.try_next().await
+                .map_err(|error| HardDeleteError::Listing(error.to_string()))?
+            {
+                let result = if stream.state == StagedStreamState::Uncommitted {
+                    StagingStatus::Kept
+                } else {
+                    clean_staging(store, &remove, &stream.tail, None, dry_run).await?
+                };
+                if sender.send(Ok(staging_outcome(stream, result))).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<_, HardDeleteError>(())
+        }.await;
+        if let Err(error) = work {
+            let _ = sender.send(Err(error)).await;
+        }
+    };
+    let outcomes = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|outcome| (outcome, receiver))
+    });
+    let work = futures_util::stream::once(producer)
+        .filter_map(|()| futures_util::future::ready(None));
+    Ok(Box::pin(futures_util::stream::select(outcomes, work)))
+}
+
+/// Permanently abandons an uncommitted stream. The caller must know its writer
+/// is gone. Removes the start event before staging, so interruption leaves
+/// orphaned staging that `purge_staging` can remove. Dry runs write nothing.
+pub async fn abandon_stream(
+    store: &LiminalDS,
+    uri: &str,
+    dry_run: bool,
+) -> Result<StagingOutcome, HardDeleteError> {
+    let remove = key_remover(single_location(store)?);
+    let target = LdsUri::parse(uri)
+        .map_err(|error| HardDeleteError::InvalidTarget(error.to_string()))?;
+    let name = target.resolve_best(store.layers()).map(|(_, name)| name)
+        .filter(|_| target.is_absolute())
+        .ok_or_else(|| HardDeleteError::InvalidTarget(
+            "expected an absolute stream URI matching the store layer".into(),
+        ))?;
+    let version = target.version.ok_or_else(|| HardDeleteError::InvalidTarget(
+        "expected a versioned stream URI".into(),
+    ))?;
+    if store.stream_status(uri).await
+        .map_err(|error| HardDeleteError::InvalidTarget(error.to_string()))?
+        != StreamStatus::Uncommitted
+    {
+        return Err(HardDeleteError::InvalidTarget("stream is not uncommitted".into()));
+    }
+    let tail = staging_tail(&version);
+    let result = clean_staging(
+        store, &remove, &tail, Some(stream_event_key(&name, &version)), dry_run,
+    ).await?;
+    Ok(StagingOutcome { tail, name: Some(name), version: Some(version), result })
+}
+
+fn staging_tail(version: &LdsVersion) -> String {
+    staging_prefix(version).rsplit('/').find(|part| !part.is_empty())
+        .expect("staging prefix contains a tail").to_owned()
+}
+
+fn staging_outcome(stream: StagedStream, result: StagingStatus) -> StagingOutcome {
+    StagingOutcome { tail: stream.tail, name: stream.name, version: stream.version, result }
+}
+
+#[derive(Default)]
+struct RemovalCounts {
+    attempted: usize,
+    failed_key_count: usize,
+    failed_keys: Vec<String>,
+}
+
+impl RemovalCounts {
+    async fn remove(&mut self, remove: &KeyRemover, keys: Vec<String>) -> Result<bool, HardDeleteError> {
+        self.attempted += keys.len();
+        let failed = remove(keys).await?;
+        let succeeded = failed.is_empty();
+        self.failed_key_count += failed.len();
+        self.failed_keys.extend(failed.into_iter().take(KEY_BATCH_SIZE - self.failed_keys.len()));
+        Ok(succeeded)
+    }
+
+    fn status(self, dry_run: bool) -> StagingStatus {
+        if dry_run {
+            StagingStatus::Planned { key_count: self.attempted }
+        } else {
+            StagingStatus::Removed {
+                keys_deleted: self.attempted - self.failed_key_count,
+                failed_keys: self.failed_keys,
+                failed_key_count: self.failed_key_count,
+            }
+        }
+    }
+}
+
+async fn clean_staging(
+    store: &LiminalDS,
+    remove: &KeyRemover,
+    tail: &str,
+    event: Option<String>,
+    dry_run: bool,
+) -> Result<StagingStatus, HardDeleteError> {
+    let mut counts = RemovalCounts::default();
+    if let Some(event) = event {
+        if dry_run {
+            counts.attempted += 1;
+        } else if !counts.remove(remove, vec![event]).await? {
+            // Do not destroy staging while the start event still advertises it.
+            return Ok(counts.status(false));
+        }
+    }
+    let mut keys = store.staging_keys(0, tail);
+    let mut batch = Vec::with_capacity(KEY_BATCH_SIZE);
+    while let Some(key) = keys.try_next().await
+        .map_err(|error| HardDeleteError::Listing(error.to_string()))?
+    {
+        if dry_run {
+            counts.attempted += 1;
+        } else {
+            batch.push(key);
+            if batch.len() == KEY_BATCH_SIZE {
+                counts.remove(remove, std::mem::take(&mut batch)).await?;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        counts.remove(remove, batch).await?;
+    }
+    Ok(counts.status(dry_run))
+}
 
 /// One version's outcome, emitted as work completes.
 #[derive(Debug)]
@@ -26,7 +216,8 @@ pub struct HardDeleteOutcome {
 #[derive(Debug)]
 pub enum HardDeleteStatus {
     /// Keys are relative to the store root. An index failure leaves all other
-    /// keys untouched; only attempted, failed keys appear in `failed_keys`.
+    /// keys untouched. An event failure leaves marker, metadata and data untouched.
+    /// Only attempted keys appear in `keys_deleted` and `failed_keys`.
     Removed {
         keys_deleted: Vec<String>,
         failed_keys: Vec<String>,
@@ -73,15 +264,8 @@ pub async fn hard_delete<'a>(
     Pin<Box<dyn Stream<Item = Result<HardDeleteOutcome, HardDeleteError>> + Send + 'a>>,
     HardDeleteError,
 > {
+    let location = single_location(store)?;
     let layers = store.layers();
-    if layers.len() != 1 {
-        return Err(HardDeleteError::LayerCount(layers.len()));
-    }
-    let layer = &layers[0];
-    #[cfg(not(feature = "s3"))]
-    if matches!(layer.location(), Location::S3 { .. }) {
-        return Err(HardDeleteError::BackendNotBuilt);
-    }
     let prefix = if target.starts_with("lds://") || target.contains('?') {
         let uri =
             LdsUri::parse(target).map_err(|e| HardDeleteError::InvalidTarget(e.to_string()))?;
@@ -105,7 +289,7 @@ pub async fn hard_delete<'a>(
 
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     let producer = async move {
-        if let Err(error) = delete_versions(store, layer.location(), &prefix, dry_run, &sender).await {
+        if let Err(error) = delete_versions(store, location, &prefix, dry_run, &sender).await {
             let _ = sender.send(Err(error)).await;
         }
     };
@@ -164,7 +348,8 @@ async fn delete_versions(
                 name: entry.name,
                 version: entry.version.to_string(),
                 result: HardDeleteStatus::Planned {
-                    key_count: usize::from(plan.index.is_some()) + plan.remaining.len(),
+                    key_count: usize::from(plan.index.is_some())
+                        + usize::from(plan.event.is_some()) + plan.remaining.len(),
                 },
             })).await;
         } else if !entry.is_deleted {
@@ -192,6 +377,7 @@ async fn delete_versions(
 
 struct KeyPlan {
     index: Option<String>,
+    event: Option<String>,
     remaining: Vec<String>,
 }
 
@@ -201,12 +387,14 @@ fn plan_keys(entry: &ListEntry) -> KeyPlan {
     if !entry.is_deleted {
         return KeyPlan {
             index: None,
+            event: None,
             remaining: Vec::new(),
         };
     }
     let marker = deletion_key(&entry.name, &entry.version);
     KeyPlan {
         index: Some(object_key(&entry.name, &entry.version)),
+        event: Some(stream_event_key(&entry.name, &entry.version)),
         remaining: vec![marker, metadata_key(&entry.version), data_key(&entry.version)],
     }
 }
@@ -225,9 +413,21 @@ async fn delete_batch(
             .as_ref()
             .is_some_and(|key| failed_indexes.contains(key))
     };
+    // Keep the marker until the start event is gone, so a partial deletion
+    // cannot make a deleted stream look uncommitted and expose staged bytes.
+    let events = plans.iter()
+        .filter(|plan| !index_failed(plan))
+        .filter_map(|plan| plan.event.clone())
+        .collect();
+    let failed_events = remove_keys(events).await?;
+    let event_failed = |plan: &KeyPlan| {
+        plan.event
+            .as_ref()
+            .is_some_and(|key| failed_events.contains(key))
+    };
     let remaining = plans
         .iter()
-        .filter(|plan| !index_failed(plan))
+        .filter(|plan| !index_failed(plan) && !event_failed(plan))
         .flat_map(|plan| plan.remaining.iter().cloned())
         .collect();
     let failed_remaining = remove_keys(remaining).await?;
@@ -237,6 +437,7 @@ async fn delete_batch(
         .zip(plans)
         .map(|(entry, plan)| {
             let failed = index_failed(&plan);
+            let failed_event = event_failed(&plan);
             let mut keys_deleted = Vec::new();
             let mut failed_keys = Vec::new();
             if let Some(key) = plan.index {
@@ -247,6 +448,15 @@ async fn delete_batch(
                 }
             }
             if !failed {
+                if let Some(key) = plan.event {
+                    if failed_event {
+                        failed_keys.push(key);
+                    } else {
+                        keys_deleted.push(key);
+                    }
+                }
+            }
+            if !failed && !failed_event {
                 for key in plan.remaining {
                     if failed_remaining.contains(&key) {
                         failed_keys.push(key);
@@ -316,37 +526,5 @@ fn key_remover(location: &Location) -> KeyRemover {
                 })
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_planning() {
-        let version = "LDS20260307.191028.123456Z.0000000000000000000000000000002a"
-            .parse()
-            .unwrap();
-        let mut entry = ListEntry {
-            name: "item".to_string(),
-            version,
-            is_deleted: true,
-        };
-        let plan = plan_keys(&entry);
-        assert_eq!(plan.index, Some(object_key("item", &version)));
-        assert_eq!(
-            plan.remaining,
-            vec![
-                deletion_key("item", &version),
-                metadata_key(&version),
-                data_key(&version),
-            ]
-        );
-
-        entry.is_deleted = false;
-        let plan = plan_keys(&entry);
-        assert_eq!(plan.index, None);
-        assert!(plan.remaining.is_empty());
     }
 }
