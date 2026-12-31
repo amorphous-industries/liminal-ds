@@ -204,10 +204,10 @@ fn plan_keys(entry: &ListEntry) -> KeyPlan {
             remaining: Vec::new(),
         };
     }
-    let marker = deletion_key(&entry.name, &entry.version, &entry.id);
+    let marker = deletion_key(&entry.name, &entry.version);
     KeyPlan {
-        index: Some(object_key(&entry.name, &entry.version, &entry.id)),
-        remaining: vec![marker, metadata_key(&entry.id), data_key(&entry.id)],
+        index: Some(object_key(&entry.name, &entry.version)),
+        remaining: vec![marker, metadata_key(&entry.version), data_key(&entry.version)],
     }
 }
 
@@ -322,26 +322,25 @@ fn key_remover(location: &Location) -> KeyRemover {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn key_planning() {
-        let version = "LDS20260307.191028.123456Z".parse().unwrap();
-        let id = Uuid::from_u128(42);
+        let version = "LDS20260307.191028.123456Z.0000000000000000000000000000002a"
+            .parse()
+            .unwrap();
         let mut entry = ListEntry {
             name: "item".to_string(),
             version,
-            id,
             is_deleted: true,
         };
         let plan = plan_keys(&entry);
-        assert_eq!(plan.index, Some(object_key("item", &version, &id)));
+        assert_eq!(plan.index, Some(object_key("item", &version)));
         assert_eq!(
             plan.remaining,
             vec![
-                deletion_key("item", &version, &id),
-                metadata_key(&id),
-                data_key(&id),
+                deletion_key("item", &version),
+                metadata_key(&version),
+                data_key(&version),
             ]
         );
 

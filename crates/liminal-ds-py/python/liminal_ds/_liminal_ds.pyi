@@ -8,11 +8,9 @@ from typing import Any, Literal, NotRequired, TypedDict, overload
 # Shared type aliases
 # ---------------------------------------------------------------------------
 
-#: LDS timestamp string e.g. ``"LDS20260308.143022.518734Z"``.
-LdsTimestampStr = str
-
-#: Accepted version argument: an LDS timestamp string or a UTC datetime.
-VersionArg = str | datetime.datetime
+#: Full LDS version: ``{timestamp}.{tail}``, with a 32-character lowercase hex tail.
+#: Example: ``"LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"``.
+LdsVersionStr = str
 
 #: Accepted user_metadata argument: any JSON-serialisable value.
 UserMetadata = Any
@@ -34,9 +32,8 @@ PutCompression = Literal["lz4", "zstd", "none", "default"]
 #
 # Keys:
 #   metadata_version : int
-#   id               : str  (UUID)
 #   name             : str
-#   version          : str  (LDS timestamp)
+#   version          : str  (full LDS version)
 #   size             : int  (bytes)
 #   content_type     : dict[str, str]  – {"type": "json"|"feather"|"binary"|"deleted", ...}
 #   written_at       : datetime.datetime  (timezone-aware UTC)
@@ -59,7 +56,6 @@ class ListEntryDict(TypedDict):
     name: str
     version: str
     is_deleted: bool
-    id: str
     uri: str
 
 class DeleteOutcomeDict(TypedDict):
@@ -81,7 +77,6 @@ class PrefixEntryDict(TypedDict):
     name: str
     version: NotRequired[str]
     is_deleted: NotRequired[bool]
-    id: NotRequired[str]
     uri: NotRequired[str]
 
 # ---------------------------------------------------------------------------
@@ -98,19 +93,18 @@ class LdsUri:
 
     Examples::
 
-        uri = LdsUri.parse("features/extraction?version=LDS20260308.143022.518734Z")
+        version = "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
+        uri = LdsUri.parse(f"features/extraction?version={version}")
         uri.name        # "features/extraction"
-        uri.version     # "LDS20260308.143022.518734Z"
+        uri.version     # "LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
         uri.is_absolute # False
 
-        uri = LdsUri.relative("features/extraction", "LDS20260308.143022.518734Z")
-        str(uri)  # "features/extraction?version=LDS20260308.143022.518734Z"
+        uri = LdsUri.relative("features/extraction", version)
+        str(uri) == f"features/extraction?version={version}"  # True
 
-        uri = LdsUri.absolute(
-            "s3://my-bucket/prefix", "features/extraction", "LDS20260308.143022.518734Z"
-        )
+        uri = LdsUri.absolute("s3://my-bucket/prefix", "features/extraction", version)
         str(uri)
-        # "lds://s3:my-bucket/prefix/features/extraction?version=LDS20260308.143022.518734Z"
+        # "lds://s3:my-bucket/prefix/features/extraction?version=LDS20260308.143022.518734Z.0123456789abcdef0123456789abcdef"
     """
 
     @staticmethod
@@ -190,8 +184,9 @@ class LiminalDS:
 
         store = await LiminalDS.create(["s3://my-bucket/prefix"])
 
-    Multiple layers are merged via last-writer-wins on LDS timestamp;
-    writes go to the last layer.
+    Multiple layers are merged via last-writer-wins in full-version order
+    (timestamp, then tail); writes go to the last layer.
+    Versions have the form ``{timestamp}.{tail}`` and version arguments are strings.
     """
 
     def __init__(self, layers: list[str]) -> None:
@@ -274,7 +269,7 @@ class LiminalDS:
     async def get(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: str | None = None,
     ) -> tuple[Any, MetadataDict]:
         """Retrieve *name* with automatic deserialization. Returns ``(data, metadata_dict)``.
 
@@ -303,7 +298,7 @@ class LiminalDS:
     async def get_feather(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: str | None = None,
     ) -> tuple[Any, MetadataDict]:
         """Retrieve *name* as a pyarrow RecordBatch. Returns ``(RecordBatch, metadata_dict)``.
 
@@ -329,7 +324,7 @@ class LiminalDS:
     async def get_dataframe(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: str | None = None,
     ) -> tuple[Any, MetadataDict]:
         """Retrieve *name* as a pandas DataFrame. Returns ``(DataFrame, metadata_dict)``.
 
@@ -381,12 +376,12 @@ class LiminalDS:
 
         Returns an async iterator.  When *fetch_metadata* is ``False``
         (default), yields lightweight dicts with keys ``name``, ``version``,
-        ``is_deleted``, ``id``, ``uri`` — no extra S3 round-trips beyond
+        ``is_deleted``, ``uri`` — no extra S3 round-trips beyond
         ``ListObjectsV2`` pagination.
 
         When *fetch_metadata* is ``True``, yields full metadata dicts (adds
-        ``id``, ``size``, ``content_type``, ``written_at``, ``user_metadata``,
-        ``is_deleted``).
+        ``metadata_version``, ``size``, ``content_type``, ``written_at``,
+        ``user_metadata``).
 
         When *hierarchical* is ``True``, uses delimiter-based grouping.
         Directory prefixes are yielded as
@@ -436,23 +431,15 @@ class LiminalDS:
     async def delete(
         self,
         name: str,
-        version: VersionArg,
+        version: str,
     ) -> None:
         """Write a deletion marker for exactly one version of *name*.
 
         *name* may be a bare name, a relative URI, or an ``lds://`` URI
-        matching the write layer. *version* is required and accepts an LDS
-        timestamp string or timezone-aware datetime. A URI containing
+        matching the write layer. *version* is required and accepts only a full
+        LDS version string. A URI containing
         ``?version=...`` raises ``ValueError`` because it also specifies a
         version alongside the required ``version`` argument.
-        """
-        ...
-
-    async def delete_by_id(self, id: str) -> None:
-        """Logically delete one version by its hex UUID string.
-
-        Raises KeyError if its metadata is missing or the UUID is not the
-        winning entry for its version.
         """
         ...
 
@@ -465,8 +452,8 @@ class LiminalDS:
     ) -> AsyncIterator[DeleteOutcomeDict]:
         """Logically delete multiple items according to a spec.
 
-        - **versions** — each ``(name, version)`` pair is looked up to resolve
-          the version's winning UUID before writing its deletion marker.
+        - **versions** — each ``(name, version)`` pair is looked up before writing
+          its deletion marker.
           Multiple versions of the same item are supported.
         - **all_versions** — every live (non-deleted) version of each name
           is enumerated and deleted.
@@ -474,8 +461,8 @@ class LiminalDS:
           deleted.
         - **concurrency** — max in-flight lookups and marker writes (default 16).
 
-        Returns an async iterator yielding ``name``, ``version`` (an LDS
-        timestamp string or ``None``), and ``error`` (a message or ``None``).
+        Returns an async iterator yielding ``name``, ``version`` (a full LDS
+        version string or ``None``), and ``error`` (a message or ``None``).
         ``version`` is ``None`` for invalid names or listing failures that
         cannot be tied to a particular version.
         Outcomes arrive as writes finish, in any order. Each explicit ``versions``
@@ -578,7 +565,7 @@ class LiminalDS:
     async def get_json(
         self,
         name: str,
-        version: VersionArg | None = None,
+        version: str | None = None,
     ) -> tuple[Any, MetadataDict]:
         """Retrieve *name* as a deserialized Python object. Returns ``(data, metadata_dict)``.
 
@@ -591,18 +578,17 @@ class LiminalDS:
 # ---------------------------------------------------------------------------
 
 def lds_to_datetime(cds: str) -> datetime.datetime:
-    """Convert a LDS timestamp string to a timezone-aware UTC ``datetime.datetime``."""
-    ...
+    """Extract the UTC timestamp from a full LDS version string.
 
-def datetime_to_lds(dt: datetime.datetime) -> str:
-    """Convert a timezone-aware ``datetime.datetime`` to a LDS timestamp string."""
+    Returns a timezone-aware UTC ``datetime.datetime``.
+    """
     ...
 
 async def get_lineage(
     stores: list[LiminalDS],
     name: str,
     *,
-    version: str | datetime.datetime | None = None,
+    version: str | None = None,
     depth: int | None = None,
     check_fresh: bool = False,
     concurrency: int | None = None,
@@ -624,8 +610,7 @@ async def get_lineage(
         Item name (e.g. ``"features/extraction"``) or absolute ``lds://``
         URI. Bare names are resolved by trying each store in order.
     version:
-        Optional version to pin the seed lookup. Accepts an LDS timestamp
-        string or a timezone-aware ``datetime``.
+        Optional full LDS version string to pin the seed lookup.
     depth:
         Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
     check_fresh:

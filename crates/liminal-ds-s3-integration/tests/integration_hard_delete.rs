@@ -53,8 +53,8 @@ async fn hard_delete_removes_all_versions_and_markers() {
 
     let mut prefixes = vec![format!("{}{prefix}", join_key("objects/"))];
     for metadata in &written {
-        prefixes.push(join_key(&data_key(&metadata.id)));
-        prefixes.push(join_key(&metadata_key(&metadata.id)));
+        prefixes.push(join_key(&data_key(&metadata.version)));
+        prefixes.push(join_key(&metadata_key(&metadata.version)));
     }
     let snapshot_keys = || async {
         let mut keys = Vec::new();

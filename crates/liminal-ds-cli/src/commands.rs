@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use futures_util::{Stream, StreamExt};
 use liminal_ds::{
-    get_lineage, BatchDeleteSpec, ContentType, LdsTimestamp, LdsUri, LiminalDS, PrefixEntry,
+    get_lineage, BatchDeleteSpec, ContentType, LdsUri, LdsVersion, LiminalDS, PrefixEntry,
 };
 use serde_json::Value;
 
@@ -78,7 +78,7 @@ pub struct HistoryOptions {
 #[derive(Args)]
 pub struct ItemOptions {
     name: String,
-    /// LDS timestamp.
+    /// LDS version.
     #[arg(long)]
     version: Option<String>,
 }
@@ -86,7 +86,7 @@ pub struct ItemOptions {
 #[derive(Args)]
 pub struct GetOptions {
     name: String,
-    /// LDS timestamp.
+    /// LDS version.
     #[arg(long)]
     version: Option<String>,
     /// Output file path.
@@ -112,12 +112,9 @@ pub struct PutOptions {
 #[derive(Args)]
 pub struct RemoveOptions {
     name: Option<String>,
-    /// LDS timestamp.
+    /// LDS version.
     #[arg(long)]
     version: Option<String>,
-    /// UUID of the version to delete from the default store.
-    #[arg(long)]
-    id: Option<String>,
     /// Delete every version of NAME. With --json, print one JSON object per line.
     #[arg(long)]
     all_versions: bool,
@@ -138,7 +135,7 @@ pub struct RemoveOptions {
 #[derive(Args)]
 pub struct LineageOptions {
     name: String,
-    /// LDS timestamp.
+    /// LDS version.
     #[arg(long)]
     version: Option<String>,
     /// Max hops to follow.
@@ -149,7 +146,7 @@ pub struct LineageOptions {
     check_fresh: bool,
 }
 
-fn uri(store: &LiminalDS, index: usize, name: &str, version: &LdsTimestamp) -> Result<String> {
+fn uri(store: &LiminalDS, index: usize, name: &str, version: &LdsVersion) -> Result<String> {
     let layer = store.layer(index).ok_or("invalid layer index")?;
     Ok(LdsUri::absolute(layer, name, version).to_string())
 }
@@ -268,7 +265,7 @@ async fn get(store: &LiminalDS, options: GetOptions, json: bool) -> Result<()> {
     let version = options
         .version
         .as_deref()
-        .map(str::parse::<LdsTimestamp>)
+        .map(str::parse::<LdsVersion>)
         .transpose()?;
     let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
     let absolute = uri(store, index, &meta.name, &meta.version)?;
@@ -428,27 +425,20 @@ async fn put(choice: &mut StoreChoice, options: PutOptions, json: bool) -> Resul
 
 async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Result<ExitCode> {
     let selectors = usize::from(options.version.is_some())
-        + usize::from(options.id.is_some())
         + usize::from(options.all_versions)
         + usize::from(options.recursive);
     if selectors != 1
-        || options.name.is_some() == options.id.is_some()
+        || options.name.is_none()
         || (options.dry_run && !options.hard)
         || (options.hard && !options.recursive)
         || (options.concurrency.is_some() && !options.recursive)
     {
         output::error(
-            "Valid forms: lds rm NAME --version V; lds rm --id UUID; \
+            "Valid forms: lds rm NAME --version V; \
              lds rm NAME --all-versions; lds rm -R PREFIX; \
              lds rm --hard -R PREFIX [--dry-run].",
         )?;
         return Ok(ExitCode::from(2));
-    }
-    if let Some(id) = options.id {
-        let store = choice.default().await?;
-        let (name, version) = store.delete_by_id(id.parse()?).await?;
-        output::deleted(&name, Some(&version.to_string()), json)?;
-        return Ok(ExitCode::SUCCESS);
     }
     let name = options.name.as_deref().expect("NAME was validated");
     let store = choice.for_name(name).await?;
@@ -481,7 +471,7 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
             .version
             .as_deref()
             .expect("--version was validated")
-            .parse::<LdsTimestamp>()?;
+            .parse::<LdsVersion>()?;
         store.delete(name, &version).await?;
         output::deleted(name, options.version.as_deref(), json)?;
     }
@@ -503,20 +493,16 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
         }
         Command::Info(options) => {
             let store = choice.for_name(&options.name).await?;
-            if options
-                .version
-                .as_ref()
-                .is_some_and(|version| !version.is_empty())
-                && options.name.contains('?')
-            {
+            if options.version.is_some() && options.name.contains('?') {
                 output::error("Cannot use --version when NAME already contains a query string.")?;
                 return Ok(ExitCode::from(2));
             }
-            let name = match options.version.filter(|version| !version.is_empty()) {
-                Some(version) => format!("{}?version={version}", options.name),
-                None => options.name,
-            };
-            let (meta, index) = store.get_metadata(&name, None).await?;
+            let version = options
+                .version
+                .as_deref()
+                .map(str::parse::<LdsVersion>)
+                .transpose()?;
+            let (meta, index) = store.get_metadata(&options.name, version.as_ref()).await?;
             let absolute = uri(store, index, &meta.name, &meta.version)?;
             output::emit_metadata(&output::metadata(&meta, Some(absolute)), json)?;
         }
@@ -525,7 +511,7 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
             let version = options
                 .version
                 .as_deref()
-                .map(str::parse::<LdsTimestamp>)
+                .map(str::parse::<LdsVersion>)
                 .transpose()?;
             let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
             let absolute = uri(store, index, &meta.name, &meta.version)?;
@@ -563,7 +549,7 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
             let version = options
                 .version
                 .as_deref()
-                .map(str::parse::<LdsTimestamp>)
+                .map(str::parse::<LdsVersion>)
                 .transpose()?;
             let graph = get_lineage(
                 &[store],

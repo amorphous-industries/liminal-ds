@@ -3,9 +3,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use crate::timestamp::LdsTimestamp;
+use crate::version::LdsVersion;
 
 /// Compression codec used for Arrow IPC (Feather v2) data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,12 +176,10 @@ impl<'de> Deserialize<'de> for ContentType {
 pub struct SystemMetadata {
     /// Schema version for this metadata format. Always 1 for now.
     pub metadata_version: u32,
-    /// UUID used as the S3 key for the data blob under `data/`.
-    pub id: Uuid,
     /// Item name (dots allowed; `.LDS` substring forbidden; slashes are fine for hierarchy).
     pub name: String,
-    /// LDS version timestamp for this item version.
-    pub version: LdsTimestamp,
+    /// LDS version `{timestamp}.{tail}` for this item version.
+    pub version: LdsVersion,
     /// Size of the data payload in bytes.
     pub size: u64,
     /// Content type and format details.
@@ -335,18 +332,9 @@ mod tests {
 
     #[test]
     fn system_metadata_round_trip() {
-        use uuid::Uuid;
-        let ts = {
-            let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
-                .unwrap()
-                .and_hms_micro_opt(19, 10, 28, 123_456)
-                .unwrap()
-                .and_utc();
-            LdsTimestamp::from_datetime(dt)
-        };
+        let ts = "LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000".parse().unwrap();
         let meta = SystemMetadata {
             metadata_version: 1,
-            id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
             name: "my/item".to_string(),
             version: ts,
             size: 42,
@@ -357,7 +345,6 @@ mod tests {
         let json = serde_json::to_string(&meta).expect("serialize");
         let parsed: SystemMetadata = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.metadata_version, meta.metadata_version);
-        assert_eq!(parsed.id, meta.id);
         assert_eq!(parsed.name, meta.name);
         assert_eq!(parsed.version, meta.version);
         assert_eq!(parsed.size, meta.size);
@@ -367,15 +354,7 @@ mod tests {
 
     #[test]
     fn system_metadata_user_metadata_accepts_arbitrary_json_object() {
-        use uuid::Uuid;
-        let ts = {
-            let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
-                .unwrap()
-                .and_hms_micro_opt(19, 10, 28, 0)
-                .unwrap()
-                .and_utc();
-            LdsTimestamp::from_datetime(dt)
-        };
+        let ts = "LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000".parse().unwrap();
         let user_meta = serde_json::json!({
             "department": "engineering",
             "priority": 1,
@@ -384,7 +363,6 @@ mod tests {
         });
         let meta = SystemMetadata {
             metadata_version: 1,
-            id: Uuid::new_v4(),
             name: "item".to_string(),
             version: ts,
             size: 0,

@@ -1,7 +1,5 @@
-use uuid::Uuid;
-
 use crate::error::LiminalDsError;
-use crate::timestamp::LdsTimestamp;
+use crate::version::LdsVersion;
 
 /// Validates that an item name is nonempty, contains neither `.LDS` (the
 /// separator between name and version in object keys) nor NUL, and has no
@@ -13,7 +11,10 @@ pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
         "item names must not contain '.LDS'"
     } else if name.is_empty() {
         "item names must not be empty"
-    } else if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) {
+    } else if name
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
         "item names must not contain empty, '.' or '..' slash-separated segments"
     } else if name.contains('\0') {
         "item names must not contain NUL characters"
@@ -36,36 +37,35 @@ pub fn objects_prefix(name: &str) -> String {
     format!("objects/{name}.")
 }
 
-/// Returns the key prefix for listing one version across layers.
-pub(crate) fn version_prefix(name: &str, version: &LdsTimestamp) -> String {
-    format!("objects/{name}.{version}.")
+/// Returns the exact full-token prefix for listing one version across layers.
+/// Matches both the live key and its `.DELETED` marker.
+pub(crate) fn version_prefix(name: &str, version: &LdsVersion) -> String {
+    format!("objects/{name}.{version}")
 }
 
 /// Returns the S3 object key for a versioned item.
 /// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000`
-pub fn object_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
-    format!("objects/{name}.{version}.{}", id.as_simple())
+pub fn object_key(name: &str, version: &LdsVersion) -> String {
+    format!("objects/{name}.{version}")
 }
 
 /// Returns the S3 key for a deletion marker.
 ///
-/// The UUID identifies the item version being deleted.
-///
 /// e.g. `objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000.DELETED`
-pub fn deletion_key(name: &str, version: &LdsTimestamp, id: &Uuid) -> String {
-    format!("objects/{name}.{version}.{}.DELETED", id.as_simple())
+pub fn deletion_key(name: &str, version: &LdsVersion) -> String {
+    format!("objects/{name}.{version}.DELETED")
 }
 
-/// Returns the S3 key for a data blob identified by UUID.
+/// Returns the S3 key for a data blob located by its version tail.
 /// e.g. `data/550e8400e29b41d4a716446655440000`
-pub fn data_key(id: &Uuid) -> String {
-    format!("data/{}", id.as_simple())
+pub fn data_key(version: &LdsVersion) -> String {
+    format!("data/{}", version.tail())
 }
 
-/// Returns the S3 key for a metadata blob identified by UUID.
+/// Returns the S3 key for a metadata blob located by its version tail.
 /// e.g. `metadata/550e8400e29b41d4a716446655440000`
-pub fn metadata_key(id: &Uuid) -> String {
-    format!("metadata/{}", id.as_simple())
+pub fn metadata_key(version: &LdsVersion) -> String {
+    format!("metadata/{}", version.tail())
 }
 
 /// A parsed object key, representing either a live version or a deletion marker.
@@ -73,13 +73,11 @@ pub fn metadata_key(id: &Uuid) -> String {
 pub enum ParsedObjectKey {
     Version {
         name: String,
-        version: LdsTimestamp,
-        id: Uuid,
+        version: LdsVersion,
     },
     Deletion {
         name: String,
-        version: LdsTimestamp,
-        id: Uuid,
+        version: LdsVersion,
     },
 }
 
@@ -92,8 +90,8 @@ impl ParsedObjectKey {
         }
     }
 
-    /// Returns the version timestamp for this key.
-    pub fn version(&self) -> &LdsTimestamp {
+    /// Returns the full version token for this key.
+    pub fn version(&self) -> &LdsVersion {
         match self {
             ParsedObjectKey::Version { version, .. } => version,
             ParsedObjectKey::Deletion { version, .. } => version,
@@ -105,57 +103,32 @@ impl ParsedObjectKey {
         matches!(self, ParsedObjectKey::Deletion { .. })
     }
 
-    /// Returns the item UUID.
-    pub fn id(&self) -> Uuid {
-        match self {
-            ParsedObjectKey::Version { id, .. } => *id,
-            ParsedObjectKey::Deletion { id, .. } => *id,
-        }
-    }
-
     /// Parses an S3 object key (relative to a store root) into a `ParsedObjectKey`.
     ///
     /// Expects keys of the form:
-    /// - `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}`
-    /// - `objects/{name}.{LDS_TIMESTAMP}.{UUID_HEX}.DELETED`
+    /// - `objects/{name}.{version}`
+    /// - `objects/{name}.{version}.DELETED`
     pub fn parse(key: &str) -> Option<ParsedObjectKey> {
         let rest = key.strip_prefix("objects/")?;
 
-        // Strategy: find the `LDS` marker that starts the timestamp.
-        let lds_pos = rest.find(".LDS")?;
-        let name = &rest[..lds_pos];
-        let after_name = &rest[lds_pos + 1..]; // strip the leading dot
-
-        // The LDS timestamp is fixed-width: `LDS{YYYYMMDD}.{HHmmss}.{µs}Z` = 26 chars
-        let ts_len = 26; // LDS(3) + 8 + .(1) + 6 + .(1) + 6 + Z(1)
-
-        if let Some(before_deleted) = after_name.strip_suffix(".DELETED") {
-            // `{LDS_TIMESTAMP}.{UUID_HEX}.DELETED`
-            if before_deleted.len() <= ts_len || before_deleted.as_bytes()[ts_len] != b'.' {
-                return None;
-            }
-            let ts_str = &before_deleted[..ts_len];
-            let uuid_hex = &before_deleted[ts_len + 1..];
-            let version: LdsTimestamp = ts_str.parse().ok()?;
-            let id = Uuid::parse_str(uuid_hex).ok()?;
+        let (name, _) = rest.split_once(".LDS")?;
+        // The delimiter ends at a character boundary, including for Unicode
+        // names. Delegate strict full-token validation to LdsVersion.
+        let token = &rest[name.len() + 1..];
+        let (token, deleted) = match token.strip_suffix(".DELETED") {
+            Some(token) => (token, true),
+            None => (token, false),
+        };
+        let version: LdsVersion = token.parse().ok()?;
+        if deleted {
             Some(ParsedObjectKey::Deletion {
                 name: name.to_string(),
                 version,
-                id,
             })
         } else {
-            // `{LDS_TIMESTAMP}.{UUID_HEX}`
-            if after_name.len() <= ts_len || after_name.as_bytes()[ts_len] != b'.' {
-                return None;
-            }
-            let ts_str = &after_name[..ts_len];
-            let uuid_hex = &after_name[ts_len + 1..];
-            let version: LdsTimestamp = ts_str.parse().ok()?;
-            let id = Uuid::parse_str(uuid_hex).ok()?;
             Some(ParsedObjectKey::Version {
                 name: name.to_string(),
                 version,
-                id,
             })
         }
     }
@@ -166,9 +139,8 @@ impl ParsedObjectKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
     pub name: String,
-    pub version: LdsTimestamp,
+    pub version: LdsVersion,
     pub is_deleted: bool,
-    pub id: Uuid,
 }
 
 impl PartialOrd for ListEntry {
@@ -184,7 +156,6 @@ impl Ord for ListEntry {
             .cmp(&other.name)
             .then(self.version.cmp(&other.version))
             .then(self.is_deleted.cmp(&other.is_deleted))
-            .then(self.id.cmp(&other.id))
     }
 }
 
@@ -192,7 +163,6 @@ impl From<ParsedObjectKey> for ListEntry {
     fn from(key: ParsedObjectKey) -> Self {
         ListEntry {
             is_deleted: key.is_deleted(),
-            id: key.id(),
             name: key.name().to_string(),
             version: *key.version(),
         }
@@ -217,17 +187,8 @@ pub enum PrefixEntry<T> {
 mod tests {
     use super::*;
 
-    fn fixed_ts() -> LdsTimestamp {
-        let dt = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
-            .unwrap()
-            .and_hms_micro_opt(19, 10, 28, 123_456)
-            .unwrap()
-            .and_utc();
-        LdsTimestamp::from_datetime(dt)
-    }
-
-    fn fixed_uuid() -> Uuid {
-        Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap()
+    fn fixed_ts() -> LdsVersion {
+        "LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000".parse().unwrap()
     }
 
     #[test]
@@ -276,45 +237,39 @@ mod tests {
     #[test]
     fn object_key_format() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = object_key("my/item", &ts, &id);
-        assert_eq!(key, format!("objects/my/item.{ts}.{}", id.as_simple()));
+        let key = object_key("my/item", &ts);
+        assert_eq!(key, "objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000");
     }
 
     #[test]
     fn deletion_key_format() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = deletion_key("my/item", &ts, &id);
+        let key = deletion_key("my/item", &ts);
         assert_eq!(
             key,
-            format!("objects/my/item.{ts}.{}.DELETED", id.as_simple())
+            "objects/my/item.LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000.DELETED"
         );
     }
 
     #[test]
     fn data_key_format() {
-        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        assert_eq!(data_key(&id), "data/550e8400e29b41d4a716446655440000");
+        assert_eq!(data_key(&fixed_ts()), "data/550e8400e29b41d4a716446655440000");
     }
 
     #[test]
     fn metadata_key_format() {
-        let id = fixed_uuid();
-        assert_eq!(metadata_key(&id), "metadata/550e8400e29b41d4a716446655440000");
+        assert_eq!(metadata_key(&fixed_ts()), "metadata/550e8400e29b41d4a716446655440000");
     }
 
     #[test]
     fn parse_version_key() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = object_key("my/item", &ts, &id);
+        let key = object_key("my/item", &ts);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse");
         match parsed {
-            ParsedObjectKey::Version { name, version, id: parsed_id } => {
+            ParsedObjectKey::Version { name, version } => {
                 assert_eq!(name, "my/item");
                 assert_eq!(version, ts);
-                assert_eq!(parsed_id, id);
             }
             other => panic!("expected Version, got: {other:?}"),
         }
@@ -323,14 +278,12 @@ mod tests {
     #[test]
     fn parse_deletion_key() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = deletion_key("my/item", &ts, &id);
+        let key = deletion_key("my/item", &ts);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse");
         match parsed {
-            ParsedObjectKey::Deletion { name, version, id: parsed_id } => {
+            ParsedObjectKey::Deletion { name, version } => {
                 assert_eq!(name, "my/item");
                 assert_eq!(version, ts);
-                assert_eq!(parsed_id, id);
             }
             other => panic!("expected Deletion, got: {other:?}"),
         }
@@ -339,8 +292,7 @@ mod tests {
     #[test]
     fn parse_returns_none_for_wrong_prefix() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = format!("data/my/item.{ts}.{}", id.as_simple());
+        let key = format!("data/my/item.{ts}");
         assert!(ParsedObjectKey::parse(&key).is_none());
     }
 
@@ -351,24 +303,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_returns_none_for_missing_uuid() {
-        let ts = fixed_ts();
-        // Key without UUID segment should not parse
-        let key = format!("objects/my/item.{ts}");
-        assert!(ParsedObjectKey::parse(&key).is_none());
-    }
-
-    #[test]
     fn parse_dotted_name() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = object_key("models/classifier.json", &ts, &id);
+        let key = object_key("models/classifier.json", &ts);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse dotted name");
         match parsed {
-            ParsedObjectKey::Version { name, version, id: parsed_id } => {
+            ParsedObjectKey::Version { name, version } => {
                 assert_eq!(name, "models/classifier.json");
                 assert_eq!(version, ts);
-                assert_eq!(parsed_id, id);
             }
             other => panic!("expected Version, got: {other:?}"),
         }
@@ -377,34 +319,28 @@ mod tests {
     #[test]
     fn parse_multi_dotted_name() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = object_key("a.b.c", &ts, &id);
+        let key = object_key("a.b.c", &ts);
         let parsed = ParsedObjectKey::parse(&key).expect("should parse multi-dotted name");
         assert_eq!(parsed.name(), "a.b.c");
-        assert_eq!(parsed.id(), id);
     }
 
     #[test]
     fn list_entry_from_version_key() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = object_key("item", &ts, &id);
+        let key = object_key("item", &ts);
         let parsed = ParsedObjectKey::parse(&key).unwrap();
         let entry = ListEntry::from(parsed);
         assert_eq!(entry.name, "item");
         assert_eq!(entry.version, ts);
         assert!(!entry.is_deleted);
-        assert_eq!(entry.id, id);
     }
 
     #[test]
     fn list_entry_from_deletion_key() {
         let ts = fixed_ts();
-        let id = fixed_uuid();
-        let key = deletion_key("item", &ts, &id);
+        let key = deletion_key("item", &ts);
         let parsed = ParsedObjectKey::parse(&key).unwrap();
         let entry = ListEntry::from(parsed);
         assert!(entry.is_deleted);
-        assert_eq!(entry.id, id);
     }
 }

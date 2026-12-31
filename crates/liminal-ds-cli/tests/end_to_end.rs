@@ -22,21 +22,16 @@ fn json_lines(output: &str) -> serde_json::Result<Vec<Value>> {
 
 #[test]
 fn rm_requires_an_explicit_target() {
-    let version = "LDS20260307.191028.123456Z";
-    let id = "00000000000000000000000000000001";
+    let version = "LDS20260307.191028.123456Z.00000000000000000000000000000001";
     let rejected = [
         vec![],
         vec!["item"],
-        vec!["item", "--id", id],
         vec!["--version", version],
         vec!["--all-versions"],
         vec!["item", "--all-versions", "--concurrency", "1"],
         vec!["-R"],
-        vec!["item", "--version", version, "--id", id],
         vec!["item", "--version", version, "--all-versions"],
         vec!["item", "--version", version, "-R"],
-        vec!["--id", id, "--all-versions"],
-        vec!["--id", id, "-R"],
         vec!["item", "--all-versions", "-R"],
         vec!["item", "--version", version, "--hard"],
         vec!["item", "--all-versions", "--hard"],
@@ -50,9 +45,7 @@ fn rm_requires_an_explicit_target() {
             .expect("run the built lds binary");
         assert_eq!(result.status.code(), Some(2), "rm {args:?}: {result:?}");
         let error = String::from_utf8(result.stderr).expect("text error is UTF-8");
-        for form in [
-            "NAME --version V", "--id UUID", "NAME --all-versions", "-R PREFIX",
-        ] {
+        for form in ["NAME --version V", "NAME --all-versions", "-R PREFIX"] {
             assert!(error.contains(form), "rm {args:?}: {error}");
         }
     }
@@ -167,7 +160,6 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(info["is_deleted"], false);
     let expected_fields = [
         "metadata_version",
-        "id",
         "name",
         "version",
         "size",
@@ -256,8 +248,9 @@ async fn end_to_end_commands() -> Result<(), Box<dyn std::error::Error>> {
     let deleted: Value = serde_json::from_str(&run(&[
         "--json",
         "rm",
-        "--id",
-        second["id"].as_str().expect("second UUID"),
+        json_name,
+        "--version",
+        second_version,
     ]))?;
     assert_eq!(deleted, json!({"deleted": json_name, "version": second_version}));
     let (stdout, stderr) = run_with_stderr(&[

@@ -76,16 +76,16 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
         .expect("reopen local store");
     let (actual, meta, layer) = store.get_json("config.json", None).await.unwrap();
     assert_eq!(actual, newer_value);
-    assert_eq!(meta.id, second.id);
+    assert_eq!(meta.version, second.version);
     assert_eq!(layer, 0);
     let (actual, meta, layer) = store.get_json(&parent_uri, None).await.unwrap();
     assert_eq!(actual, value);
-    assert_eq!(meta.id, first.id);
+    assert_eq!(meta.version, first.version);
     assert_eq!(meta.user_metadata, json!({"owner": "test"}));
     assert_eq!(layer, 0);
     let (actual, meta, layer) = store.get("artifacts/raw.bin", None).await.unwrap();
     assert_eq!(actual, payload);
-    assert_eq!(meta.id, raw.id);
+    assert_eq!(meta.version, raw.version);
     assert_eq!(meta.size, payload.len() as u64);
     assert_eq!(layer, 0);
 
@@ -117,7 +117,7 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
         .await
         .unwrap();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].0.id, raw.id);
+    assert_eq!(filtered[0].0.version, raw.version);
 
     let prefixes = store
         .list_prefixes(None, false)
@@ -143,7 +143,7 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
         .await
         .unwrap();
     assert_eq!(nested.len(), 1);
-    assert!(matches!(&nested[0], PrefixEntry::Leaf((entry, 0)) if entry.id == raw.id));
+    assert!(matches!(&nested[0], PrefixEntry::Leaf((entry, 0)) if entry.version == raw.version));
 
     let history = store
         .get_history("config.json", false)
@@ -164,7 +164,7 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
     assert_eq!(graph[&child_uri].parents, vec![parent_uri.clone()]);
     assert_eq!(graph[&parent_uri].children, vec![child_uri.clone()]);
     assert!(graph[&parent_uri].parents.is_empty());
-    assert_eq!(graph[&parent_uri].metadata.id, first.id);
+    assert_eq!(graph[&parent_uri].metadata.version, first.version);
 
     let delete_uri =
         LdsUri::absolute_unversioned(store.write_layer().unwrap(), &raw.name).to_string();
@@ -204,7 +204,6 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
     assert_eq!(deleted.len(), 1);
     assert!(deleted[0].0.is_deleted);
     assert_eq!(deleted[0].0.version, raw.version);
-    assert_eq!(deleted[0].0.id, raw.id);
     assert_eq!(deleted[0].1, 0);
 }
 
@@ -351,7 +350,7 @@ async fn relative_parent_lineage_is_scoped_to_each_local_store() {
         assert!(child.children.is_empty());
         assert_eq!(parent.store_idx, index);
         assert_eq!(parent.layer_idx, 0);
-        assert_eq!(parent.metadata.id, base.id);
+        assert_eq!(parent.metadata.version, base.version);
         assert_eq!(parent.metadata.user_metadata, base.user_metadata);
         assert!(parent.parents.is_empty());
         assert_eq!(parent.children, vec![child_uri.clone()]);
@@ -421,11 +420,11 @@ async fn two_local_layers_newer_upper_wins() {
     assert!(second.version > first.version);
     let (data, meta, layer) = store.get("shared", None).await.unwrap();
     assert_eq!(data.as_ref(), b"upper");
-    assert_eq!(meta.id, second.id);
+    assert_eq!(meta.version, second.version);
     assert_eq!(layer, 1);
     let (data, meta, layer) = store.get("shared", Some(&first.version)).await.unwrap();
     assert_eq!(data.as_ref(), b"lower");
-    assert_eq!(meta.id, first.id);
+    assert_eq!(meta.version, first.version);
     assert_eq!(layer, 0);
 
     let history = store
@@ -435,11 +434,11 @@ async fn two_local_layers_newer_upper_wins() {
         .await
         .unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!((history[0].0.id, history[0].1), (first.id, 0));
-    assert_eq!((history[1].0.id, history[1].1), (second.id, 1));
+    assert_eq!((history[0].0.version, history[0].1), (first.version, 0));
+    assert_eq!((history[1].0.version, history[1].1), (second.version, 1));
     let upper = LiminalDS::new(vec![upper_root]).await.unwrap();
-    assert_eq!(upper.get("shared", None).await.unwrap().1.id, second.id);
-    assert_eq!(lower.get("shared", None).await.unwrap().1.id, first.id);
+    assert_eq!(upper.get("shared", None).await.unwrap().1.version, second.version);
+    assert_eq!(lower.get("shared", None).await.unwrap().1.version, first.version);
 }
 
 #[tokio::test]
@@ -463,7 +462,7 @@ async fn latest_is_newest_live_version_across_local_layers() {
     assert!(second.version > first.version);
     store.delete("item", &second.version).await.unwrap();
     let (metadata, layer) = store.get_metadata("item", None).await.unwrap();
-    assert_eq!(metadata.id, first.id);
+    assert_eq!(metadata.version, first.version);
     assert_eq!(layer, 0);
     store.delete("item", &first.version).await.unwrap();
     assert!(matches!(
@@ -507,27 +506,6 @@ async fn batch_delete_streams_prefix_and_all_version_outcomes() {
     assert!(matches!(
         store.get("multi", None).await,
         Err(LiminalDsError::ItemNotFound { .. })
-    ));
-}
-
-#[tokio::test]
-async fn delete_by_id_targets_the_stored_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
-    let metadata = store
-        .put("item", Bytes::from_static(b"data"), binary_type(), json!({}))
-        .await
-        .unwrap();
-    let deleted = store.delete_by_id(metadata.id).await.unwrap();
-    assert_eq!(deleted, (metadata.name.clone(), metadata.version));
-    assert!(matches!(
-        store.get_metadata("item", Some(&metadata.version)).await,
-        Err(LiminalDsError::ItemNotFound { .. })
-    ));
-    let missing = uuid::Uuid::new_v4();
-    assert!(matches!(
-        store.delete_by_id(missing).await,
-        Err(LiminalDsError::ItemNotFound { name }) if name == missing.to_string()
     ));
 }
 
@@ -578,4 +556,26 @@ async fn absolute_parent_lineage_is_shared_across_local_stores_at_depth_cutoff()
     assert_eq!(children.len(), 2);
     assert!(children.contains(&seed_uri));
     assert!(children.contains(&child_uri));
+}
+
+#[tokio::test]
+async fn versions_locate_payloads_and_preserve_rapid_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let mut versions = Vec::new();
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        let metadata = store.put("item", Bytes::copy_from_slice(payload), binary_type(), json!({})).await.unwrap();
+        let version = metadata.version.to_string();
+        let tail = version.rsplit_once('.').unwrap().1;
+        assert_eq!(std::fs::read(dir.path().join(format!("data/{tail}"))).unwrap(), payload);
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(format!("metadata/{tail}"))).unwrap(),
+        ).unwrap();
+        assert_eq!(stored["version"], version);
+        versions.push((metadata.version, payload));
+    }
+    assert_ne!(versions[0].0, versions[1].0);
+    for (version, payload) in versions {
+        assert_eq!(store.get("item", Some(&version)).await.unwrap().0.as_ref(), payload);
+    }
 }

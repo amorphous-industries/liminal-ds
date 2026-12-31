@@ -4,7 +4,7 @@ use std::str::FromStr;
 use crate::error::LiminalDsError;
 use crate::layer::{Layer, Location};
 use crate::object_key::validate_item_name;
-use crate::timestamp::LdsTimestamp;
+use crate::version::LdsVersion;
 
 /// The storage backend named by an absolute LDS URI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -19,12 +19,17 @@ pub enum UriBackend {
 ///
 /// | Form | Example |
 /// |------|---------|
-/// | S3, versioned | `lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z` |
+/// | S3, versioned | `lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.00112233445566778899aabbccddeeff` |
 /// | S3, unversioned | `lds://s3:my-bucket/relatrix/features/extraction` |
-/// | File, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z` |
+/// | File, versioned | `lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z.00112233445566778899aabbccddeeff` |
 /// | File, unversioned | `lds://file:/data/store/a/b` |
-/// | Relative + versioned | `features/extraction?version=LDS20260308.143022.518734Z` |
+/// | Relative + versioned | `features/extraction?version=LDS20260308.143022.518734Z.00112233445566778899aabbccddeeff` |
 /// | Relative, unversioned | `features/extraction` |
+///
+/// Versions require the full `{timestamp}.{tail}` token: an LDS timestamp followed
+/// by a dot and exactly 32 lowercase hexadecimal tail digits (no hyphens).
+/// Timestamp-only versions and malformed tokens are rejected as
+/// [`LiminalDsError::InvalidLdsUri`].
 ///
 /// A File URI embeds an absolute machine path, so it resolves only where that
 /// path holds the store. Paths are literal, without percent-encoding or decoding;
@@ -59,7 +64,7 @@ pub struct LdsUri {
     /// Call [`LdsUri::resolve`] to extract the bare name.
     pub name: String,
     /// Version.  `None` means "latest" / unspecified.
-    pub version: Option<LdsTimestamp>,
+    pub version: Option<LdsVersion>,
 }
 
 impl LdsUri {
@@ -73,7 +78,7 @@ impl LdsUri {
     }
 
     /// Create a relative URI from an item name and version.
-    pub fn relative(name: &str, version: &LdsTimestamp) -> Self {
+    pub fn relative(name: &str, version: &LdsVersion) -> Self {
         LdsUri {
             backend: None,
             prefix: None,
@@ -104,7 +109,7 @@ impl LdsUri {
     }
 
     /// Create an absolute URI from a layer, item name, and version.
-    pub fn absolute(layer: &Layer, name: &str, version: &LdsTimestamp) -> Self {
+    pub fn absolute(layer: &Layer, name: &str, version: &LdsVersion) -> Self {
         Self {
             version: Some(*version),
             ..Self::absolute_unversioned(layer, name)
@@ -302,9 +307,9 @@ pub fn validate_write_target(
 /// of scanning all layers. Returns `(name, effective_version)`.
 pub fn resolve_delete_target(
     input: &str,
-    version: Option<&LdsTimestamp>,
+    version: Option<&LdsVersion>,
     write_layer: &Layer,
-) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<(String, Option<LdsVersion>), LiminalDsError> {
     reject_non_lds_scheme(input)?;
 
     let uri = LdsUri::parse(input)?;
@@ -344,9 +349,9 @@ pub fn resolve_delete_target(
 /// - The effective version is whichever of URI version or `version` param is set
 pub fn resolve_read_target(
     input: &str,
-    version: Option<&LdsTimestamp>,
+    version: Option<&LdsVersion>,
     layers: &[Layer],
-) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<(String, Option<LdsVersion>), LiminalDsError> {
     reject_non_lds_scheme(input)?;
 
     let uri = LdsUri::parse(input)?;
@@ -447,21 +452,21 @@ impl FromStr for LdsUri {
 /// Split `"some/path[?key=val&...]"` into `("some/path", version)`.
 ///
 /// Parses `&`-separated `key=value` query parameters.  The `version` key is
-/// extracted as an [`LdsTimestamp`]; all other keys are silently ignored,
+/// extracted as an [`LdsVersion`]; all other keys are silently ignored,
 /// allowing future parameters to be added without breaking existing URIs.
 fn split_path_and_query(
     s: &str,
     err: &impl Fn(&str) -> LiminalDsError,
-) -> Result<(String, Option<LdsTimestamp>), LiminalDsError> {
+) -> Result<(String, Option<LdsVersion>), LiminalDsError> {
     match s.split_once('?') {
         Some((path, query)) => {
-            let mut version: Option<LdsTimestamp> = None;
+            let mut version: Option<LdsVersion> = None;
             for pair in query.split('&') {
                 if let Some(v) = pair.strip_prefix("version=") {
-                    let ts = v
-                        .parse::<LdsTimestamp>()
+                    let parsed_version = v
+                        .parse::<LdsVersion>()
                         .map_err(|_| err(&format!("invalid version string '{v}'")))?;
-                    version = Some(ts);
+                    version = Some(parsed_version);
                 }
                 // Unknown keys are ignored for forward-compatibility.
             }
@@ -475,7 +480,7 @@ fn split_path_and_query(
 mod tests {
     use super::*;
 
-    fn ts(s: &str) -> LdsTimestamp {
+    fn ts(s: &str) -> LdsVersion {
         s.parse().unwrap()
     }
 
@@ -489,20 +494,20 @@ mod tests {
 
     #[test]
     fn relative_versioned_display() {
-        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"));
+        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001"));
         assert_eq!(
             uri.to_string(),
-            "features/extraction?version=LDS20260308.143022.518734Z"
+            "features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
         );
     }
 
     #[test]
     fn absolute_versioned_display() {
         for (root, expected) in [
-            ("s3://my-bucket/relatrix", "lds://s3:my-bucket/relatrix/a/b?version=LDS20260308.143022.518734Z"),
-            ("file:///data/store", "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z"),
+            ("s3://my-bucket/relatrix", "lds://s3:my-bucket/relatrix/a/b?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"),
+            ("file:///data/store", "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"),
         ] {
-            let uri = LdsUri::absolute(&layer(root), "a/b", &ts("LDS20260308.143022.518734Z"));
+            let uri = LdsUri::absolute(&layer(root), "a/b", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001"));
             assert_eq!(uri.to_string(), expected);
         }
     }
@@ -510,10 +515,10 @@ mod tests {
     #[test]
     fn absolute_no_prefix_display() {
         let l = layer("s3://my-bucket");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
+        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001"));
         assert_eq!(
             uri.to_string(),
-            "lds://s3:my-bucket/features/extraction?version=LDS20260308.143022.518734Z"
+            "lds://s3:my-bucket/features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
         );
     }
 
@@ -541,7 +546,7 @@ mod tests {
 
     #[test]
     fn parse_relative_versioned() {
-        let uri: LdsUri = "features/extraction?version=LDS20260308.143022.518734Z"
+        let uri: LdsUri = "features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
             .parse()
             .unwrap();
         assert!(!uri.is_absolute());
@@ -549,7 +554,7 @@ mod tests {
         assert_eq!(uri.name, "features/extraction");
         assert_eq!(
             uri.version.unwrap().to_string(),
-            "LDS20260308.143022.518734Z"
+            "LDS20260308.143022.518734Z.00000000000000000000000000000001"
         );
     }
 
@@ -564,7 +569,7 @@ mod tests {
     #[test]
     fn parse_absolute_versioned() {
         let uri: LdsUri =
-            "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z"
+            "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
                 .parse()
                 .unwrap();
         assert!(uri.is_absolute());
@@ -590,7 +595,7 @@ mod tests {
 
     #[test]
     fn round_trip_relative() {
-        let s = "features/extraction?version=LDS20260308.143022.518734Z";
+        let s = "features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001";
         let uri: LdsUri = s.parse().unwrap();
         assert_eq!(uri.to_string(), s);
     }
@@ -599,11 +604,11 @@ mod tests {
     fn round_trip_absolute() {
         for (s, path) in [
             (
-                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
                 "relatrix/features/extraction",
             ),
             (
-                "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z",
+                "lds://file:/data/store/a/b?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
                 "data/store/a/b",
             ),
         ] {
@@ -621,7 +626,7 @@ mod tests {
     #[test]
     fn resolve_relative_to_absolute() {
         let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z"))
+        let uri = LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001"))
             .resolve(&l);
         assert!(uri.is_absolute());
         assert_eq!(uri.backend, Some(UriBackend::S3 { bucket: "my-bucket".into() }));
@@ -645,7 +650,7 @@ mod tests {
     #[test]
     fn resolve_already_resolved_is_noop() {
         let l = layer("s3://my-bucket/relatrix");
-        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z"));
+        let uri = LdsUri::absolute(&l, "features/extraction", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001"));
         let uri2 = uri.clone().resolve(&l);
         assert_eq!(uri, uri2);
     }
@@ -654,7 +659,7 @@ mod tests {
     fn resolve_layer_no_prefix() {
         let l = layer("s3://my-bucket");
         let uri =
-            LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z")).resolve(&l);
+            LdsUri::relative("features/extraction", &ts("LDS20260308.143022.518734Z.00000000000000000000000000000001")).resolve(&l);
         assert_eq!(uri.backend, Some(UriBackend::S3 { bucket: "my-bucket".into() }));
         assert_eq!(uri.prefix.as_deref(), Some(""));
         assert_eq!(uri.name, "features/extraction");
@@ -664,11 +669,11 @@ mod tests {
     fn resolve_mismatch_is_noop() {
         for (input, root) in [
             (
-                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
                 "s3://other-bucket/relatrix",
             ),
             (
-                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z",
+                "lds://s3:my-bucket/relatrix/features/extraction?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
                 "s3://my-bucket/other-prefix",
             ),
             ("lds://file:/data/store/a/b", "file:///data/other"),
@@ -726,7 +731,7 @@ mod tests {
     #[test]
     fn unknown_query_params_are_ignored() {
         // Unknown keys are tolerated for forward-compatibility.
-        let uri: LdsUri = "features/extraction?foo=bar&version=LDS20260308.143022.518734Z"
+        let uri: LdsUri = "features/extraction?foo=bar&version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
             .parse()
             .unwrap();
         assert_eq!(uri.name, "features/extraction");
@@ -749,7 +754,7 @@ mod tests {
 
     #[test]
     fn parse_error_empty_name() {
-        assert!("?version=LDS20260308.143022.518734Z"
+        assert!("?version=LDS20260308.143022.518734Z.00000000000000000000000000000001"
             .parse::<LdsUri>()
             .is_err());
     }
@@ -777,7 +782,7 @@ mod tests {
     fn write_target_rejects_versioned_uri() {
         let l = layer("s3://my-bucket/relatrix");
         let err = validate_write_target(
-            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
             &l,
         )
         .unwrap_err();
@@ -788,7 +793,7 @@ mod tests {
     fn write_target_rejects_versioned_bare_name() {
         let l = layer("s3://my-bucket/relatrix");
         let err = validate_write_target(
-            "config/settings?version=LDS20260308.143022.518734Z",
+            "config/settings?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
             &l,
         )
         .unwrap_err();
@@ -854,7 +859,7 @@ mod tests {
     #[test]
     fn read_target_bare_name_with_param_version() {
         let layers = vec![layer("s3://my-bucket/relatrix")];
-        let v = ts("LDS20260308.143022.518734Z");
+        let v = ts("LDS20260308.143022.518734Z.00000000000000000000000000000001");
         let (name, version) = resolve_read_target("config/settings", Some(&v), &layers).unwrap();
         assert_eq!(name, "config/settings");
         assert_eq!(version.unwrap(), v);
@@ -864,7 +869,7 @@ mod tests {
     fn read_target_uri_with_version() {
         let layers = vec![layer("s3://my-bucket/relatrix")];
         let (name, version) = resolve_read_target(
-            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z",
+            "lds://s3:my-bucket/relatrix/config/settings?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
             None,
             &layers,
         )
@@ -872,16 +877,16 @@ mod tests {
         assert_eq!(name, "config/settings");
         assert_eq!(
             version.unwrap().to_string(),
-            "LDS20260308.143022.518734Z"
+            "LDS20260308.143022.518734Z.00000000000000000000000000000001"
         );
     }
 
     #[test]
     fn read_target_conflicting_version() {
         let layers = vec![layer("s3://my-bucket/relatrix")];
-        let v = ts("LDS20260308.143022.518734Z");
+        let v = ts("LDS20260308.143022.518734Z.00000000000000000000000000000001");
         let err = resolve_read_target(
-            "config/settings?version=LDS20260308.143022.518734Z",
+            "config/settings?version=LDS20260308.143022.518734Z.00000000000000000000000000000001",
             Some(&v),
             &layers,
         )
