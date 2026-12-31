@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use futures_util::{Stream, StreamExt};
 use liminal_ds::{
-    get_lineage, BatchDeleteSpec, ContentType, LdsUri, LdsVersion, LiminalDS, PrefixEntry,
+    get_lineage, BatchDeleteSpec, ContentType, LdsUri, LdsVersion, LiminalDS, PrefixEntry, StreamStatus,
 };
+use liminal_ds_deleter::{HardDeleteError, StagingOutcome};
 use serde_json::Value;
 
 use crate::{output, store_choice::StoreChoice};
@@ -28,13 +29,17 @@ pub enum Command {
     /// Show metadata without downloading data.
     Info(ItemOptions),
     /// Print item content to stdout.
-    Cat(ItemOptions),
+    Cat(CatOptions),
     /// Download item data to a file.
     Get(GetOptions),
     /// Store data from FILE or stdin.
     Put(PutOptions),
     /// Delete items. With --json, -R and --all-versions print one JSON object per line.
     Rm(RemoveOptions),
+    /// Remove committed and orphaned staging. With --json, print JSONL.
+    PurgeStaging(StagingOptions),
+    /// Abandon an uncommitted stream. Its writer must be gone.
+    Abandon(AbandonOptions),
     /// Show configured store layers.
     Layers,
     /// Trace data provenance via parent metadata.
@@ -44,6 +49,9 @@ pub enum Command {
 #[derive(Args)]
 pub struct ListOptions {
     prefix: Option<String>,
+    /// List unpublished streams and their durable lengths.
+    #[arg(long, conflicts_with_all = ["long", "include_deleted", "recursive", "limit"])]
+    uncommitted: bool,
     /// Long format (fetch full metadata).
     #[arg(short = 'l')]
     long: bool,
@@ -81,6 +89,43 @@ pub struct ItemOptions {
     /// LDS version.
     #[arg(long)]
     version: Option<String>,
+}
+
+#[derive(Args)]
+pub struct CatOptions {
+    name: String,
+    /// LDS version.
+    #[arg(long)]
+    version: Option<String>,
+    /// Raw byte range START..END; requires an absolute, versioned URI.
+    #[arg(long, value_parser = parse_range, conflicts_with = "version")]
+    range: Option<std::ops::Range<u64>>,
+}
+
+fn parse_range(value: &str) -> std::result::Result<std::ops::Range<u64>, String> {
+    let invalid = || "expected START..END with unsigned byte offsets and START <= END".to_owned();
+    let (start, end) = value.split_once("..").ok_or_else(invalid)?;
+    let start = start.parse::<u64>().map_err(|_| invalid())?;
+    let end = end.parse::<u64>().map_err(|_| invalid())?;
+    if start > end {
+        return Err(invalid());
+    }
+    Ok(start..end)
+}
+
+#[derive(Args)]
+pub struct StagingOptions {
+    /// Preview cleanup without mutating.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+pub struct AbandonOptions {
+    uri: String,
+    /// Preview abandonment without mutating.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -193,6 +238,13 @@ fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
 }
 
 async fn ls(store: &LiminalDS, options: &ListOptions, json: bool) -> Result<()> {
+    if options.uncommitted {
+        let mut entries = store.list_uncommitted_streams(options.prefix.as_deref());
+        while let Some(entry) = entries.next().await {
+            output::uncommitted_stream(&entry?, json)?;
+        }
+        return Ok(());
+    }
     let mut entries = listing(store, options);
     let mut output = output::Listing::new(
         json,
@@ -478,6 +530,26 @@ async fn rm(choice: &mut StoreChoice, options: RemoveOptions, json: bool) -> Res
     Ok(ExitCode::SUCCESS)
 }
 
+async fn report_staging(
+    store: &LiminalDS,
+    outcomes: impl Stream<Item = std::result::Result<StagingOutcome, HardDeleteError>>,
+    json: bool,
+) -> Result<()> {
+    let layer = store.write_layer();
+    let outcomes = outcomes.map(|result| {
+        result.map(|outcome| {
+            let uri = match (layer, outcome.name.as_deref(), outcome.version.as_ref()) {
+                (Some(layer), Some(name), Some(version)) => {
+                    Some(LdsUri::absolute(layer, name, version).to_string())
+                }
+                _ => None,
+            };
+            (outcome, uri)
+        })
+    });
+    output::staging(outcomes, json).await
+}
+
 pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Result<ExitCode> {
     match command {
         Command::Ls(options) => {
@@ -507,7 +579,29 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
             output::emit_metadata(&output::metadata(&meta, Some(absolute)), json)?;
         }
         Command::Cat(options) => {
+            let absolute_versioned = LdsUri::parse(&options.name)
+                .is_ok_and(|uri| uri.is_absolute() && uri.is_versioned());
+            if options.range.is_some() && !absolute_versioned {
+                output::error("--range requires an absolute, versioned URI and no --version.")?;
+                return Ok(ExitCode::from(2));
+            }
             let store = choice.for_name(&options.name).await?;
+            let range = if let Some(range) = options.range {
+                Some(range)
+            } else if absolute_versioned && options.version.is_none()
+                && store.stream_status(&options.name).await? == StreamStatus::Uncommitted
+            {
+                Some(0..u64::MAX)
+            } else {
+                None
+            };
+            if let Some(range) = range {
+                let mut chunks = store.read_range(&options.name, range);
+                while let Some(chunk) = chunks.next().await {
+                    output::raw_chunk(&chunk?)?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let version = options
                 .version
                 .as_deref()
@@ -535,6 +629,16 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
         }
         Command::Put(options) => return put(choice, options, json).await,
         Command::Rm(options) => return rm(choice, options, json).await,
+        Command::PurgeStaging(options) => {
+            let store = choice.default().await?;
+            let outcomes = liminal_ds_deleter::purge_staging(store, options.dry_run).await?;
+            report_staging(store, outcomes, json).await?;
+        }
+        Command::Abandon(options) => {
+            let store = choice.for_name(&options.uri).await?;
+            let outcome = liminal_ds_deleter::abandon_stream(store, &options.uri, options.dry_run).await?;
+            report_staging(store, futures_util::stream::once(async { Ok(outcome) }), json).await?;
+        }
         Command::Layers => {
             let store = choice.default().await?;
             let roots = store

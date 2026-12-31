@@ -12,8 +12,10 @@ struct Cli {
     /// S3 root URI (repeatable). Overrides config file.
     #[arg(short = 's', long = "store", global = true)]
     roots: Vec<String>,
-    /// JSON output: one JSON object per line for ls, history, rm -R (including --hard),
-    /// and rm --all-versions; one JSON value for every other command.
+    /// JSON output: JSONL for ls (including ls --uncommitted), history,
+    /// rm -R (including --hard), rm --all-versions, purge-staging and abandon;
+    /// one JSON value for other commands.
+    /// Streaming cat writes raw bytes, not JSON.
     #[arg(long = "json", global = true)]
     json_output: bool,
     #[command(subcommand)]

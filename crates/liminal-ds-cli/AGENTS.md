@@ -1,7 +1,7 @@
 # CLI
 
 The Rust `lds` binary supports `ls`, `history`, `info`, `cat`, `layers`,
-`lineage`, `get`, `put` and `rm`. Install it with
+`lineage`, `get`, `put`, `rm`, `purge-staging` and `abandon`. Install it with
 `cargo install --path crates/liminal-ds-cli`. Add `--no-default-features` to
 build `lds` without S3 or the AWS SDK. See the
 [root instructions](../../AGENTS.md) for repository-wide workflow.
@@ -10,7 +10,7 @@ build `lds` without S3 or the AWS SDK. See the
 
 - `src/store_choice.rs` owns lazy configuration and store/root selection. Default roots come from repeated `--store` flags, falling back to `stores` in `~/.config/liminal_ds/config.toml`. Absolute item URIs are matched against known roots from both sources.
 - `src/commands.rs` owns clap arguments, option checks and store calls.
-- `src/output.rs` owns all record shapes and text/JSON rendering, including batch-delete and hard-delete reports.
+- `src/output.rs` owns all record shapes and text/JSON rendering, including batch-delete, hard-delete, uncommitted discovery and staging cleanup reports.
 - `src/main.rs` dispatches commands and handles exit status.
 - Store access, URIs and codecs belong to `liminal_ds`; physical deletion belongs to the Rust `liminal_ds_deleter` crate. Use only their public APIs; the CLI must not talk directly to S3.
 
@@ -26,7 +26,10 @@ positive unsigned integers and are mutually exclusive.
 
 With `--json`, `ls`, `history`, `rm -R`, `rm --all-versions` and `rm --hard -R` emit JSONL:
 one JSON object per line, with no array wrapper and no output for empty results.
-Other commands retain their existing JSON shapes; `cat` retains its content output.
+Uncommitted-stream discovery and staging cleanup also emit JSONL. Other commands
+retain their existing JSON shapes; `cat` retains its content output. Streaming
+`cat` writes each raw chunk unchanged and flushes it, without decoding, JSON
+wrapping, terminal warnings or added newlines.
 
 `rm` requires an explicit target form:
 
@@ -53,6 +56,46 @@ Text mode prints one line per outcome, with failures and skips on stderr;
 stderr: removed, planned, skipped, failed, keys deleted and keys failed.
 Per-version failures keep the existing exit status; terminal errors propagate.
 
+`lds ls --uncommitted [PREFIX]` lists unpublished streams as a stream. It cannot
+be combined with `-l`, `-a`, `-R` or `--limit` (exit code 2).
+
+`lds cat URI` prints an uncommitted stream's durable bytes when URI is absolute
+and versioned and `--version` is absent. `lds cat --range START..END URI`
+prints raw bytes in `[START, END)` for an uncommitted or committed stream,
+clipped to its durable length. The range requires an absolute, versioned URI
+and cannot be combined with `--version`; invalid targets exit with code 2.
+Other `cat` targets retain their content-type rendering.
+
+`lds purge-staging [--dry-run]` cleans staging in the default store.
+`lds abandon URI [--dry-run]` abandons one stream; its writer must be gone.
+Both use the same per-outcome text/JSONL rendering.
+
+Uncommitted discovery includes open writers, not just abandoned streams. Text
+records contain the absolute versioned URI and durable length (or `-` when
+staging is missing or broken). JSONL fields are `name`, `version`, `uri`,
+`durable_length` (or null), `content_type` and `user_metadata`.
+Metadata keys are sorted; content types use the existing CLI representation.
+
+Staging cleanup uses the deleter's `purge_staging` and `abandon_stream` APIs.
+Both require exactly one layer and support dry runs. Purging keeps uncommitted
+staging and removes only committed/orphaned staging; it never removes start
+events or publication keys. Abandoning requires an absolute versioned URI and
+an uncommitted stream whose writer is known to be gone. It removes the start
+event first, then staging. Neither operation coordinates with active writers.
+
+The `staging` renderer streams outcomes without collecting them. Text identifies
+a stream by its write-layer URI when name/version are known, otherwise by tail;
+per-stream failures go to stderr. JSONL fields are `tail`, `name`, `version`,
+`uri` (null without identity), and `status`: `kept`, `planned` (with `key_count`),
+or `removed` / `failed` (both with numeric `keys_deleted`, bounded `failed_keys`
+sample and `failed_key_count`). Any nonzero `failed_key_count` makes a removal
+`failed` in both formats, including partial and complete failures.
+Both modes finish with stderr totals: kept, planned, removed, keys deleted
+and keys failed. The removed total counts only successful removals. Failed-key
+totals use `failed_key_count`, not sample length.
+Per-stream failures retain the existing exit status; terminal errors propagate
+only after totals are printed, matching hard deletion.
+
 The version, all-versions and recursive selectors are mutually exclusive.
 Versions must be full 59-character timestamp-plus-random-tail strings.
 Invalid combinations return exit code 2.
@@ -61,7 +104,7 @@ Invalid combinations return exit code 2.
 
 Run `cargo test -p liminal-ds-cli --bin lds` for rendering and store-choice
 unit tests (`make rust-test` includes them). Run
-`cargo test -p liminal-ds-cli --test end_to_end` for rejected `rm` forms.
+`cargo test -p liminal-ds-cli --test end_to_end` for argument rejections and local stream commands.
 The S3 end-to-end test is
 `cargo test -p liminal-ds-cli --test end_to_end -- --ignored`, also included in
 `make integration-test`; it requires AWS credentials and `test-liminal-ds`.
