@@ -21,7 +21,7 @@ pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetad
 pub use object_key::{ListEntry, PrefixEntry};
 pub use store::{
     get_lineage, BatchDeleteSpec, DeleteOutcome, LineageNode, LiminalDS,
-    StagedStream, StagedStreamState, StreamStatus, UncommittedStream,
+    PrefixLabelKey, StagedStream, StagedStreamState, StreamStatus, UncommittedStream,
 };
 pub use stream::{FollowEvent, StreamFollower, StreamReader, StreamWriter};
 pub use timestamp::LdsTimestamp;

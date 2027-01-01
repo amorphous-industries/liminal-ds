@@ -2,7 +2,8 @@
 //!
 //! All live versions are logically deleted before any physical removal begins.
 //! A second listing skips live winners and removes marked versions in bounded,
-//! index-first batches. Per-version outcomes are streamed to the caller.
+//! index-first batches. Labels go last after complete version removal.
+//! Per-version and per-label outcomes are streamed to the caller.
 
 use std::pin::Pin;
 
@@ -12,8 +13,8 @@ use liminal_ds::object_key::{
     data_key, deletion_key, metadata_key, object_key, staging_tail, stream_event_key,
 };
 use liminal_ds::{
-    BatchDeleteSpec, LdsUri, LdsVersion, LiminalDS, ListEntry, Location, StagedStream,
-    StagedStreamState, StreamStatus,
+    BatchDeleteSpec, LdsUri, LdsVersion, LiminalDS, ListEntry, Location, PrefixLabelKey,
+    StagedStream, StagedStreamState, StreamStatus,
 };
 use thiserror::Error;
 
@@ -199,9 +200,32 @@ async fn clean_staging(
     Ok(counts.status(dry_run))
 }
 
+/// One version or physical prefix label outcome.
+#[derive(Debug)]
+pub enum HardDeleteOutcome {
+    Version(VersionOutcome),
+    Label(LabelOutcome),
+}
+
+/// One physical prefix label key's outcome.
+#[derive(Debug)]
+pub struct LabelOutcome {
+    pub prefix: String,
+    pub label: String,
+    pub result: LabelStatus,
+}
+
+/// Recoverable outcomes of planning or removing a label key.
+#[derive(Debug)]
+pub enum LabelStatus {
+    Planned,
+    Removed,
+    Failed,
+}
+
 /// One version's outcome, emitted as work completes.
 #[derive(Debug)]
-pub struct HardDeleteOutcome {
+pub struct VersionOutcome {
     pub name: String,
     pub version: String,
     pub result: HardDeleteStatus,
@@ -250,6 +274,8 @@ pub enum HardDeleteError {
 /// batches of at most 250 versions. Live winners (including concurrent writes)
 /// are never removed. A dry run writes nothing and plans each version's keys,
 /// including the marker that a real run would write for a live version.
+/// Matching present and removed label keys go last, only if no version was
+/// skipped or failed. Dry runs plan labels after versions without writing.
 /// Listing and request failures end the stream after yielding an error.
 pub async fn hard_delete<'a>(
     store: &'a LiminalDS,
@@ -305,6 +331,7 @@ async fn delete_versions(
     dry_run: bool,
     sender: &tokio::sync::mpsc::Sender<Result<HardDeleteOutcome, HardDeleteError>>,
 ) -> Result<(), HardDeleteError> {
+    let mut versions_complete = true;
     if !dry_run {
         let outcomes = store.batch_delete(BatchDeleteSpec {
             prefixes: vec![prefix],
@@ -317,11 +344,12 @@ async fn delete_versions(
                 // Source-listing failures have no version and stop the run.
                 let version = outcome.version
                     .ok_or_else(|| HardDeleteError::Listing(error.to_string()))?;
-                let _ = sender.send(Ok(HardDeleteOutcome {
+                versions_complete = false;
+                let _ = sender.send(Ok(HardDeleteOutcome::Version(VersionOutcome {
                     name: outcome.name,
                     version: version.to_string(),
                     result: HardDeleteStatus::MarkerWriteFailed { message: error.to_string() },
-                })).await;
+                }))).await;
             }
         }
     }
@@ -339,33 +367,80 @@ async fn delete_versions(
         if dry_run {
             entry.is_deleted = true;
             let plan = plan_keys(&entry);
-            let _ = sender.send(Ok(HardDeleteOutcome {
+            let _ = sender.send(Ok(HardDeleteOutcome::Version(VersionOutcome {
                 name: entry.name,
                 version: entry.version.to_string(),
                 result: HardDeleteStatus::Planned {
                     key_count: usize::from(plan.index.is_some())
                         + usize::from(plan.event.is_some()) + plan.remaining.len(),
                 },
-            })).await;
+            }))).await;
         } else if !entry.is_deleted {
-            let _ = sender.send(Ok(HardDeleteOutcome {
+            versions_complete = false;
+            let _ = sender.send(Ok(HardDeleteOutcome::Version(VersionOutcome {
                 name: entry.name,
                 version: entry.version.to_string(),
                 result: HardDeleteStatus::SkippedLive,
-            })).await;
+            }))).await;
         } else {
             batch.push(entry);
             if batch.len() == BATCH_SIZE {
                 for outcome in delete_batch(&remove_keys, std::mem::take(&mut batch)).await? {
-                    let _ = sender.send(Ok(outcome)).await;
+                    if let HardDeleteStatus::Removed { failed_keys, .. } = &outcome.result {
+                        versions_complete &= failed_keys.is_empty();
+                    }
+                    let _ = sender.send(Ok(HardDeleteOutcome::Version(outcome))).await;
                 }
             }
         }
     }
     if !batch.is_empty() {
         for outcome in delete_batch(&remove_keys, batch).await? {
-            let _ = sender.send(Ok(outcome)).await;
+            if let HardDeleteStatus::Removed { failed_keys, .. } = &outcome.result {
+                versions_complete &= failed_keys.is_empty();
+            }
+            let _ = sender.send(Ok(HardDeleteOutcome::Version(outcome))).await;
         }
+    }
+    if versions_complete {
+        let mut labels = store.prefix_label_keys(0, prefix);
+        let mut batch = Vec::with_capacity(KEY_BATCH_SIZE);
+        while let Some(label) = labels.try_next().await
+            .map_err(|error| HardDeleteError::Listing(error.to_string()))?
+        {
+            if dry_run {
+                let _ = sender.send(Ok(HardDeleteOutcome::Label(LabelOutcome {
+                    prefix: label.prefix, label: label.label, result: LabelStatus::Planned,
+                }))).await;
+            } else {
+                batch.push(label);
+                if batch.len() == KEY_BATCH_SIZE {
+                    delete_labels(&remove_keys, std::mem::take(&mut batch), sender).await?;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            delete_labels(&remove_keys, batch, sender).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_labels(
+    remove_keys: &KeyRemover,
+    labels: Vec<PrefixLabelKey>,
+    sender: &tokio::sync::mpsc::Sender<Result<HardDeleteOutcome, HardDeleteError>>,
+) -> Result<(), HardDeleteError> {
+    let failed = remove_keys(labels.iter().map(|label| label.key.clone()).collect()).await?;
+    for label in labels {
+        let result = if failed.contains(&label.key) {
+            LabelStatus::Failed
+        } else {
+            LabelStatus::Removed
+        };
+        let _ = sender.send(Ok(HardDeleteOutcome::Label(LabelOutcome {
+            prefix: label.prefix, label: label.label, result,
+        }))).await;
     }
     Ok(())
 }
@@ -397,7 +472,7 @@ fn plan_keys(entry: &ListEntry) -> KeyPlan {
 async fn delete_batch(
     remove_keys: &KeyRemover,
     entries: Vec<ListEntry>,
-) -> Result<Vec<HardDeleteOutcome>, HardDeleteError> {
+) -> Result<Vec<VersionOutcome>, HardDeleteError> {
     let plans: Vec<_> = entries.iter().map(plan_keys).collect();
     let indexes = plans.iter().filter_map(|plan| plan.index.clone()).collect();
     // The first request contains indexes only. A failed index prevents all
@@ -460,7 +535,7 @@ async fn delete_batch(
                     }
                 }
             }
-            HardDeleteOutcome {
+            VersionOutcome {
                 name: entry.name,
                 version: entry.version.to_string(),
                 result: HardDeleteStatus::Removed {

@@ -2,7 +2,9 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use liminal_ds::object_key::{data_key, metadata_key};
 use liminal_ds::{ContentType, LiminalDS, Location};
-use liminal_ds_deleter::{hard_delete, purge_staging, HardDeleteStatus, StagingStatus};
+use liminal_ds_deleter::{
+    hard_delete, purge_staging, HardDeleteOutcome, HardDeleteStatus, LabelStatus, StagingStatus,
+};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -78,6 +80,13 @@ async fn hard_delete_removes_all_versions_and_markers() {
         written.push(metadata);
     }
     store.delete(&second, &written[2].version).await.unwrap();
+    store.set_prefix_labels(&prefix, &["approved"], &["draft"]).await.unwrap();
+    let mut keys = store.prefix_label_keys(0, &prefix);
+    let label_keys = [
+        keys.try_next().await.unwrap().unwrap(),
+        keys.try_next().await.unwrap().unwrap(),
+    ];
+    assert!(keys.try_next().await.unwrap().is_none());
     let layer = &store.layers()[0];
     let Location::S3 {
         bucket,
@@ -101,6 +110,7 @@ async fn hard_delete_removes_all_versions_and_markers() {
     assert_eq!(before.len(), 3);
 
     let mut prefixes = vec![format!("{}{prefix}", join_key("objects/"))];
+    prefixes.extend(label_keys.iter().map(|entry| join_key(&entry.key)));
     for metadata in &written {
         prefixes.push(join_key(&data_key(&metadata.version)));
         prefixes.push(join_key(&metadata_key(&metadata.version)));
@@ -134,8 +144,19 @@ async fn hard_delete_removes_all_versions_and_markers() {
     let dry = hard_delete(&store, &prefix, true).await.unwrap();
     futures_util::pin_mut!(dry);
     let mut planned = 0;
+    let mut planned_labels = 0;
     let mut planned_keys = 0;
     while let Some(outcome) = dry.try_next().await.unwrap() {
+        let outcome = match outcome {
+            HardDeleteOutcome::Version(outcome) => outcome,
+            HardDeleteOutcome::Label(outcome) => {
+                assert_eq!(planned, 3);
+                assert_eq!(outcome.prefix, prefix);
+                assert!(matches!(outcome.result, LabelStatus::Planned));
+                planned_labels += 1;
+                continue;
+            }
+        };
         assert_eq!(outcome.name, written[planned].name);
         assert_eq!(outcome.version, written[planned].version.to_string());
         let HardDeleteStatus::Planned { key_count } = outcome.result else {
@@ -146,8 +167,9 @@ async fn hard_delete_removes_all_versions_and_markers() {
         planned_keys += key_count;
     }
     assert_eq!(planned, 3);
+    assert_eq!(planned_labels, 2);
     // Three absent start events and two markers for the live versions.
-    assert_eq!(planned_keys, snapshot.len() + 5);
+    assert_eq!(planned_keys, snapshot.len() - label_keys.len() + 5);
     let after_dry: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();
     assert_eq!(before, after_dry);
     assert_eq!(snapshot_keys().await, snapshot);
@@ -155,8 +177,19 @@ async fn hard_delete_removes_all_versions_and_markers() {
     let real = hard_delete(&store, &prefix, false).await.unwrap();
     futures_util::pin_mut!(real);
     let mut removed = 0;
+    let mut removed_labels = 0;
     let mut deleted_keys = 0;
     while let Some(outcome) = real.try_next().await.unwrap() {
+        let outcome = match outcome {
+            HardDeleteOutcome::Version(outcome) => outcome,
+            HardDeleteOutcome::Label(outcome) => {
+                assert_eq!(removed, 3);
+                assert_eq!(outcome.prefix, prefix);
+                assert!(matches!(outcome.result, LabelStatus::Removed));
+                removed_labels += 1;
+                continue;
+            }
+        };
         assert_eq!(outcome.name, written[removed].name);
         assert_eq!(outcome.version, written[removed].version.to_string());
         let HardDeleteStatus::Removed {
@@ -171,6 +204,7 @@ async fn hard_delete_removes_all_versions_and_markers() {
         removed += 1;
     }
     assert_eq!(removed, 3);
+    assert_eq!(removed_labels, 2);
     assert_eq!(deleted_keys, planned_keys);
 
     let remaining: Vec<_> = store.list(Some(&prefix), true).try_collect().await.unwrap();

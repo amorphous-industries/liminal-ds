@@ -113,6 +113,16 @@ pub struct StagedStream {
     pub state: StagedStreamState,
 }
 
+/// One physical prefix-label key on a single layer, present or removed.
+#[derive(Debug, Clone)]
+pub struct PrefixLabelKey {
+    /// Key relative to the store root.
+    pub key: String,
+    /// The labeled prefix, including its trailing slash.
+    pub prefix: String,
+    pub label: String,
+}
+
 /// A node in a lineage graph returned by [`get_lineage`].
 #[derive(Debug, Clone)]
 pub struct LineageNode {
@@ -548,6 +558,35 @@ impl LiminalDS {
             let mut listing = storage.list(&prefix, None);
             while let Some(object) = listing.try_next().await.map_err(storage_error)? {
                 yield object.key;
+            }
+        })
+    }
+
+    /// Streams every physical label key whose labeled prefix starts with `target`.
+    /// Includes removed labels and reads only the specified layer.
+    pub fn prefix_label_keys<'a>(
+        &'a self,
+        layer: usize,
+        target: &'a str,
+    ) -> futures_util::stream::BoxStream<'a, Result<PrefixLabelKey, LiminalDsError>> {
+        Box::pin(try_stream! {
+            let storage = self.staging_storage(layer)?;
+            // A slash-terminated target's own labels sit beside its directory,
+            // outside the descendant listing. These two listings are disjoint.
+            let own_labels = target.ends_with('/').then(|| prefix_labels_prefix(target));
+            for listing_prefix in [own_labels, Some(format!("objects/{target}"))].into_iter().flatten() {
+                let mut listing = storage.list(&listing_prefix, None);
+                while let Some(object) = listing.try_next().await.map_err(storage_error)? {
+                    if let Some((prefix, label, _)) = parse_label_key(&object.key) {
+                        if prefix.starts_with(target) {
+                            yield PrefixLabelKey {
+                                label: label.to_string(),
+                                prefix,
+                                key: object.key,
+                            };
+                        }
+                    }
+                }
             }
         })
     }

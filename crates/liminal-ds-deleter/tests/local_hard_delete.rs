@@ -9,7 +9,8 @@ use liminal_ds::object_key::{
 };
 use liminal_ds::{ContentType, LdsUri, LiminalDS, LiminalDsError};
 use liminal_ds_deleter::{
-    abandon_stream, hard_delete, purge_staging, HardDeleteError, HardDeleteStatus, StagingStatus,
+    abandon_stream, hard_delete, purge_staging, HardDeleteError, HardDeleteOutcome,
+    HardDeleteStatus, LabelStatus, StagingStatus,
 };
 
 // Include directory entries and file contents so a dry run must leave everything intact.
@@ -101,6 +102,9 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
     let mut planned = 0;
     let mut planned_keys = 0;
     while let Some(outcome) = dry.try_next().await.unwrap() {
+        let HardDeleteOutcome::Version(outcome) = outcome else {
+            panic!("expected version outcome");
+        };
         assert_eq!(outcome.name, "nested/item");
         assert_eq!(outcome.version, versions[planned].version.to_string());
         let HardDeleteStatus::Planned { key_count } = outcome.result else {
@@ -118,6 +122,9 @@ async fn hard_delete_removes_all_local_versions_and_preserves_other_items() {
     let mut removed = 0;
     let mut deleted_keys = 0;
     while let Some(outcome) = real.try_next().await.unwrap() {
+        let HardDeleteOutcome::Version(outcome) = outcome else {
+            panic!("expected version outcome");
+        };
         assert_eq!(outcome.name, "nested/item");
         assert_eq!(outcome.version, versions[removed].version.to_string());
         let HardDeleteStatus::Removed {
@@ -320,6 +327,9 @@ async fn hard_delete_removes_versions_across_multiple_batches() {
     futures_util::pin_mut!(outcomes);
     let mut removed = 0;
     while let Some(outcome) = outcomes.try_next().await.unwrap() {
+        let HardDeleteOutcome::Version(outcome) = outcome else {
+            panic!("expected version outcome");
+        };
         assert!(outcome.name.starts_with("nested/"));
         let HardDeleteStatus::Removed {
             keys_deleted,
@@ -343,4 +353,129 @@ async fn hard_delete_removes_versions_across_multiple_batches() {
     assert!(snapshot(&path)
         .iter()
         .all(|(_, contents)| contents.is_none()));
+}
+
+#[tokio::test]
+async fn hard_delete_removes_prefix_labels_after_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let store = LiminalDS::new(vec![format!("file://{}", path.display())]).await.unwrap();
+    for name in ["sensors/temperature/item", "sensors/humidity/item"] {
+        store.put(
+            name, Bytes::from_static(b"payload"),
+            ContentType::Binary { mime_type: "application/octet-stream".into() },
+            serde_json::Value::Null,
+        ).await.unwrap();
+    }
+    store.set_prefix_labels("sensors/temperature/", &["approved"], &["draft"]).await.unwrap();
+    store.set_prefix_labels("sensors/temperature/nested/", &["reviewed"], &[]).await.unwrap();
+    store.set_prefix_labels("sensors/humidity/", &["approved"], &[]).await.unwrap();
+    let before = snapshot(&path);
+    let mut keys = store.prefix_label_keys(0, "sensors/temperature/");
+    let entries = [
+        keys.try_next().await.unwrap().unwrap(),
+        keys.try_next().await.unwrap().unwrap(),
+        keys.try_next().await.unwrap().unwrap(),
+    ];
+    assert!(keys.try_next().await.unwrap().is_none());
+    let expected = [
+        ("sensors/temperature/", "approved"),
+        ("sensors/temperature/", "draft"),
+        ("sensors/temperature/nested/", "reviewed"),
+    ];
+    for (entry, expected) in entries.iter().zip(expected) {
+        assert_eq!((entry.prefix.as_str(), entry.label.as_str()), expected);
+        assert!(path.join(&entry.key).is_file());
+    }
+
+    let mut dry = hard_delete(&store, "sensors/temperature/", true).await.unwrap();
+    let mut planned = 0;
+    while let Some(outcome) = dry.try_next().await.unwrap() {
+        if let HardDeleteOutcome::Label(outcome) = outcome {
+            assert!(matches!(outcome.result, LabelStatus::Planned));
+            assert_eq!((outcome.prefix.as_str(), outcome.label.as_str()), expected[planned]);
+            planned += 1;
+        }
+    }
+    assert_eq!(planned, 3);
+    assert_eq!(snapshot(&path), before);
+
+    let mut real = hard_delete(&store, "sensors/temperature/", false).await.unwrap();
+    let mut versions = 0;
+    let mut removed = 0;
+    while let Some(outcome) = real.try_next().await.unwrap() {
+        match outcome {
+            HardDeleteOutcome::Version(outcome) => {
+                assert_eq!(removed, 0, "versions must precede labels");
+                assert!(matches!(outcome.result, HardDeleteStatus::Removed { ref failed_keys, .. } if failed_keys.is_empty()));
+                versions += 1;
+            }
+            HardDeleteOutcome::Label(outcome) => {
+                assert_eq!(versions, 1);
+                assert!(matches!(outcome.result, LabelStatus::Removed));
+                assert_eq!((outcome.prefix.as_str(), outcome.label.as_str()), expected[removed]);
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!((versions, removed), (1, 3));
+    for entry in entries {
+        assert!(!path.join(entry.key).exists());
+    }
+    let mut humidity = store.prefix_label_keys(0, "sensors/humidity/");
+    let humidity_key = humidity.try_next().await.unwrap().unwrap().key;
+    assert!(path.join(&humidity_key).is_file());
+    assert!(humidity.try_next().await.unwrap().is_none());
+    assert_eq!(store.get_prefix_labels("sensors/humidity/").await.unwrap(), vec!["approved"]);
+
+    let before_nonmatch = snapshot(&path);
+    let mut nonmatch = hard_delete(&store, "sensors/humidity.", false).await.unwrap();
+    assert!(nonmatch.try_next().await.unwrap().is_none());
+    assert_eq!(snapshot(&path), before_nonmatch);
+    assert!(path.join(humidity_key).is_file());
+}
+
+#[tokio::test]
+async fn hard_delete_keeps_labels_when_version_removal_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let store = LiminalDS::new(vec![format!("file://{}", path.display())]).await.unwrap();
+    let metadata = store.put(
+        "sensors/temperature/item", Bytes::from_static(b"payload"),
+        ContentType::Binary { mime_type: "application/octet-stream".into() },
+        serde_json::Value::Null,
+    ).await.unwrap();
+    store.set_prefix_labels("sensors/temperature/", &["approved"], &["draft"]).await.unwrap();
+    let mut keys = store.prefix_label_keys(0, "sensors/temperature/");
+    let entries = [
+        keys.try_next().await.unwrap().unwrap(),
+        keys.try_next().await.unwrap().unwrap(),
+    ];
+    assert!(keys.try_next().await.unwrap().is_none());
+    let labels_before = entries.map(|entry| {
+        let file = path.join(entry.key);
+        let contents = fs::read(&file).unwrap();
+        (file, contents)
+    });
+    let blocked = path.join(data_key(&metadata.version));
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("blocker"), b"cannot remove as a file").unwrap();
+
+    let mut outcomes = hard_delete(&store, "sensors/temperature/", false).await.unwrap();
+    let mut versions = 0;
+    while let Some(outcome) = outcomes.try_next().await.unwrap() {
+        let HardDeleteOutcome::Version(outcome) = outcome else {
+            panic!("an incomplete run must not remove labels");
+        };
+        let HardDeleteStatus::Removed { failed_keys, .. } = outcome.result else {
+            panic!("expected attempted version removal");
+        };
+        assert_eq!(failed_keys, vec![data_key(&metadata.version)]);
+        versions += 1;
+    }
+    assert_eq!(versions, 1);
+    for (file, contents) in labels_before {
+        assert_eq!(fs::read(file).unwrap(), contents);
+    }
 }

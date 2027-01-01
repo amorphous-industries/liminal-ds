@@ -45,7 +45,7 @@ stdout or `error: NAME[ VERSION]: message` on stderr. JSONL records have `name`,
 finish with `deleted: N; failed: N` on stderr; per-item failures do not change
 the exit code. The output module owns rendering and the bounded counters.
 
-Hard `rm --hard -R` consumes the deleter's per-version outcome stream without
+Hard `rm --hard -R` consumes the deleter's version and label outcome stream without
 collecting it. The deleter first marks every live version and finishes that
 phase, then lists again and never removes a still-live version. Deleted
 versions are removed in batches of at most 250: index keys first, then marker,
@@ -54,7 +54,19 @@ and plan each version's keys, including a live version's prospective marker.
 Text mode prints one line per outcome, with failures and skips on stderr;
 `--json` prints one JSON line per outcome. Both modes finish with totals on
 stderr: removed, planned, skipped, failed, keys deleted and keys failed.
-Per-version failures keep the existing exit status; terminal errors propagate.
+The version totals (removed, planned, skipped and failed) count versions only.
+After every version outcome, labels whose `/`-terminated prefix starts with the
+target are removed, including present and removed label keys. A `/`-terminated
+target includes its own labels and descendants; an empty target covers all.
+Label removal is skipped after any live skip, failed marker write or failed
+version key: labels stay because they still describe remaining contents. Dry
+runs always plan labels. Text renders `removed: label LABEL on PREFIX` or
+`planned: label LABEL on PREFIX` on stdout, and `failed: label LABEL on PREFIX`
+on stderr, escaping prefixes like item names. JSONL label records have `prefix`,
+`label` and `status` (`planned`, `removed` or `failed`). A removed label adds one
+to keys deleted, and a failed label adds one to keys failed. Logical deletion,
+`purge-staging` and `abandon` do not touch labels.
+Per-outcome failures keep the existing exit status; terminal errors propagate.
 
 `lds label PREFIX [--add LABEL]... [--remove LABEL]...` uses the default store.
 Each repeatable flag takes one label; mutations print nothing, including with

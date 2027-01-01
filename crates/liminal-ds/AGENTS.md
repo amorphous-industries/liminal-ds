@@ -110,8 +110,17 @@ Physical deletion belongs to the hard-delete crate.
   calls do not. All adds finish before removals start, and failed adds prevent
   removals. Always write requested states to the top layer. The limit is checked,
   not locked. Label keys are replaceable, unlike version index/deletion keys;
-  zero size means present, any other size removed. Neither logical nor physical
-  version deletion changes them.
+  zero size means present, any other size removed. Logical deletion (including
+  `batch_delete`), `purge_staging` and `abandon_stream` do not change them.
+  Hard deletion removes matching present and removed label keys last, only
+  after a complete version run without live skips, failed marker writes or
+  failed keys; otherwise they remain because they describe remaining contents.
+- `prefix_label_keys(layer, target)`: streams physical `PrefixLabelKey { key,
+  prefix, label }` entries on one layer, present or removed, whose labeled
+  `/`-terminated prefix starts with the target. Keys are root-relative. A
+  `/`-terminated target includes its own labels as well as descendants; an
+  empty target covers every label. The store owns selection and key parsing;
+  the deleter decides when removal is safe.
 - `get_history` / `get_history_with_metadata`: fallible stream construction for
   one item's full history, oldest first, with lightweight entries / metadata
   and layer indices. Listing/history methods take `include_deleted`.

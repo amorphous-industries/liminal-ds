@@ -140,7 +140,15 @@ index keys and version deletion markers, adding and removing a label overwrites
 the same key. Both flat and delimited storage listings carry sizes, so label
 state needs no extra request. The layer merge keeps the highest layer's state
 for each full label key, including removals; only after merging are removed
-labels discarded. Logical and physical version deletion leave labels alone.
+labels discarded. Logical deletion, including `batch_delete`, leaves labels alone,
+as do `purge_staging` and `abandon_stream`. Hard deletion covers both present
+and removed label keys whose labeled prefix, including its trailing `/`, starts
+with the target. A `/`-terminated target includes its own labels and those of
+all labeled prefixes below it; a partial target such as `sensors/temp` also
+covers `sensors/temperature/`, while `sensors/temperature.` does not. An empty
+target covers every label. Labels are removed last, only after a complete
+version run without live skips, failed marker writes or failed keys. Otherwise
+all labels stay because they still describe remaining contents.
 
 `set_prefix_labels` validates the complete request before I/O and rejects labels
 in both add and remove. An empty request does no I/O. When adding, it checks that
@@ -475,11 +483,21 @@ in `liminal-ds-deleter`:
   start-event removal, so a partial deletion cannot advertise staged bytes as
   uncommitted or leave an index pointing at removed data. Local empty-directory
   pruning stays within the layout roots.
+- **Labels go last:** after every version outcome, the deleter streams the
+  store's physical label keys, present or removed, whose labeled `/`-terminated
+  prefix starts with the target. The store owns this selection and the label
+  key format; the deleter never parses or constructs label keys. It removes
+  them in batches of at most 1,000 only if the version run had no live skips,
+  failed marker writes or failed keys. An incomplete version run preserves all
+  labels because they still describe remaining contents. Dry runs always reach
+  label planning and write nothing. Logical deletion and staging cleanup do
+  not touch labels.
 - **Outcomes stream too:** validation errors are returned up front; per-version
   outcomes report removal and failed keys, plans, live skips or marker failures.
   A terminal listing or request error ends the stream. Memory stays bounded by
   one batch plus listing state. Dry runs skip marker writes and stream plans,
-  including the marker that would be written for each live version.
+  including the marker that would be written for each live version. Each label
+  key then gets its own planned, removed or failed outcome.
 - **The backends do the removal:** each backend crate has free functions for it,
   behind a `hard-delete` feature that only the deleter turns on. Builds of
   `liminal-ds` alone, including the Python wheel, contain no physical-deletion
