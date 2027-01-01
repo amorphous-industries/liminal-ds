@@ -161,6 +161,27 @@ async fn local_stream_commands() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
+    let large = store
+        .put("items/large", vec![7u8; 9 << 20].into(), binary_type(), json!({}))
+        .await?;
+    let version = large.version.to_string();
+    let data = path.join("data").join(&version[version.len() - 32..]);
+    std::fs::OpenOptions::new().write(true).open(&data)?.set_len(8 << 20)?;
+    let out = files.0.join("out");
+    std::fs::create_dir(&out)?;
+    let existing = out.join("large.bin");
+    std::fs::write(&existing, b"existing")?;
+    let failed = Command::new(env!("CARGO_BIN_EXE_lds"))
+        .args(["--store", root.as_str(), "get", "--range", "0..9437184", "items/large", "-o"])
+        .arg(&existing)
+        .output()?;
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read(&existing)?, b"existing");
+    let entries = std::fs::read_dir(&out)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries, ["large.bin"]);
+
     let preview = run(&["--json", "purge-staging", "--dry-run"]);
     let outcomes = json_lines(std::str::from_utf8(&preview.stdout)?)?;
     assert_eq!(outcomes.len(), 2);
