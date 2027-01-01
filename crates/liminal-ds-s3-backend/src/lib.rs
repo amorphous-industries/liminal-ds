@@ -600,16 +600,23 @@ impl Storage for S3Storage {
             let mut pages = self.pages(prefix, Some("/"), None);
             while let Some(page) = pages.next().await {
                 let page = page?;
-                let mut entries: Vec<StorageEntry> = page.contents().iter()
-                    .filter_map(|object| object.key())
-                    .map(|key| StorageEntry::Key(self.relative_key(key)))
-                    .collect();
+                let mut entries = Vec::new();
+                for object in page.contents() {
+                    if let Some(key) = object.key() {
+                        let size = object.size().and_then(|n| u64::try_from(n).ok())
+                            .ok_or_else(|| StorageError::Other("S3 listing has missing or negative size".into()))?;
+                        entries.push(StorageEntry::Key(StorageObject {
+                            key: self.relative_key(key),
+                            size,
+                        }));
+                    }
+                }
                 entries.extend(page.common_prefixes().iter()
                     .filter_map(|common| common.prefix())
                     .map(|prefix| StorageEntry::Prefix(self.relative_key(prefix))));
                 entries.sort_by(|a, b| {
-                    let (StorageEntry::Key(a) | StorageEntry::Prefix(a)) = a;
-                    let (StorageEntry::Key(b) | StorageEntry::Prefix(b)) = b;
+                    let (StorageEntry::Key(StorageObject { key: a, .. }) | StorageEntry::Prefix(a)) = a;
+                    let (StorageEntry::Key(StorageObject { key: b, .. }) | StorageEntry::Prefix(b)) = b;
                     a.as_bytes().cmp(b.as_bytes())
                 });
                 for entry in entries {

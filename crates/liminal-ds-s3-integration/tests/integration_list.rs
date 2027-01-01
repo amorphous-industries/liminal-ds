@@ -300,10 +300,33 @@ async fn collect_prefix_entries(
     for entry in entries {
         match entry {
             PrefixEntry::Leaf((le, _)) => { leaves.insert(le.name); }
-            PrefixEntry::Directory(d) => { dirs.insert(d); }
+            PrefixEntry::Directory { name: d, .. } => { dirs.insert(d); }
         }
     }
     (leaves, dirs)
+}
+
+/// Delimited LIST sizes distinguish present labels from removal values.
+#[tokio::test]
+#[ignore]
+async fn test_list_prefixes_labels() {
+    let store = LiminalDS::new(vec![test_root()]).await.expect("new");
+    store.put("sensors/temperature/station42", Bytes::from_static(b"1"), binary_ct(), serde_json::Value::Null)
+        .await.expect("put station");
+    store.set_prefix_labels("sensors/temperature/", &["draft"], &[])
+        .await.expect("set initial label");
+    store.set_prefix_labels("sensors/temperature/", &["approved"], &["draft"])
+        .await.expect("replace label");
+
+    let mut entries = store.list_prefixes(Some("sensors/"), false);
+    match entries.try_next().await.expect("list prefixes").expect("directory") {
+        PrefixEntry::Directory { name, labels } => {
+            assert_eq!(name, "sensors/temperature/");
+            assert_eq!(labels, ["approved"]);
+        }
+        PrefixEntry::Leaf(_) => panic!("expected a directory"),
+    }
+    assert!(entries.try_next().await.expect("end of listing").is_none());
 }
 
 /// Basic hierarchy: items at multiple levels produce directory prefixes and leaf entries.
@@ -581,7 +604,7 @@ async fn test_list_prefixes_with_metadata_mixed() {
     // Separate into directories and leaves.
     let dirs: Vec<&str> = entries
         .iter()
-        .filter_map(|e| if let PrefixEntry::Directory(s) = e { Some(s.as_str()) } else { None })
+        .filter_map(|e| if let PrefixEntry::Directory { name: s, .. } = e { Some(s.as_str()) } else { None })
         .collect();
     let leaves: Vec<&liminal_ds::SystemMetadata> = entries
         .iter()

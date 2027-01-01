@@ -1,6 +1,6 @@
 # LiminalDS
 
-LiminalDS is a distributed, append-only data store built on top of S3 or local filesystem storage. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
+LiminalDS is a distributed, append-only data store built on top of S3 or local filesystem storage. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning. Versioned payloads are append-only; Python, Rust and CLI callers can also maintain replaceable prefix labels.
 
 ## Table of Contents
 
@@ -19,6 +19,7 @@ LiminalDS is a distributed, append-only data store built on top of S3 or local f
 - [API](#api)
   - [Rust](#rust)
   - [Python](#python)
+  - [Prefix labels](#prefix-labels)
   - [Method Reference](#method-reference)
   - [Hard Deletion (`liminal-ds-deleter`)](#hard-deletion-liminal-ds-deleter)
 - [Operating a Root](#operating-a-root)
@@ -33,7 +34,7 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an 
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
-Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must contain neither `.LDS`, which marks the boundary between a name and its version in the `objects/` key scheme, nor `.LABEL`, which is reserved for prefix labels. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
 Every published version has three objects (files on the local backend), written in order:
 
@@ -51,21 +52,26 @@ All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/` o
 
 ### `objects/` prefix
 
-The `objects/` prefix is the **index** of the store. Every committed item version and every deletion marker is represented here. It is the source of truth for publication and logical deletion; ordinary reads and listings use it, while explicit stream APIs can also read unpublished staging.
+The `objects/` prefix is the **index** of the store. Every committed item version, deletion marker and prefix label is represented here. It is the source of truth for publication and logical deletion; ordinary reads and listings use it, while explicit stream APIs can also read unpublished staging.
 
 | Key pattern | Description |
 |---|---|
 | `objects/{name}.{version}` | A live item version. The object body is empty (0-size commit point). The version's random tail names its metadata at `metadata/{tail}` and payload at `data/{tail}`. |
 | `objects/{name}.{version}.DELETED` | A deletion marker for that exact version. The object body is empty. |
+| `objects/{prefix without trailing slash}.LABEL.{label}` | A replaceable label on exactly `{prefix}`. Size 0 means present; any other size means removed (LDS writes `DELETED`). |
 
 **Key design details:**
 
-- `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
+- `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS` or `.LABEL`.
 - `{version}` is a fixed-width timestamp and random tail (see [LDS Timestamp Format](#lds-timestamp-format)). Versions order by timestamp, then tail, in byte order.
 - The `.` between `{name}` and `{version}` is the sole separator. Because versions always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
 - `.DELETED` sorts lexicographically after the version tail. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
+
+A prefix label key with size 0 means present; a nonempty body means removed
+(LDS writes `DELETED`). Unlike version index keys and deletion markers, the
+label key is overwritten when changed. See [Prefix labels](#prefix-labels).
 
 **Example keys:**
 
@@ -196,7 +202,7 @@ Each item version has a JSON metadata document stored at `metadata/{tail}` with 
 | Field | Type | Description |
 |---|---|---|
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
-| `name` | string | Item name (dots allowed; `.LDS` substring forbidden; slashes allowed). |
+| `name` | string | Item name (dots allowed; `.LDS` and `.LABEL` substrings forbidden; slashes allowed). |
 | `version` | string (LDS) | Full 59-character version: timestamp, `.`, and random tail. |
 | `size` | integer | Size of the data payload in bytes. |
 | `content_type` | object | Content type descriptor (see below). |
@@ -350,7 +356,7 @@ while let Some(outcome) = outcomes.next().await {
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
 
-// All methods accept lds:// URIs in addition to bare item names.
+// Item methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
 
@@ -514,6 +520,141 @@ Python's `parents_from(*metadata_dicts)` returns the absolute `uri` fields
 unchanged. Callers must explicitly choose relative same-store references for
 portability; neither the helper nor the store converts them.
 
+### Prefix labels
+
+A label such as `approved` describes **one exact prefix ending in `/`**, such as
+`sensors/temperature/`. It does not apply to the root, items or versions, and
+is not inherited by descendants. Use a plain store-relative prefix, not an
+`lds://` URI; the part before the trailing slash must be a valid item name.
+
+#### Python
+
+This example works even when the prefix contains no items. Replace the absolute
+local store location as needed:
+
+```python
+import asyncio
+from liminal_ds import LiminalDS
+
+
+async def main():
+    store = await LiminalDS.create(["file:///abs/path/label-demo"])
+    prefix = "sensors/temperature/"
+    await store.set_prefix_labels(prefix, add=["draft", "reviewed"])
+    await store.set_prefix_labels(prefix, add=["approved"], remove=["draft"])
+    print(await store.get_prefix_labels(prefix))  # ['approved', 'reviewed']
+
+    # Hierarchical: immediate children of the store root.
+    async for entry in store.list(hierarchical=True, include_labels=True):
+        print(entry)
+
+    # Flat: labeled prefixes at any depth, interleaved with item versions.
+    async for entry in store.list(prefix="sensors/", include_labels=True):
+        print(entry)
+
+
+asyncio.run(main())
+```
+
+On a fresh store, the hierarchical listing prints the unlabeled ancestor;
+the flat listing prints the labeled prefix:
+
+```python
+{'type': 'directory', 'name': 'sensors/', 'labels': []}
+{'type': 'directory', 'name': 'sensors/temperature/', 'labels': ['approved', 'reviewed']}
+```
+
+With `include_labels=True`, hierarchical directory entries carry `labels`
+(an empty list when unlabeled). Flat listings add an entry for each labeled
+prefix, including empty and nested ones, and put `type` on every entry:
+`"directory"` for prefixes and `"leaf"` for item versions. Leaves retain their
+ordinary fields, including `uri`, and never gain `labels`. Combine with
+`fetch_metadata=True` to fetch full item metadata.
+
+The listed prefix's own labels are not included: listing
+`sensors/temperature/` lists its children, not its labels; use
+`get_prefix_labels` for those. A listing shows all labels or none; Python's
+`include_labels` defaults to `False`. Callers filter listing results themselves
+if they need to select prefixes by label.
+
+#### Rust
+
+Inside an async function returning `Result`, the same operations are:
+
+```rust
+use liminal_ds::LiminalDS;
+use futures_util::TryStreamExt;
+
+let store = LiminalDS::new(vec!["file:///abs/path/label-demo".to_string()]).await?;
+let prefix = "sensors/temperature/";
+store.set_prefix_labels(prefix, &["draft", "reviewed"], &[]).await?;
+store.set_prefix_labels(prefix, &["approved"], &["draft"]).await?;
+println!("{:?}", store.get_prefix_labels(prefix).await?);
+
+let mut children = store.list_prefixes(None, false);
+while let Some(entry) = children.try_next().await? {
+    println!("{entry:?}");
+}
+let mut flat = store.list_with_labels(Some("sensors/"), false);
+while let Some(entry) = flat.try_next().await? {
+    println!("{entry:?}");
+}
+```
+
+`list_prefixes` always carries labels on `PrefixEntry::Directory { name, labels }`,
+as does `list_prefixes_with_metadata`. Flat listings with labels are
+`list_with_labels` and `list_with_labels_and_metadata`; their leaves carry the
+item entry or metadata and serving layer index. Plain `list` and
+`list_with_metadata` omit labeled prefixes.
+
+#### CLI
+
+Use `lds label PREFIX --add LABEL --remove LABEL` to change labels and
+`lds label PREFIX` to read them. Each flag is repeatable and takes one label;
+mutations print nothing, while queries print one label per line in byte order.
+For example, on a fresh local store:
+
+```bash
+lds --store file:///abs/path/label-demo label sensors/temperature/ --add draft --add reviewed
+lds --store file:///abs/path/label-demo label sensors/temperature/ --add approved --remove draft
+lds --store file:///abs/path/label-demo label sensors/temperature/
+# approved
+# reviewed
+
+lds --store file:///abs/path/label-demo ls --labels
+# sensors/
+
+lds --store file:///abs/path/label-demo ls --labels -R sensors/
+# sensors/temperature/ [approved, reviewed]
+```
+
+`lds ls --labels` shows directory labels; with `-R` it includes labeled prefixes
+among items at every depth. Unlabeled directories have no bracketed suffix.
+`--labels` also works with `-l` and `--json`. With `--json`, listing directory
+records include `labels`; a label query returns one object with `name` and
+`labels`, and mutations remain silent.
+
+#### Rules, cost and lifetime
+
+- Labels contain 1–40 characters from `a-z`, `0-9`, `-` and `_`.
+- Calls that add labels check that the resulting prefix has at most 16 labels.
+  This check is not locked against concurrent writers; readers never truncate.
+- Adds are written before removals, not atomically; an add failure prevents
+  removals. Retrying the same request is safe. A label cannot be in both `add`
+  and `remove` in one call.
+- The last write to a label in a layer wins. For each label, the highest layer's
+  state wins, including removals: an upper removal hides a lower addition.
+- Cost is one PUT per label changed, plus typically one LIST per layer when
+  adding to check the limit. Requested states are written even if already set.
+  Listings make no extra request for labels, but every label key, including a
+  removed one, occupies one of the 1,000 slots in an S3 LIST page. Prefer a small,
+  reused set of labels; put values such as run IDs and dates in user metadata.
+
+Labels outlive a prefix's contents; logical deletion does not change them.
+Labeling `a/b/` makes `a/` appear in hierarchical listings even without items,
+including after the label is removed. See [Hard Deletion](#hard-deletion-liminal-ds-deleter)
+for physical removal of label keys.
+
 ### Method Reference
 
 The table below lists all methods available on `LiminalDS`. Rust and Python APIs mirror each other unless noted.
@@ -537,6 +678,8 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `batch_get_metadata` | Batch read metadata |
 | **List** | `list` | List all versions of items matching a prefix (Stream in Rust, AsyncIterator in Python) |
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
+| | `list_with_labels` / `list_with_labels_and_metadata` | Flat listings with labeled prefixes and serving layer indices (Rust; use `include_labels=True`, optionally with `fetch_metadata=True`, in Python's `list`) |
+| | `get_prefix_labels` / `set_prefix_labels` | Read or change the labels of one exact prefix (Rust and Python) |
 | | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
@@ -618,7 +761,19 @@ The Rust `liminal_ds_deleter::hard_delete(store, target, dry_run)` API provides 
 
 Memory is bounded by one batch plus listing state. Local deletion prunes empty directories beneath `objects/`, `events/`, `metadata/`, and `data/`, preserving those layout roots and the store root. A dry run writes nothing and streams a planned key count for each version, including the marker that phase 1 would write for a live version.
 
-After up-front validation, the API returns a stream of `Result<HardDeleteOutcome, HardDeleteError>`. Each outcome identifies a name and version and reports removal (deleted and failed keys for that version), a dry-run plan, a live-version skip, or a marker-write failure. A terminal listing or request failure is yielded as an error and ends the stream. The CLI prints outcomes as they arrive: one text line per version, or one JSON object per line with `--json`. Failures and skips go to stderr in text mode; both modes finish with totals on stderr for removed, planned, skipped and failed versions and deleted and failed keys.
+After up-front validation, the API returns a stream of `Result<HardDeleteOutcome, HardDeleteError>`. Each version outcome identifies a name and version and reports removal (deleted and failed keys for that version), a dry-run plan, a live-version skip, or a marker-write failure. A terminal listing or request failure is yielded as an error and ends the stream. The CLI prints outcomes as they arrive: one text line per outcome, or one JSON object per line with `--json`. Failures and skips go to stderr in text mode; both modes finish with totals on stderr for removed, planned, skipped and failed versions and deleted and failed keys.
+
+Hard deletion also removes label keys, present or removed, for every labeled
+prefix that starts with the target. Hard-deleting `sensors/temperature/` removes
+that prefix's labels and those of prefixes below it. **Labels go last:** if any
+version was skipped as live or had a failed marker write or key removal, all
+labels stay. Running the command again can remove them. Logical deletion does
+not change labels.
+
+Each label produces its own outcome: `planned`, `removed` or `failed`. Text
+output prints lines such as `removed: label approved on sensors/temperature/`;
+JSON Lines records have `prefix`, `label` and `status`. Version totals count
+versions only; key totals include label keys.
 
 ---
 

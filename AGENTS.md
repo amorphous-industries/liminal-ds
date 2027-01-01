@@ -2,7 +2,7 @@
 
 ## Project
 
-LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON and binary payloads.
+LiminalDS is a distributed data store with append-only, versioned Arrow, JSON and binary payloads, and replaceable prefix labels.
 
 ## Layout
 
@@ -27,8 +27,9 @@ LiminalDS is a distributed, append-only S3 data store with versioned Arrow, JSON
 
 - **S3 layout:** relative to each root, `objects/{name}.{version}` is a zero-byte index; `metadata/{tail}` holds JSON metadata and `data/{tail}` holds the payload. The tail is the version's random UUIDv4, encoded as 32 lowercase hex digits, so a version names its own keys.
 - **Versions:** `LDS20260307.191028.123456Z.550e8400e29b41d4a716446655440000` is fixed-width at 59 characters: a 26-character UTC timestamp with microsecond precision, a `.`, and the random tail. Byte order is timestamp order, then tail order; versions within one microsecond order randomly. A bare timestamp is not a version and is rejected where a version is expected. Version order trusts writers' clocks, which are assumed synchronized (NTP). Versions written more than a few milliseconds apart order correctly, including across machines. Opening a store whose write-layer backend reports its own clock checks the local clock against it once per process (`LDS_CLOCK_CHECK` / `clock_check`: `off`, `warn` (default) or `error`, with a 1 s tolerance). Clock skew is an accepted limitation, not a defect; do not raise it in plans or reviews.
-- **Names:** names must be nonempty and contain neither NUL nor `.LDS` (the separator between the name and timestamp in index keys). `/`-separated segments must not be empty, `.` or `..`, so leading/trailing `/` and `//` are forbidden. Dots within segments (`config.json`, `a..b`) and leading dots (`.hidden`) are allowed. Names are limited to 187 UTF-8 bytes per segment and 512 UTF-8 bytes in total.
+- **Names:** names must be nonempty and contain none of NUL, `.LDS` (the separator between the name and timestamp in index keys), or `.LABEL` (reserved for prefix labels). `/`-separated segments must not be empty, `.` or `..`, so leading/trailing `/` and `//` are forbidden. Dots within segments (`config.json`, `a..b`) and leading dots (`.hidden`) are allowed. Names are limited to 187 UTF-8 bytes per segment and 512 UTF-8 bytes in total.
 - **Deletion markers:** `objects/{name}.{version}.DELETED` logically deletes a version. Within one layer, deletion wins over a live entry for the same name/version. Deletion always targets one version, by name and version. LDS never deletes a name or "the latest version". Deleting every version of a name, or everything under a prefix, needs an explicit request (`batch_delete`'s `all_versions` or `prefixes`, or a CLI flag).
+- **Prefix labels:** Callers label exact non-root, store-relative `/`-terminated prefixes, without inheritance. `objects/{prefix without trailing slash}.LABEL.{label}` is replaceable: zero size means present; any other size means removed (LDS writes `DELETED`). Labels contain 1–40 characters from `a-z`, `0-9`, `-` and `_`. The highest layer's state wins, including removals. The store checks a 16-label limit when adding, without locking; readers never truncate. Hierarchical listings attach labels without per-directory requests; flat label listings also include empty labeled prefixes. Label keys can keep ancestor directories visible even after removal. Logical deletion (including `batch_delete`), `purge_staging` and `abandon_stream` leave them intact. Hard deletion covers present and removed label keys whose labeled `/`-terminated prefix starts with its target, including the target itself when it ends in `/`. Labels go last, only after every version was processed without a live skip, failed marker write or failed key. An incomplete version run preserves all labels because they still describe remaining contents.
 - **Latest version:** the newest live version after the merge. Deleting the newest version makes the previous live version the latest. An item is missing only when no version is live.
 - **Layering:** merge versions across S3 roots; the latest version is chosen by timestamp, then tail. For the same name/version, the higher layer index wins. Writes go to the last layer.
 - **Write order:** data → metadata → zero-byte index key, which is the atomic commit point.
@@ -73,8 +74,6 @@ Directory instructions give test paths and package-specific commands. Install th
 - Label PRs `enhancement`, `bug` or `breaking` for categorized release notes, configured in `.github/release.yml`.
 
 ## Development workflow
-
-**Prefer small diffs.** Keep each PR focused and reviewable. Split larger features into sequential PRs (core, bindings, then callers/docs as appropriate). Consider splitting changes over roughly 300 lines across unrelated concerns.
 
 1. Create a feature branch from `main`:
    ```bash

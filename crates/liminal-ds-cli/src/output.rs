@@ -12,7 +12,8 @@ use liminal_ds::{
     ContentType, DeleteOutcome, ListEntry, SystemMetadata, UncommittedStream,
 };
 use liminal_ds_deleter::{
-    HardDeleteError, HardDeleteOutcome, HardDeleteStatus, StagingOutcome, StagingStatus,
+    HardDeleteError, HardDeleteOutcome, HardDeleteStatus, LabelOutcome, LabelStatus,
+    StagingOutcome, StagingStatus, VersionOutcome,
 };
 use serde_json::{json, Map, Value};
 
@@ -69,8 +70,38 @@ pub fn list_entry(entry: &ListEntry, uri: Option<String>) -> Value {
     result
 }
 
-pub fn prefix(name: &str) -> Value {
-    json!({"name": name, "type": "prefix"})
+pub fn prefix(name: &str, labels: Option<&[String]>) -> Value {
+    let mut record = json!({"name": name, "type": "prefix"});
+    if let Some(labels) = labels {
+        record["labels"] = json!(labels);
+    }
+    record
+}
+
+pub fn prefix_labels(name: &str, labels: &[String], json: bool) -> io::Result<()> {
+    if json {
+        emit_json(&json!({"name": name, "labels": labels}))
+    } else {
+        for label in labels {
+            line(label)?;
+        }
+        Ok(())
+    }
+}
+
+fn listing_name(entry: &Value) -> String {
+    let name = entry["name"].as_str().unwrap_or_default();
+    if entry["type"] == "prefix" {
+        if let Some(labels) = entry["labels"].as_array().filter(|labels| !labels.is_empty()) {
+            let labels = labels
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{name} [{labels}]");
+        }
+    }
+    name.to_owned()
 }
 
 pub fn leaf(mut record: Value) -> Value {
@@ -413,6 +444,20 @@ pub async fn batch_delete(outcomes: impl Stream<Item = DeleteOutcome>, json: boo
 }
 
 fn hard_delete_record(outcome: &HardDeleteOutcome) -> Value {
+    let outcome = match outcome {
+        HardDeleteOutcome::Label(LabelOutcome { prefix, label, result }) => {
+            return json!({
+                "prefix": prefix,
+                "label": label,
+                "status": match result {
+                    LabelStatus::Planned => "planned",
+                    LabelStatus::Removed => "removed",
+                    LabelStatus::Failed => "failed",
+                },
+            });
+        }
+        HardDeleteOutcome::Version(outcome) => outcome,
+    };
     let mut record = json!({
         "name": outcome.name,
         "version": outcome.version,
@@ -437,6 +482,22 @@ fn hard_delete_record(outcome: &HardDeleteOutcome) -> Value {
 }
 
 fn hard_delete_text(outcome: &HardDeleteOutcome) -> (String, String) {
+    let outcome = match outcome {
+        HardDeleteOutcome::Label(LabelOutcome { prefix, label, result }) => {
+            let status = match result {
+                LabelStatus::Planned => "planned",
+                LabelStatus::Removed => "removed",
+                LabelStatus::Failed => "failed",
+            };
+            let text = format!("{status}: label {label} on {}\n", prefix.escape_debug());
+            return if matches!(result, LabelStatus::Failed) {
+                (String::new(), text)
+            } else {
+                (text, String::new())
+            };
+        }
+        HardDeleteOutcome::Version(outcome) => outcome,
+    };
     let item = format!("{} {}", outcome.name.escape_debug(), outcome.version);
     match &outcome.result {
         HardDeleteStatus::Removed { keys_deleted, failed_keys } => {
@@ -479,19 +540,26 @@ pub async fn hard_delete(
                 break;
             }
         };
-        match &outcome.result {
-            HardDeleteStatus::Removed { keys_deleted: deleted, failed_keys } => {
-                keys_deleted += deleted.len() as u64;
-                keys_failed += failed_keys.len() as u64;
-                if failed_keys.is_empty() {
-                    removed += 1;
-                } else {
-                    failed += 1;
+        match &outcome {
+            HardDeleteOutcome::Label(LabelOutcome { result, .. }) => match result {
+                LabelStatus::Planned => {}
+                LabelStatus::Removed => keys_deleted += 1,
+                LabelStatus::Failed => keys_failed += 1,
+            },
+            HardDeleteOutcome::Version(VersionOutcome { result, .. }) => match result {
+                HardDeleteStatus::Removed { keys_deleted: deleted, failed_keys } => {
+                    keys_deleted += deleted.len() as u64;
+                    keys_failed += failed_keys.len() as u64;
+                    if failed_keys.is_empty() {
+                        removed += 1;
+                    } else {
+                        failed += 1;
+                    }
                 }
-            }
-            HardDeleteStatus::Planned { .. } => planned += 1,
-            HardDeleteStatus::SkippedLive => skipped += 1,
-            HardDeleteStatus::MarkerWriteFailed { .. } => failed += 1,
+                HardDeleteStatus::Planned { .. } => planned += 1,
+                HardDeleteStatus::SkippedLive => skipped += 1,
+                HardDeleteStatus::MarkerWriteFailed { .. } => failed += 1,
+            },
         }
         if json {
             line(&json_text(&hard_delete_record(&outcome), false, 0))?;
@@ -698,13 +766,10 @@ impl<W: Write> StreamingTable<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.flushed {
+        if self.flushed || self.buffer.is_empty() {
             return Ok(());
         }
         self.flushed = true;
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
         writeln!(
             self.out,
             "{}",
@@ -758,11 +823,11 @@ impl Listing {
     pub fn add(&mut self, entry: Value) -> io::Result<()> {
         match &mut self.mode {
             ListingMode::Json => line(&json_text(&entry, false, 0))?,
-            ListingMode::Names => line(entry["name"].as_str().unwrap_or_default())?,
+            ListingMode::Names => line(&listing_name(&entry))?,
             ListingMode::Table(table) => {
                 if entry["type"] == "prefix" {
                     table.flush()?;
-                    line(entry["name"].as_str().unwrap_or_default())?;
+                    line(&listing_name(&entry))?;
                 } else {
                     table.add(&entry)?;
                 }
@@ -1190,14 +1255,14 @@ mod tests {
             version: Some("LDS20260415.232034.000000Z.00000000000000000000000000000001".parse().unwrap()),
             result: Ok(()),
         };
-        let hard = HardDeleteOutcome {
+        let hard = HardDeleteOutcome::Version(VersionOutcome {
             name: "example\nitem".into(),
             version: "LDS20260415.232034.000000Z.00000000000000000000000000000001".into(),
             result: HardDeleteStatus::Planned { key_count: 4 },
-        };
+        });
         let (batch_stdout, batch_stderr) = batch_delete_text(&deleted);
         let (hard_stdout, hard_stderr) = hard_delete_text(&hard);
-        let cases = vec![
+        let mut cases = vec![
             ("batch delete text", batch_stdout, "deleted: example LDS20260415.232034.000000Z.00000000000000000000000000000001\n".into()),
             ("batch delete stderr", batch_stderr, "".into()),
             ("hard delete text", hard_stdout,
@@ -1220,6 +1285,23 @@ mod tests {
             ("binary type", json_text(&content_type(&ContentType::Binary { mime_type: "application/octet-stream".into() }), false, 0), "{\"type\": \"binary\", \"mime_type\": \"application/octet-stream\"}".into()),
             ("deleted type", json_text(&content_type(&ContentType::Deleted), false, 0), "{\"type\": \"deleted\"}".into()),
         ];
+        for (status, result, fails) in [
+            ("planned", LabelStatus::Planned, false),
+            ("removed", LabelStatus::Removed, false),
+            ("failed", LabelStatus::Failed, true),
+        ] {
+            let outcome = HardDeleteOutcome::Label(LabelOutcome {
+                prefix: "sensors/temperature\n/".into(),
+                label: "approved".into(),
+                result,
+            });
+            let (stdout, stderr) = hard_delete_text(&outcome);
+            let text = format!("{status}: label approved on sensors/temperature\\n/\n");
+            cases.push(("label stdout", stdout, if fails { String::new() } else { text.clone() }));
+            cases.push(("label stderr", stderr, if fails { text } else { String::new() }));
+            cases.push(("label JSON", json_text(&hard_delete_record(&outcome), false, 0),
+                format!("{{\"prefix\": \"sensors/temperature\\n/\", \"label\": \"approved\", \"status\": \"{status}\"}}")));
+        }
         for (name, actual, expected) in cases {
             assert_eq!(actual, expected, "{name}");
         }

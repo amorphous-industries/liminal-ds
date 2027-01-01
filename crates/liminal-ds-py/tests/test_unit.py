@@ -219,6 +219,56 @@ class TestVersionedReads:
             )
 
 
+@pytest.mark.asyncio
+async def test_prefix_labels(tmp_path):
+    store = await liminal_ds.LiminalDS.create([tmp_path.as_uri()])
+    prefix = "sensors/temperature/"
+    await store.put_json(f"{prefix}reading", {"value": 21})
+    await store.put_json("sensors/humidity/reading", {"value": 45})
+    await store.set_prefix_labels(prefix, add=["draft", "keep"])
+    await store.set_prefix_labels(prefix, add=["approved"], remove=["draft"])
+    assert await store.get_prefix_labels(prefix) == ["approved", "keep"]
+
+    labeled_directory = {
+        "type": "directory",
+        "name": prefix,
+        "labels": ["approved", "keep"],
+    }
+    for fetch_metadata in (False, True):
+        hierarchical = [
+            entry
+            async for entry in store.list(
+                "sensors/",
+                hierarchical=True,
+                fetch_metadata=fetch_metadata,
+                include_labels=True,
+            )
+        ]
+        assert hierarchical == [
+            {"type": "directory", "name": "sensors/humidity/", "labels": []},
+            labeled_directory,
+        ]
+        flat = [
+            entry
+            async for entry in store.list(
+                "sensors/", fetch_metadata=fetch_metadata, include_labels=True
+            )
+        ]
+        assert [entry for entry in flat if entry["type"] == "directory"] == [labeled_directory]
+        leaves = [
+            {key: value for key, value in entry.items() if key != "type"}
+            for entry in flat
+            if entry["type"] == "leaf"
+        ]
+        if fetch_metadata:
+            assert leaves == [entry async for entry in store.list("sensors/", fetch_metadata=True)]
+        else:
+            assert leaves == [entry async for entry in store.list("sensors/")]
+
+    with pytest.raises(ValueError):
+        await store.set_prefix_labels(prefix, add=["Invalid label"])
+
+
 # ---------------------------------------------------------------------------
 # LiminalDS.layers property
 # ---------------------------------------------------------------------------

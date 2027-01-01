@@ -48,6 +48,9 @@ backend uses the local clock, so there is no separate service clock to compare.
   cloud storage. Keep no index, database or other derived state.
 - Delimited prefixes exist only while a regular file lies beneath them; on macOS,
   reads and listings require exact-case paths, and writes reject directory case conflicts.
+- Both listings report file byte sizes from metadata, skipping files that
+  disappear before metadata is read. Read each file's size only once per listing.
+  Delimited keys carry `StorageEntry::Key(StorageObject)` values.
 - Recursive `list` returns `StorageObject` values with file byte sizes and
   honors an exclusive `start_after` bound. Prune subdirectories wholly before
   the bound, but still descend when the bound starts with the directory's

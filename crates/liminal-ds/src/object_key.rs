@@ -3,15 +3,18 @@ use crate::version::{LdsVersion, is_valid_tail};
 
 pub(crate) const STREAM_EVENT_ROOT: &str = "events/stream/";
 pub(crate) const STAGING_ROOT: &str = "staging/";
+pub(crate) const REMOVED_LABEL_BODY: &[u8] = b"DELETED";
 
 /// Validates that an item name is nonempty, contains neither `.LDS` (the
-/// separator between name and version in object keys) nor NUL, and has no
+/// version separator), `.LABEL` (the prefix-label separator), nor NUL, and has no
 /// empty, `.` or `..` slash-separated segments. Dots within segments and
 /// leading dots (e.g. `.hidden`) are otherwise allowed. Names are limited to
 /// 187 UTF-8 bytes per segment and 512 UTF-8 bytes in total.
 pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
     let reason = if name.contains(".LDS") {
         "item names must not contain '.LDS'"
+    } else if name.contains(".LABEL") {
+        "item names must not contain '.LABEL'"
     } else if name.is_empty() {
         "item names must not be empty"
     } else if name
@@ -32,6 +35,57 @@ pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
         name: name.to_string(),
         reason: reason.to_string(),
     })
+}
+
+/// Validates a short, lowercase prefix label.
+pub(crate) fn validate_label(label: &str) -> Result<(), LiminalDsError> {
+    if !(1..=40).contains(&label.len())
+        || !label.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(LiminalDsError::InvalidParameter {
+            name: "label".to_string(),
+            reason: "labels must contain 1–40 characters from a-z, 0-9, '-' and '_'".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a non-root, store-relative prefix ending in `/`.
+pub(crate) fn validate_labeled_prefix(prefix: &str) -> Result<(), LiminalDsError> {
+    let name = prefix.strip_suffix('/').ok_or_else(|| LiminalDsError::InvalidParameter {
+        name: "prefix".to_string(),
+        reason: "a labeled prefix must end in '/'".to_string(),
+    })?;
+    validate_item_name(name).map_err(|error| LiminalDsError::InvalidParameter {
+        name: "prefix".to_string(),
+        reason: error.to_string(),
+    })
+}
+
+/// Returns the listing prefix for all labels of one validated prefix.
+pub(crate) fn prefix_labels_prefix(prefix: &str) -> String {
+    let name = prefix.strip_suffix('/').expect("validated labeled prefix");
+    format!("objects/{name}.LABEL.")
+}
+
+/// Returns the replaceable key for a validated prefix and label.
+pub(crate) fn label_key(prefix: &str, label: &str) -> String {
+    format!("{}{label}", prefix_labels_prefix(prefix))
+}
+
+/// Parses a label key into (trailing-slash prefix, label, key relative to `objects/`).
+pub(crate) fn parse_label_key(key: &str) -> Option<(String, &str, &str)> {
+    if key.contains(".LDS") {
+        return None;
+    }
+    let relative_key = key.strip_prefix("objects/")?;
+    let (name, label) = relative_key.split_once(".LABEL.")?;
+    validate_label(label).ok()?;
+    let prefix = format!("{name}/");
+    validate_labeled_prefix(&prefix).ok()?;
+    Some((prefix, label, relative_key))
 }
 
 /// Returns the S3 key prefix for listing all versions of an item.
@@ -254,8 +308,8 @@ impl From<ParsedObjectKey> for ListEntry {
 /// is fetched.
 #[derive(Debug, Clone)]
 pub enum PrefixEntry<T> {
-    /// A directory prefix (trailing `/`). No metadata — synthetic grouping.
-    Directory(String),
+    /// A directory prefix (trailing `/`) with its exact-prefix labels in byte order.
+    Directory { name: String, labels: Vec<String> },
     /// A leaf item.
     Leaf(T),
 }
@@ -281,6 +335,7 @@ mod tests {
             ("../a", false),
             ("a\0b", false),
             ("foo.LDS.bar", false),
+            ("foo.LABEL.bar", false),
             ("a", true),
             ("a/b/c", true),
             ("config.json", true),
@@ -309,6 +364,39 @@ mod tests {
                 Err(other) => panic!("expected InvalidItemName for {name:?}, got: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn label_keys_and_validation() {
+        let invalid = [
+            ("label", ""),
+            ("label", "Approved"),
+            ("label", "a/b"),
+            ("label", "a.b"),
+            ("label", "é"),
+            ("label", &"a".repeat(41)),
+            ("prefix", ""),
+            ("prefix", "/"),
+            ("prefix", "sensors"),
+            ("prefix", "sensors//"),
+            ("prefix", "lds://store/sensors/"),
+            ("prefix", "a.LABEL/"),
+        ];
+        for (parameter, value) in invalid {
+            let result = match parameter {
+                "label" => validate_label(value),
+                _ => validate_labeled_prefix(value),
+            };
+            assert!(matches!(result, Err(LiminalDsError::InvalidParameter { name, .. }) if name == parameter));
+        }
+        let prefix = "sensors/temperature.json/";
+        let label = "approved-2026_v1";
+        validate_labeled_prefix(prefix).unwrap();
+        validate_label(label).unwrap();
+        let key = label_key(prefix, label);
+        assert_eq!(key, "objects/sensors/temperature.json.LABEL.approved-2026_v1");
+        assert!(parse_label_key("objects/a.LABEL.Bad").is_none());
+        assert!(parse_label_key("objects/a.LDSx.LABEL.approved").is_none());
     }
 
     #[test]

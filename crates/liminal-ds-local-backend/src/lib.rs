@@ -172,7 +172,7 @@ impl LocalStorage {
     }
 
     /// Sort one directory, treating directories as slash-terminated keys.
-    async fn entries(&self, prefix: &str) -> Result<Vec<StorageEntry>, StorageError> {
+    async fn entries(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let (directory, partial) = match prefix.rsplit_once('/') {
             Some((directory, partial)) => {
                 if !is_relative_key(directory) {
@@ -217,18 +217,26 @@ impl LocalStorage {
                 .await
                 .map_err(|error| io_error(&entry.path(), error))?;
             if kind.is_dir() {
-                entries.push(StorageEntry::Prefix(format!("{directory}{name}/")));
+                entries.push(format!("{directory}{name}/"));
             } else if kind.is_file() {
-                entries.push(StorageEntry::Key(format!("{directory}{name}")));
+                entries.push(format!("{directory}{name}"));
             }
         }
-        fn key(entry: &StorageEntry) -> &[u8] {
-            match entry {
-                StorageEntry::Key(key) | StorageEntry::Prefix(key) => key.as_bytes(),
-            }
-        }
-        entries.sort_by(|a, b| key(a).cmp(key(b)));
+        entries.sort();
         Ok(entries)
+    }
+
+    async fn file_object(&self, key: String) -> Result<Option<StorageObject>, StorageError> {
+        let path = self.root.join(&key);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() => Ok(Some(StorageObject {
+                key,
+                size: metadata.len(),
+            })),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&path, error)),
+        }
     }
 }
 
@@ -467,19 +475,7 @@ impl Storage for LocalStorage {
             let mut stack = vec![entries.into_iter()];
             while let Some(entries) = stack.last_mut() {
                 match entries.next() {
-                    Some(StorageEntry::Key(key)) => {
-                        if start_after.is_some_and(|bound| key.as_str() <= bound) {
-                            continue;
-                        }
-                        let path = self.root.join(&key);
-                        let size = match tokio::fs::metadata(&path).await {
-                            Ok(metadata) => metadata.len(),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                            Err(error) => Err(io_error(&path, error))?,
-                        };
-                        yield StorageObject { key, size };
-                    }
-                    Some(StorageEntry::Prefix(prefix)) => {
+                    Some(prefix) if prefix.ends_with('/') => {
                         if prefix == ".tmp/" {
                             continue;
                         }
@@ -492,6 +488,14 @@ impl Storage for LocalStorage {
                         }
                         stack.push(self.entries(&prefix).await?.into_iter());
                     }
+                    Some(key) => {
+                        if start_after.is_some_and(|bound| key.as_str() <= bound) {
+                            continue;
+                        }
+                        if let Some(object) = self.file_object(key).await? {
+                            yield object;
+                        }
+                    }
                     None => { stack.pop(); }
                 }
             }
@@ -503,13 +507,14 @@ impl Storage for LocalStorage {
         prefix: &'a str,
     ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
         Box::pin(try_stream! {
-            for entry in self.entries(prefix).await? {
-                if let StorageEntry::Prefix(directory) = &entry {
-                    if !contains_file(&self.root.join(directory)).await? {
-                        continue;
+            for key in self.entries(prefix).await? {
+                if key.ends_with('/') {
+                    if contains_file(&self.root.join(&key)).await? {
+                        yield StorageEntry::Prefix(key);
                     }
+                } else if let Some(object) = self.file_object(key).await? {
+                    yield StorageEntry::Key(object);
                 }
-                yield entry;
             }
         })
     }
@@ -624,7 +629,10 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap(),
-            vec![StorageEntry::Key(key.into())]
+            vec![StorageEntry::Key(StorageObject {
+                key: key.into(),
+                size: 7,
+            })]
         );
     }
 
@@ -745,21 +753,42 @@ mod tests {
             (
                 "objects/",
                 vec![
-                    StorageEntry::Key("objects/a-.LDS1".into()),
-                    StorageEntry::Key("objects/a.LDS1".into()),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a-.LDS1".into(),
+                        size: 7,
+                    }),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a.LDS1".into(),
+                        size: 7,
+                    }),
                     StorageEntry::Prefix("objects/a/".into()),
-                    StorageEntry::Key("objects/a0.LDS1".into()),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a0.LDS1".into(),
+                        size: 7,
+                    }),
                     StorageEntry::Prefix("objects/ab/".into()),
-                    StorageEntry::Key("objects/z.LDS1".into()),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/z.LDS1".into(),
+                        size: 7,
+                    }),
                 ],
             ),
             (
                 "objects/a",
                 vec![
-                    StorageEntry::Key("objects/a-.LDS1".into()),
-                    StorageEntry::Key("objects/a.LDS1".into()),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a-.LDS1".into(),
+                        size: 7,
+                    }),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a.LDS1".into(),
+                        size: 7,
+                    }),
                     StorageEntry::Prefix("objects/a/".into()),
-                    StorageEntry::Key("objects/a0.LDS1".into()),
+                    StorageEntry::Key(StorageObject {
+                        key: "objects/a0.LDS1".into(),
+                        size: 7,
+                    }),
                     StorageEntry::Prefix("objects/ab/".into()),
                 ],
             ),

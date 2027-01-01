@@ -24,8 +24,8 @@ prefixes relative to a backend root:
 - `tag_disposable`: mark an existing object for operator cleanup; may be a no-op.
 - `list`: stream `StorageObject` keys and byte sizes under the prefix, across all
   pages, strictly bytewise after `start_after` when supplied.
-- `list_delimited`: stream keys and common prefixes using `/` as the delimiter;
-  common prefixes end in `/`.
+- `list_delimited`: stream `StorageEntry::Key(StorageObject)` keys with byte
+  sizes and common prefixes using `/` as the delimiter; common prefixes end in `/`.
 
 **The contract is cloud object storage.** The store assumes the semantics of
 a cloud object store such as S3, and every backend provides them, whatever its

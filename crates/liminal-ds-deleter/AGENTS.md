@@ -15,12 +15,14 @@ Disable default features for local-only deletion without the AWS SDK. Without
 ## API and boundaries
 
 Its public API includes `hard_delete(store, target, dry_run)`, `HardDeleteOutcome`,
-`HardDeleteStatus`, `purge_staging(store, dry_run)`,
+`VersionOutcome`, `HardDeleteStatus`, `LabelOutcome`, `LabelStatus`,
+`purge_staging(store, dry_run)`,
 `abandon_stream(store, uri, dry_run)`, `StagingOutcome`, `StagingStatus` and
 `HardDeleteError`. Hard deletion accepts a prefix, item name or
 unversioned absolute `lds://s3:{bucket}/{path}` or `lds://file:/abs/path/item`
 URI for a store with exactly one S3 or `file://` layer. Validation errors are
-returned up front. Success returns a stream of per-version outcomes: removed
+returned up front. Success returns a stream of `HardDeleteOutcome::Version`
+and `HardDeleteOutcome::Label` outcomes. Version outcomes are removed
 (with deleted and failed keys), planned (with key count), skipped because live,
 or marker write failed (with message). A terminal listing or request failure
 is yielded as an error and ends the stream. A dry run writes nothing and plans
@@ -51,7 +53,19 @@ Hard deletion streams (see "Scale" in the
   whose index and event removals both succeeded. This keeps deleted streams
   deleted during partial removal. Absent start events need no lookup.
   Prune empty local directories for each batch's removed keys.
-- Dry runs skip phase 1 and stream plans instead of removing keys.
+- After every version outcome, stream `store.prefix_label_keys(0, prefix)`:
+  present and removed label keys whose labeled `/`-terminated prefix starts
+  with the target. This includes a `/`-terminated target's own labels and
+  descendants; an empty target covers every label. The store owns selection
+  and label key parsing; the deleter never parses or builds label keys.
+- Remove labels last in batches of at most 1,000, sending one `Removed` or
+  `Failed` label outcome per key. Skip all label work after any live skip,
+  failed marker write or failed version key. These labels stay because they
+  still describe remaining contents; a later complete run can remove them.
+- Dry runs skip phase 1 and stream plans instead of removing keys. They always
+  reach label planning, sending `Planned` for every matching label key.
+- Logical deletion, including `batch_delete`, and staging cleanup through
+  `purge_staging` or `abandon_stream` do not touch labels.
 - Memory stays bounded by one batch plus listing state; outcomes are streamed,
   never accumulated with the target.
 

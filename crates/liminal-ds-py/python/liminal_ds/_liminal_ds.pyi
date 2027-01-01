@@ -66,18 +66,26 @@ class DeleteOutcomeDict(TypedDict):
     error: str | None
 
 class PrefixEntryDict(TypedDict):
-    """Entry yielded by ``list(hierarchical=True)``.
+    """Entry yielded by hierarchical or label-inclusive listings.
 
-    Directory entries have ``type="directory"`` and ``name`` only.
+    Directory entries have ``type="directory"`` and ``name``, plus ``labels``
+    when ``include_labels=True``. Labels describe only that exact prefix.
     Leaf entries have ``type="leaf"`` plus all :class:`ListEntryDict` fields
-    (or full metadata fields when ``fetch_metadata=True``).
+    (or full metadata fields when ``fetch_metadata=True``). Hierarchical
+    metadata leaves omit ``uri``.
     """
 
     type: str
     name: str
+    labels: NotRequired[list[str]]
     version: NotRequired[str]
     is_deleted: NotRequired[bool]
     uri: NotRequired[str]
+    metadata_version: NotRequired[int]
+    size: NotRequired[int]
+    content_type: NotRequired[dict[str, str]]
+    written_at: NotRequired[datetime.datetime]
+    user_metadata: NotRequired[UserMetadata]
 
 # ---------------------------------------------------------------------------
 # LdsUri
@@ -363,6 +371,42 @@ class LiminalDS:
         """
         ...
 
+    async def set_prefix_labels(
+        self,
+        prefix: str,
+        *,
+        add: list[str] = ...,
+        remove: list[str] = ...,
+    ) -> None:
+        """Add and remove labels on one exact prefix, without inheritance.
+
+        *prefix* must be store-relative, end in ``/``, and be neither a URI nor
+        the root. Labels contain 1–40 characters from ``a-z``, ``0-9``, ``-``
+        and ``_``. At most 16 labels are allowed when adding. Adds are written
+        before removals, not atomically. Invalid arguments raise ``ValueError``.
+        """
+        ...
+
+    async def get_prefix_labels(self, prefix: str) -> list[str]:
+        """Return the labels of one exact prefix in byte order, without inheritance.
+
+        *prefix* must be store-relative, end in ``/``, and be neither a URI nor
+        the root. Labels contain 1–40 characters from ``a-z``, ``0-9``, ``-``
+        and ``_``. Setting labels allows at most 16 when adding, and writes
+        adds before removals, not atomically. Invalid arguments raise ``ValueError``.
+        """
+        ...
+
+    @overload
+    def list(
+        self,
+        prefix: str | None = None,
+        include_deleted: bool = False,
+        *,
+        fetch_metadata: bool = False,
+        hierarchical: bool = False,
+        include_labels: Literal[True],
+    ) -> AsyncIterator[PrefixEntryDict]: ...
     @overload
     def list(
         self,
@@ -371,6 +415,7 @@ class LiminalDS:
         *,
         fetch_metadata: Literal[False] = False,
         hierarchical: Literal[False] = False,
+        include_labels: Literal[False] = False,
     ) -> AsyncIterator[ListEntryDict]: ...
     @overload
     def list(
@@ -380,6 +425,7 @@ class LiminalDS:
         *,
         fetch_metadata: Literal[True],
         hierarchical: Literal[False] = False,
+        include_labels: Literal[False] = False,
     ) -> AsyncIterator[MetadataDict]: ...
     @overload
     def list(
@@ -389,6 +435,7 @@ class LiminalDS:
         *,
         fetch_metadata: bool = False,
         hierarchical: Literal[True],
+        include_labels: bool = False,
     ) -> AsyncIterator[PrefixEntryDict]: ...
     def list(
         self,
@@ -397,6 +444,7 @@ class LiminalDS:
         *,
         fetch_metadata: bool = False,
         hierarchical: bool = False,
+        include_labels: bool = False,
     ) -> (
         AsyncIterator[ListEntryDict] | AsyncIterator[MetadataDict] | AsyncIterator[PrefixEntryDict]
     ):
@@ -419,6 +467,14 @@ class LiminalDS:
         ``{"type": "directory", "name": "..."}`` dicts, interleaved with
         leaves in one byte-ordered stream. Leaf entries
         include a ``"type": "leaf"`` field in addition to the standard fields.
+
+        When *include_labels* is ``True``, directory dicts include a ``labels``
+        list (empty for unlabeled hierarchical directories). Flat listings also
+        yield labeled prefixes as directory dicts, and add ``type="leaf"`` to
+        each otherwise unchanged leaf, including its ``uri``. Labels apply only
+        to the exact prefix; the listed prefix's own labels are not included.
+        Leaves never gain a ``labels`` key. With the option disabled, directory
+        dicts have no ``labels`` key.
 
         By default, deletion markers are excluded. Pass ``include_deleted=True``
         to include them.
