@@ -616,6 +616,7 @@ mod tests {
         fail_segment: AtomicBool,
         fail_tags: bool,
         hang_after_index: AtomicBool,
+        index_written: tokio::sync::Notify,
         gets: Mutex<HashMap<String, usize>>,
         lists: AtomicUsize,
         ranges: AtomicUsize,
@@ -634,6 +635,7 @@ mod tests {
                 self.inner.put(key, data).await?;
                 if hang {
                     // The write is visible, but its caller never learns of it.
+                    self.index_written.notify_one();
                     std::future::pending::<()>().await;
                 }
                 Ok(())
@@ -700,6 +702,7 @@ mod tests {
             fail_segment: AtomicBool::new(fail_segment),
             fail_tags,
             hang_after_index: AtomicBool::new(false),
+            index_written: tokio::sync::Notify::new(),
             gets: Mutex::new(HashMap::new()),
             lists: AtomicUsize::new(0),
             ranges: AtomicUsize::new(0),
@@ -739,8 +742,10 @@ mod tests {
 
         // Publish the index, then stop commit before it notifies the reader.
         storage.hang_after_index.store(true, Ordering::SeqCst);
-        let commit = tokio::time::timeout(std::time::Duration::from_millis(500), writer.commit());
-        assert!(commit.await.is_err());
+        tokio::select! {
+            _ = writer.commit() => panic!("commit should hang after publishing the index"),
+            _ = storage.index_written.notified() => {}
+        }
         std::fs::remove_dir_all(dir.path().join("staging")).unwrap();
 
         match reader.next().await.unwrap() {
