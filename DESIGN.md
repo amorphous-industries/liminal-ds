@@ -141,15 +141,19 @@ which are assumed synchronized (NTP). Versions written more than a few
 milliseconds apart order correctly, including across machines. Clock skew is an
 accepted limitation: a writer whose clock runs ahead can win over a later write.
 
-Opening a store checks the local clock against the write layer's service clock
-once per process. Backends reporting no separate clock (local storage) are
-skipped. For local times `t0` before the probe and `t1` after it, and a service
+Without a cached clock reading, opening a nonempty store consults only its write
+layer. Local storage supplies no measurement, performs no probe I/O and leaves
+the cache empty. The first measurement is cached process-wide. Each subsequent
+nonempty store applies its own policy to it without probing, even a local-only
+store: cached skew can therefore fail local construction under `error`.
+For local times `t0` before the probe and `t1` after it, and a service
 reading in `[s, s + r)`, skew is certain only when `t0 > s + r + 1 s`
 (ahead) or `t1 < s - 1 s` (behind). This accounts for round-trip time and
 limited answer resolution (1 s for S3), avoiding false alarms. The policies are
-`off` (skip), `warn` (default, warn once on skew), and `error` (fail construction
-on skew or an unmeasurable clock). Probes time out after 2 s; failed probes are
-not cached, and `warn` logs them only at debug level. The check detects gross
+`off` (bypass both probing and the cache), `warn` (default, warn once on skew),
+and `error` (fail construction on skew or an unmeasurable clock). Probes time out
+after 2 s; failed probes are not cached, so later construction retries, and
+`warn` logs them only at debug level. The check detects gross
 skew; it never corrects timestamps.
 
 Timestamps come from the wall clock. Writes within the same microsecond have

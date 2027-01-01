@@ -78,7 +78,9 @@ impl StoreChoice {
     }
 
     async fn construct(&mut self, roots: Vec<String>) -> Result<LiminalDS> {
-        self.config_roots()?;
+        if self.clock_check.is_none() {
+            self.config_roots()?;
+        }
         Ok(match self.clock_check {
             Some(clock_check) => LiminalDS::with_clock_check(roots, clock_check).await?,
             None => LiminalDS::new(roots).await?,

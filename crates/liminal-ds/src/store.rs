@@ -294,8 +294,8 @@ impl LiminalDS {
             ) as Arc<dyn Storage>,
             Location::Local { path } => Arc::new(LocalStorage::new(path)) as Arc<dyn Storage>,
         }).collect();
-        if let Some((layer, storage)) = layers.last().zip(storages.last()) {
-            clock_check::check(clock_check, storage.as_ref(), layer.root()).await?;
+        if let Some((index, layer)) = Self::write_layer_from(&layers) {
+            clock_check::check(clock_check, storages[index].as_ref(), layer.root()).await?;
         }
         let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
@@ -307,8 +307,12 @@ impl LiminalDS {
         LiminalDS { storages, layers }
     }
 
+    fn write_layer_from(layers: &[Layer]) -> Option<(usize, &Layer)> {
+        layers.iter().enumerate().next_back()
+    }
+
     fn write_target(&self) -> Result<(usize, &Layer), LiminalDsError> {
-        self.layers.iter().enumerate().next_back()
+        Self::write_layer_from(&self.layers)
             .ok_or_else(|| LiminalDsError::Storage("no layers configured".into()))
     }
 

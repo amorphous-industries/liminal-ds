@@ -68,11 +68,16 @@ async fn measure(
     now: impl Fn() -> SystemTime,
 ) -> Result<Option<Measurement>, String> {
     let t0 = now();
-    let answer = tokio::time::timeout(PROBE_TIMEOUT, storage.service_time()).await;
+    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+    let answer = tokio::select! {
+        biased;
+        answer = storage.service_time() => answer,
+        _ = async { tokio::time::sleep_until(deadline).await } => {
+            return Err("service clock probe timed out after 2 s".to_string());
+        }
+    };
     let t1 = now();
-    let answer = answer
-        .map_err(|_| "service clock probe timed out after 2 s".to_string())?
-        .map_err(|error| error.to_string())?;
+    let answer = answer.map_err(|error| error.to_string())?;
     Ok(answer.map(
         |ServiceTime {
              time: s,
