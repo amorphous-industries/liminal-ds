@@ -336,10 +336,15 @@ async fn get(store: &LiminalDS, options: GetOptions, json: bool) -> Result<()> {
         let (meta, index, mut chunks) = store
             .stream(&options.name, version.as_ref(), Some(range))
             .await?;
-        let mut file = std::fs::File::create(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
         while let Some(chunk) = chunks.next().await {
             file.write_all(&chunk?)?;
         }
+        file.persist(path)?;
         (meta, index)
     } else {
         let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;

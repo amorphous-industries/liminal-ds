@@ -997,13 +997,12 @@ impl PyLiminalDS {
                 if meta_tx.send(Ok((meta, layer))).is_err() {
                     return;
                 }
-                while let Some(chunk) = chunks.next().await {
+                while let Ok(permit) = tx.reserve().await {
+                    let Some(chunk) = chunks.next().await else { break; };
                     let item = chunk.map_err(map_err).map(|bytes| {
                         Python::attach(|py| PyBytes::new(py, &bytes).into_any().unbind())
                     });
-                    if tx.send(item).await.is_err() {
-                        break;
-                    }
+                    permit.send(item);
                 }
             });
             let iter = PyListIter {
