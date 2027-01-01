@@ -15,7 +15,13 @@ backend-neutral.
 
 - `src/lib.rs`: public modules and API re-exports.
 - `src/store.rs`: `LiminalDS`, merged reads/listings, batch operations and lineage traversal.
-- Storage boundary: the store uses `Storage` from `liminal-ds-storage`; `LiminalDS::new` selects the backend per layer.
+- Storage boundary: the store uses `Storage` from `liminal-ds-storage`; construction selects the backend per layer.
+- Private `src/clock_check.rs`: owns service-clock measurement, the 1 s tolerance,
+  2 s timeout, process-wide first-measurement cache and warn-once message. It asks
+  only the write layer through `Storage::service_time`; local clocks are skipped.
+- Public `ClockCheck` (`Off`, `Warn`, `Error`), re-exported from `lib.rs`, owns the
+  single string parser for `off`, `warn` and `error`. Clock checks detect gross
+  skew; they never correct version timestamps.
 - Streaming merges (see "Scale" in the [root instructions](../../AGENTS.md#key-concepts)):
   - `kway_merge` holds one head entry per layer in a `BinaryHeap`.
   - `adjacency_dedup` holds only the current `(name, version)` group.
@@ -53,7 +59,12 @@ Physical deletion belongs to the hard-delete crate.
 - `new`: async construction from S3 (`s3://bucket/prefix`) and local
   (`file:///abs/path`) root URLs. Layers may mix both backends; writes go to the
   last layer. Load environment AWS configuration only when an S3 layer exists;
-  all-local stores need neither AWS configuration nor AWS credentials.
+  all-local stores need neither AWS configuration nor AWS credentials. Resolves
+  `LDS_CLOCK_CHECK` with `ClockCheck::from_str`, defaulting to `Warn`, then calls
+  `with_clock_check`.
+- `with_clock_check`: constructs with an explicit `ClockCheck`, without reading
+  the environment. Awaits the write-layer check before building the store;
+  empty stores skip it. Lower layers are never probed.
 - `put`: stores `Bytes` with `ContentType` and JSON user metadata, returning
   `SystemMetadata`. It has no separate `mime_type` or `compression` arguments;
   those details belong to `ContentType`.

@@ -1,11 +1,15 @@
-use std::{ops::Range, time::Instant};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
 
 use async_stream::try_stream;
 use aws_sdk_s3::{
     error::ProvideErrorMetadata,
     error::SdkError,
     operation::list_objects_v2::ListObjectsV2Output,
-    primitives::ByteStream,
+    primitives::{ByteStream, DateTime, DateTimeFormat},
     types::{CompletedMultipartUpload, CompletedPart, Tag, Tagging},
     Client,
 };
@@ -13,12 +17,32 @@ use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
 use tracing::{debug, warn};
 
-use liminal_ds_storage::{Storage, StorageEntry, StorageError, StorageObject};
+use liminal_ds_storage::{ServiceTime, Storage, StorageEntry, StorageError, StorageObject};
 
 const LOG_TARGET: &str = "liminal_ds::storage::s3";
 const MIN_PART: u64 = 5 * 1024 * 1024;
 const MAX_PART: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
+
+#[derive(Debug)]
+struct ServiceDate(Arc<Mutex<Option<String>>>);
+
+impl aws_sdk_s3::config::Intercept for ServiceDate {
+    fn name(&self) -> &'static str {
+        "ServiceDate"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &aws_sdk_s3::config::RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        *self.0.lock().expect("service date lock") =
+            context.response().headers().get("date").map(str::to_owned);
+        Ok(())
+    }
+}
 
 fn s3_error<E>(error: SdkError<E>) -> StorageError
 where
@@ -294,6 +318,37 @@ impl S3Storage {
 }
 
 impl Storage for S3Storage {
+    fn service_time(&self) -> BoxFuture<'_, Result<Option<ServiceTime>, StorageError>> {
+        Box::pin(async move {
+            // Capture the raw header before deserialization, including error responses.
+            let date = Arc::new(Mutex::new(None));
+            let result = self
+                .client
+                .head_object()
+                .bucket(&self.bucket)
+                .key(self.join_key("objects/"))
+                .customize()
+                .interceptor(ServiceDate(Arc::clone(&date)))
+                .send()
+                .await;
+            let date = date.lock().expect("service date lock").take().ok_or_else(|| {
+                let reason = match result {
+                    Err(error) => format!("S3 service time unavailable: {error}; no Date header"),
+                    Ok(_) => "S3 service time response omitted Date header".to_owned(),
+                };
+                StorageError::Other(reason)
+            })?;
+            let time = DateTime::from_str(&date, DateTimeFormat::HttpDate)
+                .map_err(|error| StorageError::Other(format!("invalid S3 Date header: {error}")))?;
+            let time = SystemTime::try_from(time)
+                .map_err(|error| StorageError::Other(format!("invalid S3 service time: {error}")))?;
+            Ok(Some(ServiceTime {
+                time,
+                resolution: Duration::from_secs(1),
+            }))
+        })
+    }
+
     fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             let started = Instant::now();

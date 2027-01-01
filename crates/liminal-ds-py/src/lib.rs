@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyFloat, PyList, PyNone, PyString, PyTuple, PyTzInfo};
 
 use liminal_ds::{
-    FeatherCompression, JsonCompression, ContentType, Layer, LdsVersion, LdsUri, ListEntry,
+    ClockCheck, FeatherCompression, JsonCompression, ContentType, Layer, LdsVersion, LdsUri, ListEntry,
     LiminalDS, LiminalDsError, PrefixEntry, SystemMetadata, json_codec,
     uri::{resolve_read_target, UriBackend},
 };
@@ -55,6 +55,10 @@ fn map_err(e: LiminalDsError) -> PyErr {
         | LiminalDsError::InvalidParameter { .. } => {
             tracing::debug!(error = %e, "validation error");
             PyValueError::new_err(e.to_string())
+        }
+        LiminalDsError::ClockCheckFailed { .. } => {
+            tracing::debug!(error = %e, "clock check failed");
+            PyRuntimeError::new_err(e.to_string())
         }
         other => {
             tracing::warn!(error = %other, "unexpected error");
@@ -685,11 +689,21 @@ impl PyLiminalDS {
     ///
     /// For use inside async code, prefer :meth:`create` instead.
     #[new]
-    fn new(py: Python<'_>, layers: Vec<String>) -> PyResult<Self> {
+    #[pyo3(signature = (layers, *, clock_check=None))]
+    fn new(py: Python<'_>, layers: Vec<String>, clock_check: Option<String>) -> PyResult<Self> {
+        let clock_check = clock_check
+            .map(|value| value.parse::<ClockCheck>())
+            .transpose()
+            .map_err(map_err)?;
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| LiminalDsError::Storage(format!("failed to create tokio runtime: {e}")))?;
-            rt.block_on(LiminalDS::new(layers))
+            rt.block_on(async move {
+                match clock_check {
+                    Some(policy) => LiminalDS::with_clock_check(layers, policy).await,
+                    None => LiminalDS::new(layers).await,
+                }
+            })
         });
         // Release the GIL while waiting for the spawned thread.
         let result = py.detach(|| handle.join());
@@ -706,9 +720,22 @@ impl PyLiminalDS {
     /// Non-blocking alternative to direct instantiation — preferred
     /// when called from within an async context.
     #[staticmethod]
-    fn create(py: Python<'_>, layers: Vec<String>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature = (layers, *, clock_check=None))]
+    fn create(
+        py: Python<'_>,
+        layers: Vec<String>,
+        clock_check: Option<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let clock_check = clock_check
+            .map(|value| value.parse::<ClockCheck>())
+            .transpose()
+            .map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let ds = LiminalDS::new(layers).await.map_err(map_err)?;
+            let ds = match clock_check {
+                Some(policy) => LiminalDS::with_clock_check(layers, policy).await,
+                None => LiminalDS::new(layers).await,
+            }
+            .map_err(map_err)?;
             Ok(PyLiminalDS {
                 inner: Arc::new(ds),
             })

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt, TryStreamExt};
 use uuid::Uuid;
 
-use liminal_ds_storage::{Storage, StorageEntry, StorageError, StorageObject};
+use liminal_ds_storage::{ServiceTime, Storage, StorageEntry, StorageError, StorageObject};
 
 // A dropped or failed write must not leave its staging file behind.
 struct PendingWrite {
@@ -349,6 +349,10 @@ impl LocalStorage {
 }
 
 impl Storage for LocalStorage {
+    fn service_time(&self) -> BoxFuture<'_, Result<Option<ServiceTime>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
         self.atomic_write(
             key,

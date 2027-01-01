@@ -189,20 +189,31 @@ class LiminalDS:
     Versions have the form ``{timestamp}.{tail}`` and version arguments are strings.
     """
 
-    def __init__(self, layers: list[str]) -> None:
+    def __init__(
+        self,
+        layers: list[str],
+        *,
+        clock_check: Literal["off", "warn", "error"] | None = None,
+    ) -> None:
         """Create a store synchronously from one or more S3 root URLs.
 
         Blocks until AWS credentials are loaded. For use inside async
         code, prefer :meth:`create` instead.
+        ``clock_check`` overrides the clock policy; ``None`` uses the environment/default.
         """
         ...
 
     @staticmethod
-    async def create(layers: list[str]) -> LiminalDS:
+    async def create(
+        layers: list[str],
+        *,
+        clock_check: Literal["off", "warn", "error"] | None = None,
+    ) -> LiminalDS:
         """Async factory — creates a store from one or more S3 root URLs.
 
         Non-blocking alternative to direct instantiation — preferred
         when called from within an async context.
+        ``clock_check`` overrides the clock policy; ``None`` uses the environment/default.
         """
         ...
 

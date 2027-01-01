@@ -21,6 +21,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 tempfile = "3"
 futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 chrono = "0.4"
 icu_properties = "2.1"
 arrow = { version = "54", features = ["ipc"] }

@@ -270,7 +270,11 @@ A store can consist of multiple **layers**, each an independent store root. Laye
 - **Latest means newest live version:** unversioned reads choose the highest version whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
-> **Note on clock skew:** Versions order by timestamp, then random tail. Writers should use an NTP-synced time source to avoid stale writes silently winning due to clock skew. Writes within one microsecond order randomly, not necessarily in write order.
+> **Note on clock skew:** Versions order by timestamp, then random tail. Version order trusts writers' clocks, which are assumed synchronized (NTP). Versions written more than a few milliseconds apart order correctly, including across machines. Writes within one microsecond order randomly, not necessarily in write order. Clock skew is an accepted limitation: the check detects gross skew but never corrects timestamps.
+>
+> Opening a store checks the local clock against its write layer's service clock once per process, with a 1 s tolerance that accounts for the answer's resolution and round-trip time. Local backends have no separate clock and are skipped. Choose `off` to skip the check, `warn` (default) to warn once on skew, or `error` to fail construction on skew or inability to measure the clock. A probe times out after 2 s; failed probes are not cached and in `warn` mode are logged only at debug level.
+>
+> Set `LDS_CLOCK_CHECK=off|warn|error`, use Rust's `LiminalDS::with_clock_check(layers, ClockCheck::Error)`, or pass Python's `clock_check="error"` keyword to `LiminalDS(...)` or `LiminalDS.create(...)`. An explicit Rust/Python policy overrides the environment; Python's default `None` uses it. For the CLI, precedence is `lds --clock-check <off|warn|error>`, then the top-level `clock_check = "error"` key in `~/.config/liminal_ds/config.toml`, then `LDS_CLOCK_CHECK`, then `warn`. CLI warnings go to stderr, leaving stdout unchanged.
 
 ---
 
@@ -667,6 +671,12 @@ Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
 | Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
 | Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
 | Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |
+
+Opening a store with an S3 write layer sends one `HeadObject` (`s3:GetObject`)
+for the root-relative `objects/` key to read the HTTP `Date` header, unless the
+clock check is off or a measurement is already cached. LDS never writes that
+key. A denied request still answers the clock check, so no new IAM action is
+required.
 
 Two of these fail silently, because commit treats them as best-effort:
 

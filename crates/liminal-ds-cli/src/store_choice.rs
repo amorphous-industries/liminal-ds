@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-use liminal_ds::{Layer, LdsUri, LiminalDS};
+use liminal_ds::{ClockCheck, Layer, LdsUri, LiminalDS};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -10,6 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub struct StoreChoice {
     flags: Vec<String>,
     config: Option<Vec<String>>,
+    clock_check: Option<ClockCheck>,
     default_store: Option<LiminalDS>,
     uri_stores: HashMap<String, LiminalDS>,
 }
@@ -19,9 +20,15 @@ impl StoreChoice {
         Self {
             flags,
             config: None,
+            clock_check: None,
             default_store: None,
             uri_stores: HashMap::new(),
         }
+    }
+
+    pub fn with_clock_check(mut self, clock_check: Option<ClockCheck>) -> Self {
+        self.clock_check = clock_check;
+        self
     }
 
     fn config_path() -> Result<PathBuf> {
@@ -35,6 +42,18 @@ impl StoreChoice {
             let roots = match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     let config: toml::Value = toml::from_str(&text)?;
+                    let clock_check = config
+                        .get("clock_check")
+                        .map(|value| {
+                            let value = value.as_str().ok_or_else(|| {
+                                format!("'clock_check' in {} must be a string.", path.display())
+                            })?;
+                            value.parse::<ClockCheck>().map_err(|error| {
+                                format!("Invalid 'clock_check' in {}: {error}", path.display())
+                            })
+                        })
+                        .transpose()?;
+                    self.clock_check = self.clock_check.or(clock_check);
                     match config.get("stores") {
                         None => Vec::new(),
                         Some(value) => value
@@ -58,6 +77,14 @@ impl StoreChoice {
         Ok(self.config.as_deref().expect("configuration was loaded"))
     }
 
+    async fn construct(&mut self, roots: Vec<String>) -> Result<LiminalDS> {
+        self.config_roots()?;
+        Ok(match self.clock_check {
+            Some(clock_check) => LiminalDS::with_clock_check(roots, clock_check).await?,
+            None => LiminalDS::new(roots).await?,
+        })
+    }
+
     pub async fn default(&mut self) -> Result<&LiminalDS> {
         if self.default_store.is_none() {
             let roots = if self.flags.is_empty() {
@@ -72,7 +99,7 @@ impl StoreChoice {
                 )
                 .into());
             }
-            self.default_store = Some(LiminalDS::new(roots).await?);
+            self.default_store = Some(self.construct(roots).await?);
         }
         Ok(self
             .default_store
@@ -85,7 +112,7 @@ impl StoreChoice {
             let config = self.config_roots()?.to_vec();
             if let Some(root) = matching_root(&uri, &config, &self.flags)? {
                 if !self.uri_stores.contains_key(&root) {
-                    let store = LiminalDS::new(vec![root.clone()]).await?;
+                    let store = self.construct(vec![root.clone()]).await?;
                     self.uri_stores.insert(root.clone(), store);
                 }
                 return Ok(self

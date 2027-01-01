@@ -15,6 +15,7 @@ use liminal_ds_s3_backend::S3Storage;
 use liminal_ds_storage::{Storage, StorageEntry, StorageError};
 use tracing::{debug, info, instrument, warn, Span};
 
+use crate::clock_check::{self, ClockCheck};
 use crate::error::LiminalDsError;
 use crate::feather as feather_codec;
 use crate::json_codec;
@@ -232,10 +233,36 @@ pub struct LiminalDS {
 impl LiminalDS {
     /// Creates a new `LiminalDS` from S3 and local filesystem roots.
     ///
-    /// Roots are validated before creating backends. AWS configuration is loaded
-    /// from the environment only when S3 roots are present, with a shared client.
+    /// Resolves `LDS_CLOCK_CHECK` (`off`, `warn`, or `error`), defaulting to `warn`.
+    /// See [`Self::with_clock_check`] for explicit policy selection.
     #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
     pub async fn new(layers: Vec<String>) -> Result<Self, LiminalDsError> {
+        let policy = match std::env::var("LDS_CLOCK_CHECK") {
+            Ok(value) => value.parse::<ClockCheck>().map_err(|error| {
+                LiminalDsError::InvalidParameter {
+                    name: "LDS_CLOCK_CHECK".into(),
+                    reason: error.to_string(),
+                }
+            })?,
+            Err(std::env::VarError::NotPresent) => ClockCheck::Warn,
+            Err(error) => return Err(LiminalDsError::InvalidParameter {
+                name: "LDS_CLOCK_CHECK".into(),
+                reason: error.to_string(),
+            }),
+        };
+        Self::with_clock_check(layers, policy).await
+    }
+
+    /// Creates a store with an explicit clock-check policy, ignoring the environment.
+    ///
+    /// Roots are validated before creating backends. AWS configuration is loaded
+    /// only when S3 roots are present, with a shared client. Only the write layer's
+    /// service clock is checked, before construction completes.
+    #[instrument(level = "debug", skip_all, fields(layer_count = layers.len()))]
+    pub async fn with_clock_check(
+        layers: Vec<String>,
+        clock_check: ClockCheck,
+    ) -> Result<Self, LiminalDsError> {
         let layers = layers.into_iter().map(|root| -> Result<_, LiminalDsError> {
             let layer = Layer::parse(&root)?;
             #[cfg(not(feature = "s3"))]
@@ -258,7 +285,7 @@ impl LiminalDS {
         } else {
             S3Storage::new(&roots).await
         }.into_iter();
-        let storages = layers.iter().map(|layer| match layer.location() {
+        let storages: Vec<Arc<dyn Storage>> = layers.iter().map(|layer| match layer.location() {
             #[cfg(not(feature = "s3"))]
             Location::S3 { .. } => unreachable!("S3 roots rejected before building backends"),
             #[cfg(feature = "s3")]
@@ -267,6 +294,9 @@ impl LiminalDS {
             ) as Arc<dyn Storage>,
             Location::Local { path } => Arc::new(LocalStorage::new(path)) as Arc<dyn Storage>,
         }).collect();
+        if let Some((layer, storage)) = layers.last().zip(storages.last()) {
+            clock_check::check(clock_check, storage.as_ref(), layer.root()).await?;
+        }
         let store = Self::from_storages(layers, storages);
         info!(layer_count = store.layers.len(), "store created");
         Ok(store)
@@ -2269,6 +2299,10 @@ mod tests {
     struct StubStorage;
 
     impl Storage for StubStorage {
+        fn service_time(&self) -> BoxFuture<'_, Result<Option<liminal_ds_storage::ServiceTime>, StorageError>> {
+            Box::pin(async { Ok(None) })
+        }
+
         fn put<'a>(&'a self, _key: &'a str, _data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
             panic!("unexpected storage I/O");
         }

@@ -6,10 +6,15 @@ repository-wide concepts and workflow.
 
 ## API and boundaries
 
-`src/lib.rs` defines `Storage`, `StorageObject`, `StorageEntry` and `StorageError`.
+`src/lib.rs` defines `Storage`, `StorageObject`, `StorageEntry`, `ServiceTime`
+and `StorageError`.
 `Storage: Send + Sync` provides async/streaming operations on keys and
 prefixes relative to a backend root:
 
+- `service_time`: report the service clock as `ServiceTime { time, resolution }`,
+  meaning its reading was in `[time, time + resolution)` when it answered.
+  Return `None` without I/O when the backend uses the local clock; inability to
+  obtain a service reading is an error.
 - `put`: write bytes, replacing any existing value at the key.
 - `get`: read bytes; return `StorageError::NotFound` for a missing key.
 - `get_range`: read an exact half-open byte range; empty ranges do no I/O,
