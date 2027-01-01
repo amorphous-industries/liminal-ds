@@ -170,8 +170,11 @@ in the merged delimited listing yields no directory entry.
 
 Storage reports a directory whenever any key lies beneath it. Labeling `a/b/`
 therefore makes `a/` appear even without items, and it remains after the label
-is removed, just as version deletion markers keep directories visible. These
-directories are not filtered out.
+is removed. Likewise, a directory whose contents are all logically deleted stays
+visible, labeled or not, because its index keys and deletion markers remain.
+These directories are not filtered out: finding whether one has a live item
+would take extra requests per directory. Flat label listings also keep a labeled
+prefix whose contents are all logically deleted, until its labels are removed.
 
 Flat `list_with_labels` and `list_with_labels_and_metadata` yield the same leaves
 in the same order as ordinary listings, plus a directory for each prefix with

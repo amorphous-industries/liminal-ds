@@ -274,6 +274,7 @@ A store can consist of multiple **layers**, each an independent store root. Laye
 - **Writes** always go to the last layer.
 - **Reads and listings** merge each name/version across layers: the highest layer index wins for the same name and version.
 - **Latest means newest live version:** unversioned reads choose the highest version whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
+- **Directories outlive logical deletion:** hierarchical listings show a directory while any key lies beneath it, including deletion markers. A prefix whose contents are all logically deleted therefore still appears, labeled or not, until [hard deletion](#hard-deletion-liminal-ds-deleter). Flat listings omit its deleted items by default.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
 > **Note on clock skew:** Versions order by timestamp, then random tail. Version order trusts writers' clocks, which are assumed synchronized (NTP). Versions written more than a few milliseconds apart order correctly, including across machines. Writes within one microsecond order randomly, not necessarily in write order. Clock skew is an accepted limitation: the check detects gross skew but never corrects timestamps.
@@ -650,10 +651,21 @@ records include `labels`; a label query returns one object with `name` and
   removed one, occupies one of the 1,000 slots in an S3 LIST page. Prefer a small,
   reused set of labels; put values such as run IDs and dates in user metadata.
 
-Labels outlive a prefix's contents; logical deletion does not change them.
-Labeling `a/b/` makes `a/` appear in hierarchical listings even without items,
-including after the label is removed. See [Hard Deletion](#hard-deletion-liminal-ds-deleter)
-for physical removal of label keys.
+Labels outlive a prefix's contents; logical deletion does not change them. A
+listed or labeled prefix may therefore have no live items:
+
+- **Flat listings with labels** include every labeled prefix, even when all its
+  contents are logically deleted. Remove its labels to drop it from them.
+- **Hierarchical listings** show a prefix whose contents are all logically
+  deleted whether or not it has labels, because its keys remain. Removing its
+  labels does not hide it.
+- **Labeling `a/b/`** makes `a/` appear in hierarchical listings even without
+  items, including after the label is removed. A label alone does not make
+  `a/b/` itself appear when listing `a/` hierarchically.
+
+To find out whether a prefix has live items, list it flat without labels. See
+[Hard Deletion](#hard-deletion-liminal-ds-deleter) for physical removal of its
+contents and label keys.
 
 ### Method Reference
 
