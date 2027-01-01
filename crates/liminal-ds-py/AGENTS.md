@@ -46,9 +46,16 @@ and the async iterators returned by listing/history and batch deletion.
   decompression. The optional `(start, end)` byte range is half-open, with
   `end` clipped to the payload size.
 - `list(prefix=None, include_deleted=False, *, fetch_metadata=False,
-  hierarchical=False)` yields all versions, not just latest versions.
+  hierarchical=False, include_labels=False)` yields all versions, not just latest versions.
   `fetch_metadata` selects full metadata instead of lightweight entries;
   `hierarchical` interleaves directories and leaves in one byte-ordered stream.
+  `include_labels` shows exact-prefix labels on directories, and includes labeled
+  prefixes and typed leaves in flat listings; it excludes the listed prefix's own labels.
+- `set_prefix_labels(prefix, *, add=[], remove=[])` and
+  `get_prefix_labels(prefix)` update and read exact-prefix labels, without inheritance.
+  Prefixes are store-relative, non-root and `/`-terminated, not URIs. Labels use
+  1–40 characters from `a-z`, `0-9`, `-` and `_`, with at most 16 when adding.
+  Adds precede removals, without atomicity; invalid arguments raise `ValueError`.
 - `get_history(name, fetch_metadata=False, include_deleted=False)` yields one
   item's history with the same lightweight/full-metadata choice.
 - Python-only `batch_get(uris, *, concurrency=None)` auto-deserializes;

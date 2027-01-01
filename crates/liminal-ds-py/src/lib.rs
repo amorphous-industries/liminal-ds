@@ -197,24 +197,35 @@ fn write_metadata_fields(py: Python<'_>, dict: &Bound<'_, PyDict>, meta: &System
     Ok(())
 }
 
-/// Convert a `PrefixEntry<(ListEntry, usize)>` to a Python dict.
-fn prefix_entry_to_dict(
+fn directory_to_dict(
     py: Python<'_>,
-    entry: PrefixEntry<(ListEntry, usize)>,
-    inner: &LiminalDS,
+    name: String,
+    labels: Vec<String>,
+    include_labels: bool,
+) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("type", "directory")?;
+    dict.set_item("name", &name)?;
+    if include_labels {
+        dict.set_item("labels", labels)?;
+    }
+    Ok(dict.into_any().unbind())
+}
+
+/// Convert a prefix entry, preserving the selected leaf representation.
+fn prefix_entry_to_dict<T>(
+    py: Python<'_>,
+    entry: PrefixEntry<T>,
+    include_labels: bool,
+    leaf_to_dict: impl FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     match entry {
-        PrefixEntry::Directory { name, .. } => {
-            let dict = PyDict::new(py);
-            dict.set_item("type", "directory")?;
-            dict.set_item("name", &name)?;
-            Ok(dict.into_any().unbind())
+        PrefixEntry::Directory { name, labels } => {
+            directory_to_dict(py, name, labels, include_labels)
         }
-        PrefixEntry::Leaf((le, layer_idx)) => {
-            let layer = get_layer(inner, layer_idx)?;
-            let obj = list_entry_to_dict(py, le, layer)?;
-            obj.bind(py).cast::<PyDict>()
-                .expect("list_entry_to_dict returns a dict")
+        PrefixEntry::Leaf(leaf) => {
+            let obj = leaf_to_dict(py, leaf)?;
+            obj.bind(py).cast::<PyDict>()?
                 .set_item("type", "leaf")?;
             Ok(obj)
         }
@@ -225,13 +236,11 @@ fn prefix_entry_to_dict(
 fn prefix_metadata_entry_to_dict(
     py: Python<'_>,
     entry: PrefixEntry<SystemMetadata>,
+    include_labels: bool,
 ) -> PyResult<Py<PyAny>> {
     match entry {
-        PrefixEntry::Directory { name, .. } => {
-            let dict = PyDict::new(py);
-            dict.set_item("type", "directory")?;
-            dict.set_item("name", &name)?;
-            Ok(dict.into_any().unbind())
+        PrefixEntry::Directory { name, labels } => {
+            directory_to_dict(py, name, labels, include_labels)
         }
         PrefixEntry::Leaf(meta) => {
             let dict = PyDict::new(py);
@@ -1658,15 +1667,22 @@ impl PyLiminalDS {
     /// leaves in one byte-ordered stream. Leaf entries
     /// include a ``"type": "leaf"`` field in addition to the standard fields.
     ///
+    /// With ``include_labels=True``, directory dicts include ``labels`` (empty
+    /// for unlabeled hierarchical directories). Flat listings also yield labeled
+    /// prefixes as directories, and leaves gain ``"type": "leaf"`` without
+    /// changing their other fields. Labels apply only to the exact prefix;
+    /// the listed prefix's own labels are not included.
+    ///
     /// Streams results incrementally — memory usage is bounded regardless
     /// of the number of items.
-    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false, hierarchical=false))]
+    #[pyo3(signature = (prefix=None, include_deleted=false, fetch_metadata=false, hierarchical=false, *, include_labels=false))]
     fn list(
         &self,
         prefix: Option<String>,
         include_deleted: bool,
         fetch_metadata: bool,
         hierarchical: bool,
+        include_labels: bool,
     ) -> PyResult<PyListIter> {
         let inner = self.inner.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(ITER_CHANNEL_CAPACITY);
@@ -1677,13 +1693,32 @@ impl PyLiminalDS {
                     let stream =
                         inner.list_prefixes_with_metadata(prefix.as_deref(), include_deleted);
                     drain_prefix_stream!(stream, tx, |py, entry| {
-                        prefix_metadata_entry_to_dict(py, entry)
+                        prefix_metadata_entry_to_dict(py, entry, include_labels)
                     });
                 } else {
                     let stream =
                         inner.list_prefixes(prefix.as_deref(), include_deleted);
                     drain_prefix_stream!(stream, tx, |py, entry| {
-                        prefix_entry_to_dict(py, entry, &inner)
+                        prefix_entry_to_dict(py, entry, include_labels, |py, (entry, layer)| {
+                            list_entry_to_dict(py, entry, get_layer(&inner, layer)?)
+                        })
+                    });
+                }
+            } else if include_labels {
+                if fetch_metadata {
+                    let stream =
+                        inner.list_with_labels_and_metadata(prefix.as_deref(), include_deleted);
+                    drain_prefix_stream!(stream, tx, |py, entry| {
+                        prefix_entry_to_dict(py, entry, true, |py, (meta, layer)| {
+                            metadata_to_dict(py, meta, get_layer(&inner, layer)?)
+                        })
+                    });
+                } else {
+                    let stream = inner.list_with_labels(prefix.as_deref(), include_deleted);
+                    drain_prefix_stream!(stream, tx, |py, entry| {
+                        prefix_entry_to_dict(py, entry, true, |py, (entry, layer)| {
+                            list_entry_to_dict(py, entry, get_layer(&inner, layer)?)
+                        })
                     });
                 }
             } else if fetch_metadata {
@@ -1698,6 +1733,38 @@ impl PyLiminalDS {
         Ok(PyListIter {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
             _handle: handle,
+        })
+    }
+
+    /// Add and remove labels on an exact, store-relative, non-root prefix ending in `/`.
+    /// Adds are written before removals, not atomically. Invalid arguments raise ValueError.
+    #[pyo3(signature = (prefix, *, add=Vec::new(), remove=Vec::new()))]
+    fn set_prefix_labels<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let add: Vec<&str> = add.iter().map(String::as_str).collect();
+            let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+            inner.set_prefix_labels(&prefix, &add, &remove).await.map_err(map_err)?;
+            Ok(())
+        })
+    }
+
+    /// Return the labels of an exact, store-relative, non-root prefix ending in `/`.
+    #[pyo3(signature = (prefix))]
+    fn get_prefix_labels<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner.get_prefix_labels(&prefix).await.map_err(map_err)
         })
     }
 
