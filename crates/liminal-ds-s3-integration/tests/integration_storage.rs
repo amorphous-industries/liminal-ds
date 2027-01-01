@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime};
+
 use bytes::Bytes;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use liminal_ds_s3_backend::S3Storage;
@@ -13,6 +15,24 @@ async fn storage() -> (S3Storage, String) {
         .pop()
         .expect("one storage root");
     (store, prefix)
+}
+
+#[tokio::test]
+#[ignore = "requires AWS credentials and the test-liminal-ds S3 bucket"]
+async fn service_time_reports_the_service_clock() {
+    let (store, _) = storage().await;
+    // No object is written: the HEAD's error response must still supply Date.
+    let service = store
+        .service_time()
+        .await
+        .unwrap()
+        .expect("S3 service clock");
+    assert_eq!(service.resolution, Duration::from_secs(1));
+    let now = SystemTime::now();
+    let difference = now
+        .duration_since(service.time)
+        .unwrap_or_else(|error| error.duration());
+    assert!(difference < Duration::from_secs(5));
 }
 
 #[tokio::test]

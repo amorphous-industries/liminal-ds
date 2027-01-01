@@ -13,6 +13,9 @@ The core store owns LDS semantics and data → metadata → index commit orderin
 physical deletion is orchestrated by `liminal-ds-deleter` through this backend's
 feature-gated free functions.
 
+`service_time` returns `Ok(None)` without filesystem or network I/O: this
+backend uses the local clock, so there is no separate service clock to compare.
+
 ## Durability and listings
 
 - `put` and `compose` share one atomic-write implementation: write to a unique

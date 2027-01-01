@@ -8,10 +8,10 @@ build `lds` without S3 or the AWS SDK. See the
 
 ## Layout and boundaries
 
-- `src/store_choice.rs` owns lazy configuration and store/root selection. Default roots come from repeated `--store` flags, falling back to `stores` in `~/.config/liminal_ds/config.toml`. Absolute item URIs are matched against known roots from both sources.
+- `src/store_choice.rs` owns lazy configuration and store/root selection. Default roots come from repeated `--store` flags, falling back to `stores` in `~/.config/liminal_ds/config.toml`. Absolute item URIs are matched against known roots from both sources. The global `--clock-check <off|warn|error>` overrides the optional top-level `clock_check` config string. Both use `ClockCheck::from_str`; the resolved setting applies to every store. If neither is supplied, core `new` resolves `LDS_CLOCK_CHECK`, then defaults to `warn`.
 - `src/commands.rs` owns clap arguments, option checks and store calls.
 - `src/output.rs` owns all record shapes and text/JSON rendering, including batch-delete, hard-delete, uncommitted discovery and staging cleanup reports.
-- `src/main.rs` dispatches commands and handles exit status.
+- `src/main.rs` dispatches commands and handles exit status. It installs a fixed `WARN` tracing subscriber writing to stderr (no environment filter); warnings never contaminate stdout or JSONL.
 - Store access, URIs and codecs belong to `liminal_ds`; physical deletion belongs to the Rust `liminal_ds_deleter` crate. Use only their public APIs; the CLI must not talk directly to S3.
 
 The output contract preserves field order, ASCII-escaped JSON, Python-style

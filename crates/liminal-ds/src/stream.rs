@@ -623,6 +623,10 @@ mod tests {
     }
 
     impl Storage for FailingStorage {
+        fn service_time(&self) -> BoxFuture<'_, Result<Option<liminal_ds_storage::ServiceTime>, StorageError>> {
+            Box::pin(async { Ok(None) })
+        }
+
         fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
             Box::pin(async move {
                 if key.starts_with("staging/")

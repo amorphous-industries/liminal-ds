@@ -21,8 +21,10 @@ Operations are awaitable except constructors, properties, URI/time helpers,
 and the async iterators returned by listing/history and batch deletion.
 
 - Construct synchronously with `LiminalDS(layers)`, or prefer
-  `await LiminalDS.create(layers)` in async code. The `layers` property returns
-  S3 root URLs.
+  `await LiminalDS.create(layers)` in async code. Both accept keyword-only
+  `clock_check=None`: `"off"`, `"warn"` or `"error"` is parsed by core's
+  `ClockCheck` and overrides the environment/default; `None` delegates to
+  core's `new`. The `layers` property returns S3 root URLs.
 - `put(name, data, content_type, user_metadata=None, mime_type=None,
   compression="default")` adds serialization and MIME/compression options to
   Rust's raw-byte API. Types are `json`, `feather`, and `binary`; default

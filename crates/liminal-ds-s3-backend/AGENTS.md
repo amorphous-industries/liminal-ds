@@ -30,6 +30,18 @@ Do not add AWS SDK types to the storage trait or core public API.
 - Map missing objects to `StorageError::NotFound`; propagate other SDK and body
   collection failures as storage errors.
 
+## Service clock
+
+`service_time` sends one `HeadObject` for the root-relative `objects/` key,
+which LDS never writes, using the ordinary root-prefix mapping. It reads the
+raw HTTP `Date` header on both success and error responses (including 404,
+403 and `RequestTimeTooSkewed`), parses it with the SDK's `DateTime` as an
+absolute instant, and reports a 1 s resolution. No HTTP response, a missing
+header or an invalid date returns `StorageError::Other`. The backend does not
+compare clocks, log skew or add retries beyond the SDK policy. The request uses
+`s3:GetObject`; denied responses still supply the clock, so no new IAM action
+is needed.
+
 ## Range reads, composition and disposable objects
 
 - `get_range` uses half-open byte ranges and rejects short or inexact responses.

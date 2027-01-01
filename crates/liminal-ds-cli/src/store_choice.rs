@@ -1,15 +1,23 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 
-use liminal_ds::{Layer, LdsUri, LiminalDS};
+use liminal_ds::{ClockCheck, Layer, LdsUri, LiminalDS};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct LoadedConfig {
+    path: PathBuf,
+    value: toml::Value,
+}
 
 /// Owns configuration, root selection, and lazily constructed store clients.
 pub struct StoreChoice {
     flags: Vec<String>,
     config: Option<Vec<String>>,
+    document: OnceCell<Option<LoadedConfig>>,
+    clock_check: OnceCell<Option<ClockCheck>>,
     default_store: Option<LiminalDS>,
     uri_stores: HashMap<String, LiminalDS>,
 }
@@ -19,9 +27,19 @@ impl StoreChoice {
         Self {
             flags,
             config: None,
+            document: OnceCell::new(),
+            clock_check: OnceCell::new(),
             default_store: None,
             uri_stores: HashMap::new(),
         }
+    }
+
+    pub fn with_clock_check(mut self, clock_check: Option<ClockCheck>) -> Self {
+        self.clock_check = match clock_check {
+            Some(policy) => OnceCell::from(Some(policy)),
+            None => OnceCell::new(),
+        };
+        self
     }
 
     fn config_path() -> Result<PathBuf> {
@@ -29,33 +47,89 @@ impl StoreChoice {
         Ok(PathBuf::from(home).join(".config/liminal_ds/config.toml"))
     }
 
-    fn config_roots(&mut self) -> Result<&[String]> {
-        if self.config.is_none() {
-            let path = Self::config_path()?;
-            let roots = match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let config: toml::Value = toml::from_str(&text)?;
-                    match config.get("stores") {
-                        None => Vec::new(),
-                        Some(value) => value
-                            .as_array()
-                            .and_then(|values| {
-                                values
-                                    .iter()
-                                    .map(|value| value.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .ok_or_else(|| {
-                                format!("'stores' in {} must be a list of strings.", path.display())
-                            })?,
+    fn document(&self) -> Result<Option<&LoadedConfig>> {
+        if self.document.get().is_none() {
+            let document = match std::env::var_os("HOME") {
+                None => None,
+                Some(home) => {
+                    let path = PathBuf::from(home).join(".config/liminal_ds/config.toml");
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => Some(LoadedConfig {
+                            path,
+                            value: toml::from_str(&text)?,
+                        }),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error.into()),
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error.into()),
+            };
+            self.document.set(document).ok();
+        }
+        Ok(self.document.get().expect("configuration was loaded").as_ref())
+    }
+
+    fn resolve_clock_check(&self) -> Result<Option<ClockCheck>> {
+        if let Some(policy) = self.clock_check.get() {
+            return Ok(*policy);
+        }
+        let policy = match self.document()? {
+            None => None,
+            Some(document) => document
+                .value
+                .get("clock_check")
+                .map(|value| {
+                    let value = value.as_str().ok_or_else(|| {
+                        format!(
+                            "'clock_check' in {} must be a string.",
+                            document.path.display()
+                        )
+                    })?;
+                    value.parse::<ClockCheck>().map_err(|error| {
+                        format!(
+                            "Invalid 'clock_check' in {}: {error}",
+                            document.path.display()
+                        )
+                    })
+                })
+                .transpose()?,
+        };
+        self.clock_check.set(policy).ok();
+        Ok(policy)
+    }
+
+    fn config_roots(&mut self) -> Result<&[String]> {
+        if self.config.is_none() {
+            Self::config_path()?;
+            let roots = match self.document()? {
+                None => Vec::new(),
+                Some(document) => match document.value.get("stores") {
+                    None => Vec::new(),
+                    Some(value) => value
+                        .as_array()
+                        .and_then(|values| {
+                            values
+                                .iter()
+                                .map(|value| value.as_str().map(String::from))
+                                .collect()
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "'stores' in {} must be a list of strings.",
+                                document.path.display()
+                            )
+                        })?,
+                },
             };
             self.config = Some(roots);
         }
         Ok(self.config.as_deref().expect("configuration was loaded"))
+    }
+
+    async fn construct(&mut self, roots: Vec<String>) -> Result<LiminalDS> {
+        Ok(match self.resolve_clock_check()? {
+            Some(clock_check) => LiminalDS::with_clock_check(roots, clock_check).await?,
+            None => LiminalDS::new(roots).await?,
+        })
     }
 
     pub async fn default(&mut self) -> Result<&LiminalDS> {
@@ -72,7 +146,7 @@ impl StoreChoice {
                 )
                 .into());
             }
-            self.default_store = Some(LiminalDS::new(roots).await?);
+            self.default_store = Some(self.construct(roots).await?);
         }
         Ok(self
             .default_store
@@ -85,7 +159,7 @@ impl StoreChoice {
             let config = self.config_roots()?.to_vec();
             if let Some(root) = matching_root(&uri, &config, &self.flags)? {
                 if !self.uri_stores.contains_key(&root) {
-                    let store = LiminalDS::new(vec![root.clone()]).await?;
+                    let store = self.construct(vec![root.clone()]).await?;
                     self.uri_stores.insert(root.clone(), store);
                 }
                 return Ok(self

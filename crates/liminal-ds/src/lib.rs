@@ -1,5 +1,7 @@
 pub(crate) const COMMITTED_READ_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
+mod clock_check;
+
 pub mod feather;
 pub mod error;
 pub mod json_codec;
@@ -12,6 +14,7 @@ pub mod timestamp;
 pub mod uri;
 pub mod version;
 
+pub use clock_check::ClockCheck;
 pub use error::LiminalDsError;
 pub use layer::{Layer, Location};
 pub use metadata::{ContentType, FeatherCompression, JsonCompression, SystemMetadata};

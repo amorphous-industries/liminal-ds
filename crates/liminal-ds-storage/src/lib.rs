@@ -1,6 +1,7 @@
 //! Backend-neutral storage of bytes under relative keys.
 
 use std::ops::Range;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::BoxStream};
@@ -24,6 +25,13 @@ pub enum StorageEntry {
 pub struct StorageObject {
     pub key: String,
     pub size: u64,
+}
+
+/// The service clock's reading when it answered, in `[time, time + resolution)`.
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceTime {
+    pub time: SystemTime,
+    pub resolution: Duration,
 }
 
 /// Cloud object storage, as the store relies on it.
@@ -55,6 +63,10 @@ pub struct StorageObject {
 ///   A missing source is `NotFound`; no sources writes an empty object.
 /// - **Disposable objects.** `tag_disposable` marks an existing object as safe
 ///   for operator cleanup rules. Backends without tags may make this a no-op.
+/// - **Service clock.** `service_time` reports the backend service's absolute
+///   clock reading and its resolution. `Ok(None)` means the backend uses the
+///   local clock, so there is nothing to compare. Failure to obtain a service
+///   reading is an error, not `None`.
 /// - **Concurrent access.** Several processes may read and write one root at
 ///   the same time, with these guarantees intact. Concurrent `put`s to one key
 ///   leave one of the written values.
@@ -65,6 +77,9 @@ pub struct StorageObject {
 ///
 /// There is no delete: physical deletion lives outside the store.
 pub trait Storage: Send + Sync {
+    /// Reports the service's clock, or `None` when it is the local clock.
+    fn service_time(&self) -> BoxFuture<'_, Result<Option<ServiceTime>, StorageError>>;
+
     /// Writes bytes atomically and durably, replacing any existing object at the key.
     fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>>;
     /// Reads bytes, returning `NotFound` for a missing object.

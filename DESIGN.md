@@ -136,9 +136,25 @@ the tail is not exposed. A bare timestamp is never a version and is never
 accepted where one is expected. Malformed versions produce `InvalidVersion`.
 
 **Among live versions, the highest version is the latest: last writer wins.** This makes
-reads deterministic with no coordination, at a known cost: a writer whose clock
-runs ahead can win over a later write. Writers are expected to use NTP-synced
-clocks.
+reads deterministic with no coordination. Version order trusts writers' clocks,
+which are assumed synchronized (NTP). Versions written more than a few
+milliseconds apart order correctly, including across machines. Clock skew is an
+accepted limitation: a writer whose clock runs ahead can win over a later write.
+
+Without a cached clock reading, opening a nonempty store consults only its write
+layer. Local storage supplies no measurement, performs no probe I/O and leaves
+the cache empty. The first measurement is cached process-wide. Each subsequent
+nonempty store applies its own policy to it without probing, even a local-only
+store: cached skew can therefore fail local construction under `error`.
+For local times `t0` before the probe and `t1` after it, and a service
+reading in `[s, s + r)`, skew is certain only when `t0 > s + r + 1 s`
+(ahead) or `t1 < s - 1 s` (behind). This accounts for round-trip time and
+limited answer resolution (1 s for S3), avoiding false alarms. The policies are
+`off` (bypass both probing and the cache), `warn` (default, warn once on skew),
+and `error` (fail construction on skew or an unmeasurable clock). Probes time out
+after 2 s; failed probes are not cached, so later construction retries, and
+`warn` logs them only at debug level. The check detects gross
+skew; it never corrects timestamps.
 
 Timestamps come from the wall clock. Writes within the same microsecond have
 independent random tails, so they have distinct versions and order randomly,
@@ -320,7 +336,9 @@ failure samples. Neither coordinates with writers.
 ## 6. Storage backends
 
 The store reaches storage only through the `Storage` trait (`liminal-ds-storage`),
-which has these operations on root-relative keys:
+which has these operations (keys are root-relative):
+- `service_time`: the service's absolute clock reading and resolution, or `None`
+  when the backend uses the local clock;
 - `put`: write, replacing any existing value;
 - `get`: read, with `NotFound` for a missing key;
 - `get_range`: exactly the requested half-open range; an end beyond the object
@@ -506,7 +524,9 @@ Two consequences for callers:
   `Pending` is not EOF, and uncommitted discovery includes active writers.
   Abandoning a stream relies on the caller knowing its writer is gone; there
   is no lease or fencing to make abandonment safe against an active writer.
-- **Clock skew.** Last-writer-wins trusts writers' clocks.
+- **Clock skew.** LDS trusts writers' clocks and offers no ordering across
+  machines beyond synchronized clocks. It detects gross skew; it doesn't correct
+  it.
 - **Space reclamation.** Logical deletion frees nothing. Hard deletion is an
   explicit tool. Staging has separate cleanup, but orphaned `data/` and
   `metadata/` from failed writes are not collected.

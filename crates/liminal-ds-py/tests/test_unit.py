@@ -163,6 +163,14 @@ class TestLdsToDatetime:
             liminal_ds.lds_to_datetime("not-an-lds-timestamp")
 
 
+def test_clock_check_policy(tmp_path):
+    local_root = tmp_path.as_uri()
+    with pytest.raises(ValueError, match="clock_check"):
+        liminal_ds.LiminalDS([local_root], clock_check="bogus")  # type: ignore[arg-type]
+    store = liminal_ds.LiminalDS([local_root], clock_check="error")
+    assert store.layers == [local_root]
+
+
 # ---------------------------------------------------------------------------
 # String-only version arguments (local store; no AWS required)
 # ---------------------------------------------------------------------------
