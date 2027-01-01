@@ -24,6 +24,9 @@ type Records<'a> = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'a>>;
 pub enum Command {
     /// List items in the store. With --json, print one JSON object per line.
     Ls(ListOptions),
+    /// Print or edit labels of an exact store-relative prefix ending in / (no inheritance).
+    /// Uses the default store. Edits are silent; queries print labels or one JSON object.
+    Label(LabelOptions),
     /// Show version history oldest first. With --json, print one JSON object per line.
     History(HistoryOptions),
     /// Show metadata without downloading data.
@@ -47,10 +50,22 @@ pub enum Command {
 }
 
 #[derive(Args)]
+pub struct LabelOptions {
+    /// Exact store-relative prefix ending in /.
+    prefix: String,
+    /// Add one label (repeatable). Can be combined with --remove.
+    #[arg(long, value_name = "LABEL", allow_hyphen_values = true)]
+    add: Vec<String>,
+    /// Remove one label (repeatable). Can be combined with --add.
+    #[arg(long, value_name = "LABEL", allow_hyphen_values = true)]
+    remove: Vec<String>,
+}
+
+#[derive(Args)]
 pub struct ListOptions {
     prefix: Option<String>,
     /// List unpublished streams and their durable lengths.
-    #[arg(long, conflicts_with_all = ["long", "include_deleted", "recursive", "limit"])]
+    #[arg(long, conflicts_with_all = ["long", "include_deleted", "recursive", "limit", "labels"])]
     uncommitted: bool,
     /// Long format (fetch full metadata).
     #[arg(short = 'l')]
@@ -61,7 +76,10 @@ pub struct ListOptions {
     /// List all items recursively.
     #[arg(short = 'R', long)]
     recursive: bool,
-    /// Max items to show.
+    /// Show all exact-prefix labels; with -R, include labeled prefixes among items.
+    #[arg(long)]
+    labels: bool,
+    /// Max items to show (including labeled prefixes with --labels -R).
     #[arg(long, allow_hyphen_values = true)]
     limit: Option<i64>,
 }
@@ -202,7 +220,30 @@ fn uri(store: &LiminalDS, index: usize, name: &str, version: &LdsVersion) -> Res
 fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
     let prefix = options.prefix.as_deref();
     let deleted = options.include_deleted;
-    if options.recursive {
+    let labels = options.labels;
+    if options.recursive && labels {
+        if options.long {
+            Box::pin(store.list_with_labels_and_metadata(prefix, deleted).map(move |entry| {
+                Ok(match entry? {
+                    PrefixEntry::Directory { name, labels } => output::prefix(&name, Some(&labels)),
+                    PrefixEntry::Leaf((meta, index)) => {
+                        let absolute = uri(store, index, &meta.name, &meta.version)?;
+                        output::leaf(output::metadata(&meta, Some(absolute)))
+                    }
+                })
+            }))
+        } else {
+            Box::pin(store.list_with_labels(prefix, deleted).map(move |entry| {
+                Ok(match entry? {
+                    PrefixEntry::Directory { name, labels } => output::prefix(&name, Some(&labels)),
+                    PrefixEntry::Leaf((entry, index)) => {
+                        let absolute = uri(store, index, &entry.name, &entry.version)?;
+                        output::leaf(output::list_entry(&entry, Some(absolute)))
+                    }
+                })
+            }))
+        }
+    } else if options.recursive {
         if options.long {
             Box::pin(store.list_with_metadata(prefix, deleted).map(move |entry| {
                 let (meta, index) = entry?;
@@ -220,9 +261,11 @@ fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
         Box::pin(
             store
                 .list_prefixes_with_metadata(prefix, deleted)
-                .map(|entry| {
+                .map(move |entry| {
                     Ok(match entry? {
-                        PrefixEntry::Directory { name, .. } => output::prefix(&name),
+                        PrefixEntry::Directory { name, labels: prefix_labels } => {
+                            output::prefix(&name, labels.then_some(prefix_labels.as_slice()))
+                        },
                         PrefixEntry::Leaf(meta) => output::metadata_leaf(&meta),
                     })
                 }),
@@ -230,7 +273,9 @@ fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
     } else {
         Box::pin(store.list_prefixes(prefix, deleted).map(move |entry| {
             Ok(match entry? {
-                PrefixEntry::Directory { name, .. } => output::prefix(&name),
+                PrefixEntry::Directory { name, labels: prefix_labels } => {
+                    output::prefix(&name, labels.then_some(prefix_labels.as_slice()))
+                },
                 PrefixEntry::Leaf((entry, index)) => {
                     let absolute = uri(store, index, &entry.name, &entry.version)?;
                     output::leaf(output::list_entry(&entry, Some(absolute)))
@@ -578,6 +623,17 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
                 None => choice.default().await?,
             };
             ls(store, &options, json).await?;
+        }
+        Command::Label(options) => {
+            let store = choice.default().await?;
+            if options.add.is_empty() && options.remove.is_empty() {
+                let labels = store.get_prefix_labels(&options.prefix).await?;
+                output::prefix_labels(&options.prefix, &labels, json)?;
+            } else {
+                let add: Vec<_> = options.add.iter().map(String::as_str).collect();
+                let remove: Vec<_> = options.remove.iter().map(String::as_str).collect();
+                store.set_prefix_labels(&options.prefix, &add, &remove).await?;
+            }
         }
         Command::History(options) => {
             let store = choice.for_name(&options.name).await?;

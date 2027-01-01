@@ -37,6 +37,7 @@ fn rejects_invalid_command_arguments() {
         vec!["rm", "item", "--all-versions", "--hard"],
         vec!["rm", "item", "-R", "--dry-run"],
         vec!["ls", "--uncommitted", "-R"],
+        vec!["ls", "--uncommitted", "--labels"],
     ];
     for args in rejected {
         let result = Command::new(env!("CARGO_BIN_EXE_lds"))
@@ -226,6 +227,105 @@ async fn local_stream_commands() -> Result<(), Box<dyn std::error::Error>> {
         assert!(listing.stdout.is_empty());
         assert!(listing.stderr.is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_prefix_label_commands() -> Result<(), Box<dyn std::error::Error>> {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let files = TempDir(
+        std::env::temp_dir().join(format!("lds-label-cli-{}-{unique}", std::process::id())),
+    );
+    std::fs::create_dir(&files.0)?;
+    let root = format!("file://{}", files.0.canonicalize()?.display());
+    let store = LiminalDS::new(vec![root.clone()]).await?;
+    for name in [
+        "sensors/alpha",
+        "sensors/temperature/reading",
+        "sensors/unlabeled/reading",
+        "sensors/zeta",
+    ] {
+        store.put_json(name, &json!({"value": 7}), JsonCompression::None, json!({})).await?;
+    }
+    let run = |args: &[&str]| -> String {
+        let result = Command::new(env!("CARGO_BIN_EXE_lds"))
+            .args(["--store", root.as_str()])
+            .args(args)
+            .output()
+            .expect("run the built lds binary");
+        assert!(
+            result.status.success(),
+            "lds {args:?} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty(), "lds {args:?}: unexpected stderr: {result:?}");
+        String::from_utf8(result.stdout).expect("text output is UTF-8")
+    };
+    let prefix = "sensors/temperature/";
+    assert_eq!(run(&["label", prefix, "--add", "-draft", "--add", "keep"]), "");
+    assert_eq!(run(&[
+        "--json", "label", prefix, "--add", "approved", "--remove", "-draft",
+    ]), "");
+    assert_eq!(run(&["label", prefix]), "approved\nkeep\n");
+    assert_eq!(
+        serde_json::from_str::<Value>(&run(&["--json", "label", prefix]))?,
+        json!({"name": prefix, "labels": ["approved", "keep"]})
+    );
+
+    assert_eq!(
+        run(&["ls", "sensors/", "--labels"]),
+        "sensors/alpha\nsensors/temperature/ [approved, keep]\nsensors/unlabeled/\nsensors/zeta\n"
+    );
+    let directories = json_lines(&run(&["ls", "sensors/", "--labels", "--json"]))?
+        .into_iter()
+        .filter(|entry| entry["type"] == "prefix")
+        .collect::<Vec<_>>();
+    assert_eq!(directories, vec![
+        json!({"name": prefix, "type": "prefix", "labels": ["approved", "keep"]}),
+        json!({"name": "sensors/unlabeled/", "type": "prefix", "labels": []}),
+    ]);
+
+    for long in [false, true] {
+        let mut args = vec!["ls", "sensors/", "-R", "--json"];
+        if long {
+            args.push("-l");
+        }
+        let expected_items = json_lines(&run(&args))?;
+        args.push("--labels");
+        let records = json_lines(&run(&args))?;
+        let prefixes = records.iter().filter(|entry| entry["type"] == "prefix")
+            .cloned().collect::<Vec<_>>();
+        assert_eq!(prefixes, vec![
+            json!({"name": prefix, "type": "prefix", "labels": ["approved", "keep"]}),
+        ]);
+        let items = records.into_iter().filter(|entry| entry["type"] == "leaf")
+            .map(|mut entry| {
+                entry.as_object_mut().expect("item record").remove("type");
+                entry
+            }).collect::<Vec<_>>();
+        assert_eq!(items, expected_items, "recursive listing with long={long}");
+    }
+
+    let recursive = run(&["ls", "sensors/", "-R", "--labels"]);
+    let names = recursive.lines().skip(1)
+        .map(|line| line.split_whitespace().next().expect("listing name"))
+        .collect::<Vec<_>>();
+    assert_eq!(names, [
+        "sensors/alpha",
+        prefix,
+        "sensors/temperature/reading",
+        "sensors/unlabeled/reading",
+        "sensors/zeta",
+    ]);
+    assert!(recursive.lines().any(|line| line == "sensors/temperature/ [approved, keep]"));
+    let limited = json_lines(&run(&[
+        "ls", "sensors/", "-R", "--labels", "--limit", "2", "--json",
+    ]))?;
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[0]["name"], "sensors/alpha");
+    assert_eq!(limited[1], json!({
+        "name": prefix, "type": "prefix", "labels": ["approved", "keep"],
+    }));
     Ok(())
 }
 

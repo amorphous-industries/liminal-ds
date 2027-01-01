@@ -69,8 +69,38 @@ pub fn list_entry(entry: &ListEntry, uri: Option<String>) -> Value {
     result
 }
 
-pub fn prefix(name: &str) -> Value {
-    json!({"name": name, "type": "prefix"})
+pub fn prefix(name: &str, labels: Option<&[String]>) -> Value {
+    let mut record = json!({"name": name, "type": "prefix"});
+    if let Some(labels) = labels {
+        record["labels"] = json!(labels);
+    }
+    record
+}
+
+pub fn prefix_labels(name: &str, labels: &[String], json: bool) -> io::Result<()> {
+    if json {
+        emit_json(&json!({"name": name, "labels": labels}))
+    } else {
+        for label in labels {
+            line(label)?;
+        }
+        Ok(())
+    }
+}
+
+fn listing_name(entry: &Value) -> String {
+    let name = entry["name"].as_str().unwrap_or_default();
+    if entry["type"] == "prefix" {
+        if let Some(labels) = entry["labels"].as_array().filter(|labels| !labels.is_empty()) {
+            let labels = labels
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{name} [{labels}]");
+        }
+    }
+    name.to_owned()
 }
 
 pub fn leaf(mut record: Value) -> Value {
@@ -758,11 +788,11 @@ impl Listing {
     pub fn add(&mut self, entry: Value) -> io::Result<()> {
         match &mut self.mode {
             ListingMode::Json => line(&json_text(&entry, false, 0))?,
-            ListingMode::Names => line(entry["name"].as_str().unwrap_or_default())?,
+            ListingMode::Names => line(&listing_name(&entry))?,
             ListingMode::Table(table) => {
                 if entry["type"] == "prefix" {
                     table.flush()?;
-                    line(entry["name"].as_str().unwrap_or_default())?;
+                    line(&listing_name(&entry))?;
                 } else {
                     table.add(&entry)?;
                 }

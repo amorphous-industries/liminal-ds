@@ -1,7 +1,7 @@
 # CLI
 
 The Rust `lds` binary supports `ls`, `history`, `info`, `cat`, `layers`,
-`lineage`, `get`, `put`, `rm`, `purge-staging` and `abandon`. Install it with
+`lineage`, `get`, `put`, `label`, `rm`, `purge-staging` and `abandon`. Install it with
 `cargo install --path crates/liminal-ds-cli`. Add `--no-default-features` to
 build `lds` without S3 or the AWS SDK. See the
 [root instructions](../../AGENTS.md) for repository-wide workflow.
@@ -56,8 +56,22 @@ Text mode prints one line per outcome, with failures and skips on stderr;
 stderr: removed, planned, skipped, failed, keys deleted and keys failed.
 Per-version failures keep the existing exit status; terminal errors propagate.
 
+`lds label PREFIX [--add LABEL]... [--remove LABEL]...` uses the default store.
+Each repeatable flag takes one label; mutations print nothing, including with
+`--json`. Without flags, it prints one label per line (nothing if empty), or
+one JSON object `{"name": PREFIX, "labels": [...]}` with `--json`. Labels apply
+only to the exact store-relative, non-root, `/`-terminated prefix; they do not
+inherit to descendants.
+
+`lds ls --labels` shows directory labels in short, long (`-l`) and recursive
+(`-R`) listings, and works with `-a`, `--limit` and `--json`. Text appends
+` [approved, draft]` to labeled directories; unlabeled directories stay plain.
+JSON directory records include `labels`, empty when unlabeled. Recursive
+listings include labeled prefixes among items in store order; those prefixes
+count toward `--limit`.
+
 `lds ls --uncommitted [PREFIX]` lists unpublished streams as a stream. It cannot
-be combined with `-l`, `-a`, `-R` or `--limit` (exit code 2).
+be combined with `-l`, `-a`, `-R`, `--limit` or `--labels` (exit code 2).
 
 `lds cat URI` prints an uncommitted stream's durable bytes when URI is absolute
 and versioned and `--version` is absent.
