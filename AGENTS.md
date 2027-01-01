@@ -74,8 +74,6 @@ Directory instructions give test paths and package-specific commands. Install th
 
 ## Development workflow
 
-**Prefer small diffs.** Keep each PR focused and reviewable. Split larger features into sequential PRs (core, bindings, then callers/docs as appropriate). Consider splitting changes over roughly 300 lines across unrelated concerns.
-
 1. Create a feature branch from `main`:
    ```bash
    git checkout main && git pull

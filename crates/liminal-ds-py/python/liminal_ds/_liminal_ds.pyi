@@ -70,7 +70,7 @@ class PrefixEntryDict(TypedDict):
 
     Directory entries have ``type="directory"`` and ``name`` only.
     Leaf entries have ``type="leaf"`` plus all :class:`ListEntryDict` fields
-    (or full metadata fields when ``fetch_metadata=True``).
+    (or full metadata fields, without ``uri``, when ``fetch_metadata=True``).
     """
 
     type: str
@@ -78,6 +78,11 @@ class PrefixEntryDict(TypedDict):
     version: NotRequired[str]
     is_deleted: NotRequired[bool]
     uri: NotRequired[str]
+    metadata_version: NotRequired[int]
+    size: NotRequired[int]
+    content_type: NotRequired[dict[str, str]]
+    written_at: NotRequired[datetime.datetime]
+    user_metadata: NotRequired[UserMetadata]
 
 # ---------------------------------------------------------------------------
 # LdsUri

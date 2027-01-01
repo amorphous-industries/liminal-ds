@@ -93,6 +93,11 @@ version and its marker next to each other and decides between them without a
 second lookup. Within one layer, a marker wins over a live entry for the same
 name and version.
 
+Hierarchical listings show a directory while any key lies beneath it. One whose
+contents are all logically deleted therefore stays visible, because its index
+keys and markers remain. It is not filtered out: finding whether a directory has
+a live item would take extra requests per directory.
+
 **Deletion targets versions, never names.** A deletion names one version, by
 name and version, and hides exactly that version. LDS has no
 operation that deletes "an item" or "the latest version". Deleting every
