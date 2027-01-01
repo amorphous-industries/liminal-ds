@@ -962,6 +962,63 @@ impl PyLiminalDS {
         })
     }
 
+    /// Read raw stored bytes as bounded chunks, optionally over a half-open range.
+    /// Bytes are never decoded or decompressed; end is clipped to the payload size.
+    #[pyo3(signature = (name, version=None, range=None))]
+    fn stream<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        version: Option<&Bound<'py, PyAny>>,
+        range: Option<&Bound<'py, PyTuple>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let version = version.map(py_any_to_lds_version).transpose()?;
+        let range = range.map(|value| {
+            value.extract::<(u64, u64)>()
+                .map(|(start, end)| start..end)
+                .map_err(|_| PyValueError::new_err("range must be a pair of non-negative integers fitting in u64"))
+        }).transpose()?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // Resolve inside the task because the chunk stream borrows the store.
+            // Send metadata separately so resolution errors surface from the await.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
+            let reader = inner.clone();
+            let handle = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+                let (meta, layer, mut chunks) = match reader.stream(&name, version.as_ref(), range).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = meta_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if meta_tx.send(Ok((meta, layer))).is_err() {
+                    return;
+                }
+                while let Ok(permit) = tx.reserve().await {
+                    let Some(chunk) = chunks.next().await else { break; };
+                    let item = chunk.map_err(map_err).map(|bytes| {
+                        Python::attach(|py| PyBytes::new(py, &bytes).into_any().unbind())
+                    });
+                    permit.send(item);
+                }
+            });
+            let iter = PyListIter {
+                rx: Arc::new(tokio::sync::Mutex::new(rx)),
+                _handle: handle,
+            };
+            let (meta, layer_idx) = meta_rx.await
+                .map_err(|_| PyRuntimeError::new_err("stream task ended before resolving metadata"))?
+                .map_err(map_err)?;
+            let layer = get_layer(&inner, layer_idx)?;
+            Python::attach(|py| -> PyResult<_> {
+                Ok((metadata_to_dict(py, meta, layer)?, Py::new(py, iter)?))
+            })
+        })
+    }
+
     /// Fetch metadata for multiple items concurrently without downloading data blobs.
     ///
     /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI

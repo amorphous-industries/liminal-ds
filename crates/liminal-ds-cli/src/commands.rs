@@ -1,7 +1,7 @@
 //! Command options, validation, and store operations. Rendering belongs to output.
 use std::collections::VecDeque;
 use std::error::Error;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -97,8 +97,8 @@ pub struct CatOptions {
     /// LDS version.
     #[arg(long)]
     version: Option<String>,
-    /// Raw byte range START..END; requires an absolute, versioned URI.
-    #[arg(long, value_parser = parse_range, conflicts_with = "version")]
+    /// Raw stored byte range START..END.
+    #[arg(long, value_parser = parse_range)]
     range: Option<std::ops::Range<u64>>,
 }
 
@@ -137,6 +137,9 @@ pub struct GetOptions {
     /// Output file path.
     #[arg(short, long)]
     output: PathBuf,
+    /// Raw stored byte range START..END.
+    #[arg(long, value_parser = parse_range)]
+    range: Option<std::ops::Range<u64>>,
 }
 
 #[derive(Args)]
@@ -319,9 +322,6 @@ async fn get(store: &LiminalDS, options: GetOptions, json: bool) -> Result<()> {
         .as_deref()
         .map(str::parse::<LdsVersion>)
         .transpose()?;
-    let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
-    let absolute = uri(store, index, &meta.name, &meta.version)?;
-    let record = output::metadata(&meta, Some(absolute));
     let path: PathBuf = options
         .output
         .components()
@@ -332,13 +332,33 @@ async fn get(store: &LiminalDS, options: GetOptions, json: bool) -> Result<()> {
     } else {
         path.as_path()
     };
-    if let ContentType::Json { compression } = meta.content_type {
-        let decoded = liminal_ds::json_codec::decompress(bytes, compression)?;
-        let data = serde_json::from_slice(&decoded)?;
-        std::fs::write(path, output::json_document(data))?;
+    let (meta, index) = if let Some(range) = options.range {
+        let (meta, index, mut chunks) = store
+            .stream(&options.name, version.as_ref(), Some(range))
+            .await?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        while let Some(chunk) = chunks.next().await {
+            file.write_all(&chunk?)?;
+        }
+        file.persist(path)?;
+        (meta, index)
     } else {
-        std::fs::write(path, bytes)?;
-    }
+        let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
+        if let ContentType::Json { compression } = meta.content_type {
+            let decoded = liminal_ds::json_codec::decompress(bytes, compression)?;
+            let data = serde_json::from_slice(&decoded)?;
+            std::fs::write(path, output::json_document(data))?;
+        } else {
+            std::fs::write(path, bytes)?;
+        }
+        (meta, index)
+    };
+    let absolute = uri(store, index, &meta.name, &meta.version)?;
+    let record = output::metadata(&meta, Some(absolute));
     output::get(&path.to_string_lossy(), &record, json)?;
     Ok(())
 }
@@ -581,22 +601,12 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
         Command::Cat(options) => {
             let absolute_versioned = LdsUri::parse(&options.name)
                 .is_ok_and(|uri| uri.is_absolute() && uri.is_versioned());
-            if options.range.is_some() && !absolute_versioned {
-                output::error("--range requires an absolute, versioned URI and no --version.")?;
-                return Ok(ExitCode::from(2));
-            }
             let store = choice.for_name(&options.name).await?;
-            let range = if let Some(range) = options.range {
-                Some(range)
-            } else if absolute_versioned && options.version.is_none()
+            if absolute_versioned && options.version.is_none()
                 && store.stream_status(&options.name).await? == StreamStatus::Uncommitted
             {
-                Some(0..u64::MAX)
-            } else {
-                None
-            };
-            if let Some(range) = range {
-                let mut chunks = store.read_range(&options.name, range);
+                let mut chunks = store
+                    .read_range(&options.name, options.range.unwrap_or(0..u64::MAX));
                 while let Some(chunk) = chunks.next().await {
                     output::raw_chunk(&chunk?)?;
                 }
@@ -607,6 +617,15 @@ pub async fn run(command: Command, choice: &mut StoreChoice, json: bool) -> Resu
                 .as_deref()
                 .map(str::parse::<LdsVersion>)
                 .transpose()?;
+            if let Some(range) = options.range {
+                let (_, _, mut chunks) = store
+                    .stream(&options.name, version.as_ref(), Some(range))
+                    .await?;
+                while let Some(chunk) = chunks.next().await {
+                    output::raw_chunk(&chunk?)?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let (bytes, meta, index) = store.get(&options.name, version.as_ref()).await?;
             let absolute = uri(store, index, &meta.name, &meta.version)?;
             let record = output::metadata(&meta, Some(absolute));

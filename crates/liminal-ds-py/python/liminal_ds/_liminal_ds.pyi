@@ -299,6 +299,22 @@ class LiminalDS:
         """
         ...
 
+    async def stream(
+        self,
+        name: str,
+        version: str | None = None,
+        range: tuple[int, int] | None = None,
+    ) -> tuple[MetadataDict, AsyncIterator[bytes]]:
+        """Return metadata and an async iterator of raw stored bytes.
+
+        Chunks are at most 8 MiB, never decoded or decompressed. The optional
+        half-open ``(start, end)`` range uses non-negative byte offsets;
+        ``end`` is clipped to the payload size. Resolution errors raise from
+        the await (``KeyError`` for a missing or deleted version); chunk errors
+        raise from the iterator.
+        """
+        ...
+
     async def get_feather(
         self,
         name: str,

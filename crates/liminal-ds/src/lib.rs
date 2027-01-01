@@ -1,3 +1,5 @@
+pub(crate) const COMMITTED_READ_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
 pub mod feather;
 pub mod error;
 pub mod json_codec;

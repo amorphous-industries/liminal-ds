@@ -594,12 +594,55 @@ impl LiminalDS {
                 }
             }
             let size = self.stream_committed_size(index, &name, &version).await?;
-            let end = range.end.min(size);
-            if offset < end {
-                yield storage.get_range(&data_key(&version), offset..end)
-                    .await.map_err(storage_error)?;
+            let mut chunks = self.committed_range(index, &name, &version, size, offset..range.end);
+            while let Some(chunk) = chunks.try_next().await? {
+                yield chunk;
             }
         })
+    }
+
+    /// Reads a pinned committed payload lazily, clipping requests to its stored size.
+    fn committed_range(
+        &self,
+        layer_idx: usize,
+        name: &str,
+        version: &LdsVersion,
+        size: u64,
+        range: Range<u64>,
+    ) -> futures_util::stream::BoxStream<'_, Result<Bytes, LiminalDsError>> {
+        let key = data_key(version);
+        let name = name.to_string();
+        Box::pin(try_stream! {
+            let mut offset = range.start;
+            let end = range.end.min(size);
+            while offset < end {
+                let chunk_end = offset.saturating_add(crate::COMMITTED_READ_CHUNK_SIZE).min(end);
+                let chunk = self.storages[layer_idx].get_range(&key, offset..chunk_end)
+                    .await.map_err(|error| match error {
+                        StorageError::NotFound => LiminalDsError::ItemNotFound { name: name.clone() },
+                        other => storage_error(other),
+                    })?;
+                offset = chunk_end;
+                yield chunk;
+            }
+        })
+    }
+
+    /// Streams stored bytes of a live item without decoding or decompression.
+    /// Resolves and pins the version before returning; chunks do not recheck liveness.
+    /// Ranges are half-open and clipped to the stored size. Empty ranges fetch no data.
+    pub async fn stream(
+        &self,
+        name: &str,
+        version: Option<&LdsVersion>,
+        range: Option<Range<u64>>,
+    ) -> Result<(SystemMetadata, usize, futures_util::stream::BoxStream<'_, Result<Bytes, LiminalDsError>>), LiminalDsError> {
+        let (metadata, layer_idx) = self.get_metadata(name, version).await?;
+        let chunks = self.committed_range(
+            layer_idx, &metadata.name, &metadata.version, metadata.size,
+            range.unwrap_or(0..metadata.size),
+        );
+        Ok((metadata, layer_idx, chunks))
     }
 
     /// Fetches an object using a layer-relative key and returns its body bytes.

@@ -667,3 +667,33 @@ async fn local_stream_discovery_deduplicates_copied_layers() {
         assert!(matches!(follower.next().await.unwrap(), FollowEvent::Deleted));
     }
 }
+
+#[tokio::test]
+async fn committed_stream_range_reads_bounded_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (mut writer, _reader) = store
+        .create_stream("chunked-range", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let uri = writer.uri().to_string();
+    let chunk_size = 8 * 1024 * 1024;
+    let payload = (0..chunk_size + 17)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    writer.append(&payload);
+    writer.commit().await.unwrap();
+
+    let mut chunks = store.read_range(&uri, 0..u64::MAX);
+    let mut offset = 0;
+    let mut count = 0;
+    while let Some(chunk) = chunks.try_next().await.unwrap() {
+        assert!(!chunk.is_empty());
+        assert!(chunk.len() <= chunk_size);
+        assert_eq!(chunk.as_ref(), &payload[offset..offset + chunk.len()]);
+        offset += chunk.len();
+        count += 1;
+    }
+    assert_eq!(offset, payload.len());
+    assert!(count >= 2);
+}

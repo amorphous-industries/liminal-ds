@@ -579,3 +579,70 @@ async fn versions_locate_payloads_and_preserve_rapid_writes() {
         assert_eq!(store.get("item", Some(&version)).await.unwrap().0.as_ref(), payload);
     }
 }
+
+#[tokio::test]
+async fn stored_item_streams_raw_chunks_and_versioned_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let first_payload = Bytes::from_static(b"first version");
+    let first = store
+        .put("streamed", first_payload.clone(), binary_type(), json!({}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let chunk_size = 8 * 1024 * 1024;
+    let payload = Bytes::from(
+        (0..2 * chunk_size + 5).map(|index| (index % 251) as u8).collect::<Vec<_>>(),
+    );
+    let second = store
+        .put("streamed", payload.clone(), binary_type(), json!({}))
+        .await
+        .unwrap();
+    assert!(second.version > first.version);
+
+    let (metadata, layer, mut chunks) = store.stream("streamed", None, None).await.unwrap();
+    assert_eq!(metadata.version, second.version);
+    assert_eq!(metadata.size, payload.len() as u64);
+    assert_eq!(layer, 0);
+    let mut offset = 0;
+    for length in [chunk_size, chunk_size, 5] {
+        let chunk = chunks.try_next().await.unwrap().unwrap();
+        assert_eq!(chunk.len(), length);
+        assert_eq!(chunk.as_ref(), &payload[offset..offset + length]);
+        offset += length;
+    }
+    assert_eq!(offset, payload.len());
+    assert!(chunks.try_next().await.unwrap().is_none());
+
+    let size = payload.len() as u64;
+    for range in [3..10, size - 3..size + 10, size..size + 10, 5..5] {
+        let (_, _, mut chunks) = store
+            .stream("streamed", Some(&second.version), Some(range.clone()))
+            .await
+            .unwrap();
+        let mut offset = range.start as usize;
+        while let Some(chunk) = chunks.try_next().await.unwrap() {
+            assert!(!chunk.is_empty());
+            assert_eq!(chunk.as_ref(), &payload[offset..offset + chunk.len()]);
+            offset += chunk.len();
+        }
+        assert_eq!(offset, range.end.min(size) as usize, "range {range:?}");
+    }
+
+    let (_, _, mut chunks) = store
+        .stream("streamed", Some(&first.version), Some(0..4))
+        .await
+        .unwrap();
+    let mut offset = 0;
+    while let Some(chunk) = chunks.try_next().await.unwrap() {
+        assert_eq!(chunk.as_ref(), &first_payload[offset..offset + chunk.len()]);
+        offset += chunk.len();
+    }
+    assert_eq!(offset, 4);
+
+    store.delete("streamed", &second.version).await.unwrap();
+    assert!(matches!(
+        store.stream("streamed", Some(&second.version), None).await,
+        Err(LiminalDsError::ItemNotFound { .. })
+    ));
+}

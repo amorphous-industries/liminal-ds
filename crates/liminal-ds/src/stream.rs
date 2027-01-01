@@ -229,7 +229,7 @@ impl StreamCursor {
 
     async fn committed_next(&mut self, metadata: SystemMetadata) -> Result<FollowEvent, LiminalDsError> {
         if self.offset < metadata.size {
-            let end = self.offset.saturating_add(8 * 1024 * 1024).min(metadata.size);
+            let end = self.offset.saturating_add(crate::COMMITTED_READ_CHUNK_SIZE).min(metadata.size);
             let bytes = self.storage.get_range(&data_key(&self.version), self.offset..end)
                 .await.map_err(storage_error)?;
             self.offset = end;

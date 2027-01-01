@@ -63,6 +63,15 @@ Physical deletion belongs to the hard-delete crate.
   and returns `Result<StreamFollower>` starting at byte offset `from`.
 - `get`: raw bytes, metadata and serving layer index; `get_metadata`: metadata
   and layer index without fetching the payload. Both accept an optional version.
+- `stream(name, version, range)`: Rust-only async read returning metadata, serving
+  layer index and a stream of stored bytes, without decoding or decompression.
+  Calls `get_metadata` to resolve and pin a live version before returning the
+  stream; uncommitted append streams are `ItemNotFound`. An optional half-open
+  range is clipped to metadata size; `None` reads the whole payload. Empty clipped
+  ranges make no data requests. Each poll requests at most one chunk, and a
+  missing data object yields `ItemNotFound`; chunks do not recheck liveness.
+  A private committed-read helper is shared with `read_range`. The crate-private
+  committed-read chunk-size constant is 8 MiB and also governs the follower.
 - `put_json` / `get_json`: serialize/compress and deserialize/decompress
   `serde_json::Value`, with explicit `JsonCompression` on writes.
 - `put_feather` / `get_feather`: encode and decode `RecordBatch`, with explicit
@@ -153,9 +162,10 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   operations do not merge layers. Each nonempty read first makes one narrow
   index LIST; a deletion marker returns `ItemNotFound`.
 - Committed length costs that LIST plus one metadata GET. A committed range
-  adds one ranged data GET if it overlaps the payload. Uncommitted length adds
-  one head GET and one segment LIST when the hint is correct, seeking directly
-  to the hinted segment, regardless of earlier stream length. A zero or
+  adds one ranged data GET per chunk of at most 8 MiB if it overlaps the payload.
+  Uncommitted length adds one head GET and one segment LIST when the hint is
+  correct, seeking directly to the hinted segment, regardless of earlier stream
+  length. A zero or
   ahead-of-segments hint lists from the start; an ahead hint needs a second LIST.
   Listings paginate if necessary. Staged length checks validate the decoded
   head's name and full version, returning `ItemNotFound` on mismatch. A missing
@@ -172,8 +182,9 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   scan from the beginning is needed. If staged EOF or `StagingMissing` leaves
   the range unfinished, one exact-version index recheck detects publication or
   deletion. Publication adds a metadata GET and, for a nonempty remaining span,
-  one ranged data GET from the next unread byte. Otherwise the original EOF or
-  staging error is retained. There is no polling or replay.
+  one ranged data GET per chunk of at most 8 MiB from the next unread byte.
+  Otherwise the original EOF or staging error is retained. There is no polling
+  or replay.
 - `StagingMissing { uri }` means staging segments are missing or not contiguous
   (also returned when a start event exists without its head). Length checks
   contiguity over the listed suffix; range reads check it over the requested
