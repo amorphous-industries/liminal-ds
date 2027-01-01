@@ -755,6 +755,15 @@ async fn prefix_labels_merge_across_local_layers_and_listing_shapes() {
         assert!(metadata.try_next().await.unwrap().is_none());
         assert!(leaves.try_next().await.unwrap().is_none());
     }
+
+    let mut entries = store.list_with_labels(Some("sensors/temperature."), false);
+    match entries.try_next().await.unwrap().unwrap() {
+        PrefixEntry::Directory { name, labels } => {
+            assert_eq!(name, "sensors/temperature.json/");
+            assert_eq!(labels, ["json"]);
+        }
+        actual => panic!("unexpected flat entry: {actual:?}"),
+    }
 }
 
 #[tokio::test]

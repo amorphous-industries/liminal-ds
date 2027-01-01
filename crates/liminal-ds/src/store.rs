@@ -1049,9 +1049,9 @@ impl LiminalDS {
         prefix: Option<&str>,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(ListEntry, usize)>, LiminalDsError>> + Send + '_>> {
-        let prefix = prefix.map_or_else(|| "objects/".to_string(), |p| format!("objects/{p}"));
+        let requested = prefix.unwrap_or_default().to_owned();
         Box::pin(try_stream! {
-            let mut entries = self.label_entries(prefix, include_deleted);
+            let mut entries = self.label_entries(format!("objects/{requested}"), include_deleted);
             let mut waiting: Option<(String, Vec<String>)> = None;
             while let Some((entry, layer)) = entries.try_next().await? {
                 let same_group = matches!(&entry, LabelMergeEntry::Label { prefix, .. }
@@ -1063,6 +1063,7 @@ impl LiminalDS {
                 }
                 match entry {
                     LabelMergeEntry::Label { prefix, label, present, .. } => {
+                        if !prefix.starts_with(requested.as_str()) { continue; }
                         let (_, labels) = waiting.get_or_insert_with(|| (prefix, Vec::new()));
                         if present { labels.push(label); }
                     }

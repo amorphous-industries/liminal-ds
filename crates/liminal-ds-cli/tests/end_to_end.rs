@@ -306,6 +306,11 @@ async fn local_prefix_label_commands() -> Result<(), Box<dyn std::error::Error>>
         assert_eq!(items, expected_items, "recursive listing with long={long}");
     }
 
+    assert_eq!(
+        run(&["ls", "sensors/temp", "-R", "--labels"]),
+        format!("sensors/temperature/ [approved, keep]\n{}", run(&["ls", "sensors/temp", "-R"]))
+    );
+
     let recursive = run(&["ls", "sensors/", "-R", "--labels"]);
     let names = recursive.lines().skip(1)
         .map(|line| line.split_whitespace().next().expect("listing name"))

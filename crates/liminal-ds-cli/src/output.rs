@@ -766,13 +766,10 @@ impl<W: Write> StreamingTable<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.flushed {
+        if self.flushed || self.buffer.is_empty() {
             return Ok(());
         }
         self.flushed = true;
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
         writeln!(
             self.out,
             "{}",
