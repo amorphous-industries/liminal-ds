@@ -27,7 +27,8 @@ backend-neutral.
   - `adjacency_dedup` holds only the current `(name, version)` group.
   - A latest-version lookup consumes the merged stream and keeps only the last live winner. Deleted versions never count as latest.
   - Build new listing operations from these and keep them streaming.
-  - `list_prefixes` yields leaves and directory prefixes merged in byte order, without accumulating directories.
+  - `list_prefixes` yields leaves and directory prefixes merged in byte order, without accumulating directories. Directory entries carry byte-ordered labels. Waiting labels use a nested stack bounded by name length, never buffered listing entries.
+  - Label states merge by full key before removed winners are discarded. Flat label listings hold only one prefix's labels at a time.
   - `batch_delete` expands `prefixes` and `all_versions` as it streams, in bounded batches, and its result doesn't grow with the listing.
 - `src/layer.rs`: `Layer::parse` validates and canonicalizes roots into a private
   root string and a typed `Location` (`S3 { bucket, prefix }` or `Local { path }`).
@@ -35,7 +36,7 @@ backend-neutral.
   prefix segments, and `file:///absolute/path` with no empty, `.` or `..` path
   segments. One optional trailing slash is removed; paths are literal, without
   percent-decoding. `root()` and `location()` expose the parsed result.
-- `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. Put new key formats here.
+- `src/object_key.rs`: key-format helpers (`object_key`, `deletion_key`, `data_key`, `metadata_key`, `objects_prefix`), name validation, key parsing and listing entry types. It owns prefix label keys, label/prefix validation and the removed-label body. Names reserve both `.LDS` and `.LABEL`. Put new key formats here.
 - `src/timestamp.rs`: `LdsTimestamp` parsing, formatting, datetime conversion and serialization of the timestamp part of a version.
 - `LdsVersion` is the 59-character timestamp-plus-random-UUIDv4-tail version. Its public `timestamp()` exposes the timestamp; the tail is not exposed. Bare timestamps are not versions; malformed versions produce `InvalidVersion`.
 - `src/uri.rs`: `LdsUri` parsing, construction, resolution and operation-specific target validation.
@@ -92,7 +93,25 @@ Physical deletion belongs to the hard-delete crate.
   with layer indices, covering all matching versions, not only the latest.
 - `list_prefixes` / `list_prefixes_with_metadata`: hierarchical streams of
   `PrefixEntry` directories and leaves. Lightweight leaves carry layer indices;
-  full-metadata leaves carry only `SystemMetadata`.
+  full-metadata leaves carry only `SystemMetadata`. Directories are
+  `PrefixEntry::Directory { name, labels }`, with labels in byte order, empty
+  when unlabeled. Label keys, including removed ones, can keep ancestor
+  directories visible without items; do not filter them out.
+- `list_with_labels` / `list_with_labels_and_metadata`: flat streams with the
+  same leaves and leaf order as `list`, plus directories for prefixes with
+  present labels, including empty and nested prefixes. Leaves retain layer
+  indices; metadata fetching is ordered and bounded.
+- `get_prefix_labels`: reads only an exact prefix's label keys on every layer,
+  returning merged present labels in byte order, without truncation.
+- `set_prefix_labels`: validates a plain store-relative non-root prefix ending
+  in `/` and every label before I/O; labels are 1–40 characters from `a-z`,
+  `0-9`, `-` and `_`. Reject overlapping add/remove sets. Empty requests do no
+  I/O. Adding checks a resulting limit of 16 labels before writing; removal-only
+  calls do not. All adds finish before removals start, and failed adds prevent
+  removals. Always write requested states to the top layer. The limit is checked,
+  not locked. Label keys are replaceable, unlike version index/deletion keys;
+  zero size means present, any other size removed. Neither logical nor physical
+  version deletion changes them.
 - `get_history` / `get_history_with_metadata`: fallible stream construction for
   one item's full history, oldest first, with lightweight entries / metadata
   and layer indices. Listing/history methods take `include_deleted`.

@@ -204,7 +204,7 @@ fn prefix_entry_to_dict(
     inner: &LiminalDS,
 ) -> PyResult<Py<PyAny>> {
     match entry {
-        PrefixEntry::Directory(name) => {
+        PrefixEntry::Directory { name, .. } => {
             let dict = PyDict::new(py);
             dict.set_item("type", "directory")?;
             dict.set_item("name", &name)?;
@@ -227,7 +227,7 @@ fn prefix_metadata_entry_to_dict(
     entry: PrefixEntry<SystemMetadata>,
 ) -> PyResult<Py<PyAny>> {
     match entry {
-        PrefixEntry::Directory(name) => {
+        PrefixEntry::Directory { name, .. } => {
             let dict = PyDict::new(py);
             dict.set_item("type", "directory")?;
             dict.set_item("name", &name)?;

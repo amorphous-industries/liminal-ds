@@ -27,6 +27,8 @@ Do not add AWS SDK types to the storage trait or core public API.
   the whole listing.
 - Preserve bytewise key order across all pages. Delimited listings merge keys
   and common prefixes in byte order, retaining trailing `/` on prefixes.
+  Delimited keys carry `StorageObject` byte sizes from the LIST response, with
+  no extra request. Both listing methods reject missing or negative sizes.
 - Map missing objects to `StorageError::NotFound`; propagate other SDK and body
   collection failures as storage errors.
 

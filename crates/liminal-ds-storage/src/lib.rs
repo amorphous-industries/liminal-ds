@@ -16,7 +16,7 @@ pub enum StorageError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageEntry {
-    Key(String),
+    Key(StorageObject),
     Prefix(String),
 }
 
@@ -52,8 +52,9 @@ pub struct ServiceTime {
 ///   later `get` and listing, from any process, sees the object.
 /// - **Ordered, streamed listings.** Listings use string-prefix matching and
 ///   yield entries in strictly increasing byte order, across all pages, as a
-///   stream. `list` includes each object's byte size and, with `start_after`,
-///   yields only keys strictly after that key bytewise, still under the prefix.
+///   stream. Both `list` and `list_delimited` include each object's byte size.
+///   With `start_after`, `list` yields only keys strictly after that key bytewise,
+///   still under the prefix.
 ///   Callers consume listings a page at a time and never collect them.
 /// - **Exact ranged reads.** `get_range` returns exactly the half-open byte
 ///   range requested; an end beyond the object is `Other`, never a short read.
@@ -104,9 +105,9 @@ pub trait Storage: Send + Sync {
         prefix: &'a str,
         start_after: Option<&'a str>,
     ) -> BoxStream<'a, Result<StorageObject, StorageError>>;
-    /// Streams keys and common prefixes using `/` as the delimiter, merged in
-    /// byte order. Common prefixes end in `/`. Each is reported once, and only
-    /// while some key lies under it.
+    /// Streams keys with byte sizes and common prefixes using `/` as the delimiter,
+    /// merged in byte order. Common prefixes end in `/`. Each is reported once,
+    /// and only while some key lies under it.
     fn list_delimited<'a>(
         &'a self,
         prefix: &'a str,

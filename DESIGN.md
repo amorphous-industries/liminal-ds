@@ -16,8 +16,10 @@ out the trade-offs again.
 ## 1. What LDS is
 
 LDS is an append-only, versioned object store layered over plain storage: S3
-buckets or local directories. Every write creates a new version. Nothing is
-overwritten. Deletion is a marker, and physical removal is a separate tool.
+buckets or local directories. Payload writes create new versions; their index
+keys and deletion markers are never overwritten. Prefix labels are replaceable
+annotations, not versions. Deletion is a marker, and physical removal is a
+separate tool.
 
 Three properties shape the rest of the design:
 
@@ -102,13 +104,15 @@ them. There is no way to make a name stop existing, because a name is only the
 versions written under it. A caller that wants to replace an item writes a new
 version.
 
-**Names cannot contain `.LDS`.** The `.LDS` before the timestamp is the separator
-between name and version in index keys, so `object_key` can split any key
+**Names cannot contain `.LDS` or `.LABEL`.** The `.LDS` before the timestamp is
+the separator between name and version in index keys, so `object_key` can split any key
 unambiguously. The rule also gives the adjacency property that section 5 relies
 on: every key belonging to an item starts with `{name}.LDS`, and no other item's
 keys can fall between them. Names are otherwise free, including `/` hierarchy and
 dots. Unsafe path segments (`.`, `..`, empty) and NUL are rejected so that names
-map safely onto local paths.
+map safely onto local paths. Reserving `.LABEL` similarly keeps every label key
+of a prefix adjacent: an item named `a.LABEL` could otherwise sort among the
+labels of `a/`.
 
 Names are limited to **187 UTF-8 bytes per `/`-separated segment** and
 **512 UTF-8 bytes in total**. Every backend must accept the same names so that a
@@ -116,7 +120,59 @@ store can move between them. The segment limit reserves 68 bytes for the
 separator, 59-character version and deletion-marker suffix within a filesystem's
 255-byte component limit.
 The total limit leaves 436 bytes for the root prefix within S3's 1024-byte key
-limit, after `objects/` and the 68-byte suffix.
+limit, after `objects/` and the 68-byte suffix. Label suffixes fit within the same
+limits.
+
+### Prefix labels
+
+A label describes exactly one non-root, store-relative `/`-terminated prefix;
+items and versions cannot be labeled, and labels are not inherited. For example,
+`objects/sensors/temperature.LABEL.approved` labels `sensors/temperature/`.
+Labels contain 1–40 characters from `a-z`, `0-9`, `-` and `_`. The prefix without
+its final slash must be a valid item name; label APIs do not accept LDS URIs.
+`object_key` alone formats and parses these keys. Listings skip malformed label
+keys and keys containing `.LDS` rather than treating them as labels; ordinary
+version listings continue to ignore label keys.
+
+Each label has one replaceable key. A listed size of zero means present; any
+nonzero size means removed, and LDS writes `DELETED` when removing it. Unlike
+index keys and version deletion markers, adding and removing a label overwrites
+the same key. Both flat and delimited storage listings carry sizes, so label
+state needs no extra request. The layer merge keeps the highest layer's state
+for each full label key, including removals; only after merging are removed
+labels discarded. Logical and physical version deletion leave labels alone.
+
+`set_prefix_labels` validates the complete request before I/O and rejects labels
+in both add and remove. An empty request does no I/O. When adding, it checks that
+the resulting merged set has at most 16 labels before writing anything. This is
+a check, not a lock: concurrent callers can exceed it, and readers return all
+present labels. All addition writes finish before removals begin; an addition
+failure prevents removals. Even an unchanged state is written to the top layer
+to record the caller's choice. Removal-only requests do not enforce the limit.
+
+Hierarchical listings attach sorted labels to each directory as
+`PrefixEntry::Directory { name, labels }`, using an empty vector when unlabeled.
+Label keys sort before their directory because `.` sorts before `/`, but an
+item such as `p.json` may intervene between the labels of `p/` and `p/` itself.
+Waiting labels therefore live on a stack: keep them while the next key starts
+with `p.` or is the directory `p/`, and otherwise drop them. Waiting prefixes
+are nested (`p`, `p.json`, and so on), bounding stack depth by name length;
+listing entries are never held waiting for labels. A label with no directory
+in the merged delimited listing yields no directory entry.
+
+Storage reports a directory whenever any key lies beneath it. Labeling `a/b/`
+therefore makes `a/` appear even without items, and it remains after the label
+is removed, just as version deletion markers keep directories visible. These
+directories are not filtered out.
+
+Flat `list_with_labels` and `list_with_labels_and_metadata` yield the same leaves
+in the same order as ordinary listings, plus a directory for each prefix with
+present labels, at its label-key position before its contents. Empty and nested
+labeled prefixes are included, while unlabeled prefixes are not. These listings
+hold only one prefix's labels at a time. Metadata fetches stay ordered and
+bounded, and both flat variants retain each leaf's serving layer index.
+`get_prefix_labels` lists only the exact prefix's label keys across all layers
+and returns present labels in byte order.
 
 **Keys are relative.** Every key is relative to its root, so a store can be moved,
 copied or layered under another root without rewriting anything.
@@ -350,7 +406,7 @@ which has these operations (keys are root-relative):
   without tags may make it a no-op;
 - `list`: every key and byte size under a prefix, in byte order, optionally
   strictly after an exclusive `start_after` key;
-- `list_delimited`: keys and `/`-terminated common prefixes, in byte order.
+- `list_delimited`: keys with byte sizes and `/`-terminated common prefixes, in byte order.
 
 The trait knows nothing about LDS key formats. It moves opaque bytes under opaque
 keys. Everything LDS-specific stays in `liminal-ds`: key formats, versions, the

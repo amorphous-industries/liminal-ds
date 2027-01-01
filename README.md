@@ -1,6 +1,6 @@
 # LiminalDS
 
-LiminalDS is a distributed, append-only data store built on top of S3 or local filesystem storage. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning.
+LiminalDS is a distributed, append-only data store built on top of S3 or local filesystem storage. It provides versioned storage for structured (Arrow), JSON, and binary data, with first-class support for layering, deletion markers, and microsecond-precision versioning. Versioned payloads are append-only; Rust callers can also maintain replaceable prefix labels.
 
 ## Table of Contents
 
@@ -33,7 +33,7 @@ A **store** is rooted at an S3 location such as `s3://mybucket/myapp/foo` or an 
 
 Local stores support local disks on Unix-like systems, not NFS or other network filesystems, and not Windows. Use a case-sensitive filesystem, or avoid names that differ only by case (including directory components).
 
-Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must not contain the substring `.LDS`, as that pattern marks the boundary between a name and its version in the `objects/` key scheme. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
+Items are identified by a **name** (a string, which may contain `/` and `.` for pseudo-folder hierarchy and file extensions, e.g. `sensors/temperature/station42`, `models/classifier.json`) and a **version** (an LDS timestamp followed by `.` and a random UUIDv4 tail of 32 lowercase hex digits). Names must contain neither `.LDS`, which marks the boundary between a name and its version in the `objects/` key scheme, nor `.LABEL`, which is reserved for prefix labels. Names are limited to 187 UTF-8 bytes per `/`-separated segment and 512 UTF-8 bytes in total on every backend.
 
 Every published version has three objects (files on the local backend), written in order:
 
@@ -51,21 +51,48 @@ All keys below are relative to the store root (e.g. `s3://mybucket/myapp/foo/` o
 
 ### `objects/` prefix
 
-The `objects/` prefix is the **index** of the store. Every committed item version and every deletion marker is represented here. It is the source of truth for publication and logical deletion; ordinary reads and listings use it, while explicit stream APIs can also read unpublished staging.
+The `objects/` prefix is the **index** of the store. Every committed item version, deletion marker and prefix label is represented here. It is the source of truth for publication and logical deletion; ordinary reads and listings use it, while explicit stream APIs can also read unpublished staging.
 
 | Key pattern | Description |
 |---|---|
 | `objects/{name}.{version}` | A live item version. The object body is empty (0-size commit point). The version's random tail names its metadata at `metadata/{tail}` and payload at `data/{tail}`. |
 | `objects/{name}.{version}.DELETED` | A deletion marker for that exact version. The object body is empty. |
+| `objects/{prefix without trailing slash}.LABEL.{label}` | A replaceable label on exactly `{prefix}`. Size 0 means present; any other size means removed (LDS writes `DELETED`). |
 
 **Key design details:**
 
-- `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS`.
+- `{name}` may contain `/` and `.` (e.g. `sensors/temperature/station42`, `model.json`) but must not contain `.LDS` or `.LABEL`.
 - `{version}` is a fixed-width timestamp and random tail (see [LDS Timestamp Format](#lds-timestamp-format)). Versions order by timestamp, then tail, in byte order.
 - The `.` between `{name}` and `{version}` is the sole separator. Because versions always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
 - `.DELETED` sorts lexicographically after the version tail. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
 - Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
+
+**Prefix labels (Rust only):** `set_prefix_labels(prefix, add, remove)` adds and
+removes tags on an exact non-root prefix such as `sensors/temperature/`;
+`get_prefix_labels(prefix)` returns its present labels in byte order. Prefixes
+must be plain, store-relative paths ending in `/`, not `lds://` URIs. The part
+before the slash must be a valid item name. Labels are 1–40 characters from
+`a-z`, `0-9`, `-` and `_`; they do not apply to items or versions and are not
+inherited.
+
+The highest layer's state wins for each label, so an upper removal hides a lower
+addition. A call validates all inputs before I/O and rejects labels in both
+`add` and `remove`. Empty calls do no I/O. Calls adding labels check that the
+result has at most 16 labels before writing; removal-only calls do not. All adds
+finish before removals begin, and an add failure prevents removals. Requested
+states are written even if already set. The limit is not locked against
+concurrent writers, and readers return all present labels. Unlike version
+index keys and deletion markers, label keys are overwritten when changed.
+
+`list_prefixes` and `list_prefixes_with_metadata` attach labels to directory
+entries without extra requests per directory. `list_with_labels` and
+`list_with_labels_and_metadata` add labeled directory entries to flat listings,
+including empty and nested labeled prefixes; leaves keep their ordinary order
+and serving layer indices. Plain `list` and `list_with_metadata` do not change.
+Label keys can make ancestor directories appear even without items, and those
+directories remain after labels are removed. Version deletion, including hard
+deletion, leaves label keys in place. Python and CLI interfaces are unchanged.
 
 **Example keys:**
 
@@ -196,7 +223,7 @@ Each item version has a JSON metadata document stored at `metadata/{tail}` with 
 | Field | Type | Description |
 |---|---|---|
 | `metadata_version` | integer | Schema version for this document. Always `1` currently. |
-| `name` | string | Item name (dots allowed; `.LDS` substring forbidden; slashes allowed). |
+| `name` | string | Item name (dots allowed; `.LDS` and `.LABEL` substrings forbidden; slashes allowed). |
 | `version` | string (LDS) | Full 59-character version: timestamp, `.`, and random tail. |
 | `size` | integer | Size of the data payload in bytes. |
 | `content_type` | object | Content type descriptor (see below). |
@@ -350,7 +377,7 @@ while let Some(outcome) = outcomes.next().await {
 // Lineage — trace data provenance across stores via user_metadata references.
 let lineage = liminal_ds::get_lineage(&[&store], "item", None, None, false, None).await?;
 
-// All methods accept lds:// URIs in addition to bare item names.
+// Item methods accept lds:// URIs in addition to bare item names.
 let meta = store.put_json("lds://s3:mybucket/myapp/store/config/settings", &data, JsonCompression::None, serde_json::json!({})).await?;
 ```
 
@@ -537,6 +564,8 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | | `batch_get_metadata` | Batch read metadata |
 | **List** | `list` | List all versions of items matching a prefix (Stream in Rust, AsyncIterator in Python) |
 | | `list_with_metadata` | List with full metadata (Rust only; use `fetch_metadata=True` in Python) |
+| | `list_with_labels` / `list_with_labels_and_metadata` | Flat listings with labeled prefixes and serving layer indices (Rust only) |
+| | `get_prefix_labels` / `set_prefix_labels` | Read or change the labels of one exact prefix (Rust only) |
 | | `get_history` | Full version history of a single item (Stream/AsyncIterator) |
 | | `get_history_with_metadata` | History with full metadata (Rust only; use `fetch_metadata=True` in Python) |
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |

@@ -25,7 +25,8 @@ use crate::object_key::{
     data_key, deletion_key, metadata_key, object_key, objects_prefix, version_prefix, ListEntry,
     validate_item_name, ParsedObjectKey, PrefixEntry, parse_stream_event_key,
     staging_entry_tail, staging_head_key_for_tail, staging_tail_prefix, stream_event_key,
-    STAGING_ROOT, STREAM_EVENT_ROOT,
+    STAGING_ROOT, STREAM_EVENT_ROOT, label_key, prefix_labels_prefix, parse_label_key,
+    validate_label, validate_labeled_prefix, REMOVED_LABEL_BODY,
 };
 use crate::version::LdsVersion;
 use crate::uri::{
@@ -496,7 +497,8 @@ impl LiminalDS {
             let mut previous = None;
             while let Some(entry) = listing.try_next().await.map_err(storage_error)? {
                 let key = match entry {
-                    StorageEntry::Key(key) | StorageEntry::Prefix(key) => key,
+                    StorageEntry::Key(object) => object.key,
+                    StorageEntry::Prefix(key) => key,
                 };
                 let Some(tail) = staging_entry_tail(&key) else { continue };
                 if previous.as_deref() == Some(tail) {
@@ -812,21 +814,21 @@ impl LiminalDS {
         &self,
         layer_idx: usize,
         prefix: &str,
-    ) -> Pin<Box<dyn Stream<Item = Result<(PrefixEntry<ListEntry>, usize), LiminalDsError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<(LabelMergeEntry, usize), LiminalDsError>> + Send + '_>> {
         let prefix = prefix.to_string();
         Box::pin(try_stream! {
             let mut entries = self.storages[layer_idx].list_delimited(&prefix);
             while let Some(entry) = entries.next().await {
                 match entry.map_err(storage_error)? {
-                    StorageEntry::Key(key) => {
-                        if let Some(parsed) = ParsedObjectKey::parse(&key) {
-                            yield (PrefixEntry::Leaf(ListEntry::from(parsed)), layer_idx);
+                    StorageEntry::Key(object) => {
+                        if let Some(entry) = LabelMergeEntry::from_object(object.key, object.size) {
+                            yield (entry, layer_idx);
                         }
                     }
                     StorageEntry::Prefix(prefix) => {
                         if let Some(item_prefix) = prefix.strip_prefix("objects/") {
                             if !item_prefix.is_empty() {
-                                yield (PrefixEntry::Directory(item_prefix.to_string()), layer_idx);
+                                yield (LabelMergeEntry::Directory(item_prefix.to_string()), layer_idx);
                             }
                         }
                     }
@@ -914,12 +916,141 @@ impl LiminalDS {
             .collect();
 
         let merged = kway_merge(layer_streams);
-        Box::pin(adjacency_dedup(merged, include_deleted).map(|result| {
-            result.map(|(entry, layer_idx)| match entry {
-                PrefixEntry::Directory(prefix) => PrefixEntry::Directory(prefix),
-                PrefixEntry::Leaf(entry) => PrefixEntry::Leaf((entry, layer_idx)),
+        attach_directory_labels(adjacency_dedup(merged, include_deleted))
+    }
+
+    /// Merges sized flat entries without discarding label removals.
+    fn label_entries(
+        &self,
+        storage_prefix: String,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<(LabelMergeEntry, usize), LiminalDsError>> + Send + '_>> {
+        let streams = self.storages.iter().enumerate().map(|(layer, storage)| {
+            let prefix = storage_prefix.clone();
+            Box::pin(try_stream! {
+                let mut objects = storage.list(&prefix, None);
+                while let Some(object) = objects.try_next().await.map_err(storage_error)? {
+                    if let Some(entry) = LabelMergeEntry::from_object(object.key, object.size) {
+                        yield (entry, layer);
+                    }
+                }
+            }) as Pin<Box<dyn Stream<Item = Result<(LabelMergeEntry, usize), LiminalDsError>> + Send>>
+        }).collect();
+        adjacency_dedup(kway_merge(streams), include_deleted)
+    }
+
+    /// Reads the labels of exactly one store-relative, slash-terminated prefix.
+    pub async fn get_prefix_labels(&self, prefix: &str) -> Result<Vec<String>, LiminalDsError> {
+        validate_labeled_prefix(prefix)?;
+        let mut entries = self.label_entries(prefix_labels_prefix(prefix), false);
+        let mut labels = Vec::new();
+        while let Some((entry, _)) = entries.try_next().await? {
+            if let LabelMergeEntry::Label { prefix: found, label, present: true, .. } = entry {
+                if found == prefix {
+                    labels.push(label);
+                }
+            }
+        }
+        Ok(labels)
+    }
+
+    /// Records label choices in the write layer. Adds finish before removals begin.
+    /// The 16-label limit is checked against the merged state, not locked.
+    pub async fn set_prefix_labels(
+        &self,
+        prefix: &str,
+        add: &[&str],
+        remove: &[&str],
+    ) -> Result<(), LiminalDsError> {
+        validate_labeled_prefix(prefix)?;
+        for label in add.iter().chain(remove) {
+            validate_label(label)?;
+        }
+        if add.iter().any(|label| remove.contains(label)) {
+            return Err(LiminalDsError::InvalidParameter {
+                name: "label".into(), reason: "cannot both add and remove a label".into(),
+            });
+        }
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        if !add.is_empty() {
+            let labels = self.get_prefix_labels(prefix).await?;
+            let retained = labels.iter().filter(|label| !remove.contains(&label.as_str())).count();
+            let added = add.iter().enumerate().filter(|(index, label)| {
+                !add[..*index].contains(label) && !labels.iter().any(|existing| existing == **label)
+            }).count();
+            if retained + added > 16 {
+                return Err(LiminalDsError::InvalidParameter {
+                    name: "label".into(), reason: "a prefix may have at most 16 labels".into(),
+                });
+            }
+        }
+        let (layer, _) = self.write_target()?;
+        let storage = &self.storages[layer];
+        let mut additions = Ok(());
+        for label in add {
+            let result = storage.put(&label_key(prefix, label), Bytes::new()).await.map_err(storage_error);
+            additions = additions.and(result);
+        }
+        additions?;
+        let mut removals = Ok(());
+        for label in remove {
+            let result = storage.put(&label_key(prefix, label), Bytes::from_static(REMOVED_LABEL_BODY))
+                .await.map_err(storage_error);
+            removals = removals.and(result);
+        }
+        removals
+    }
+
+    /// Flat version listing with one directory entry for each present label group.
+    /// Empty and nested labeled prefixes are included; labels never inherit.
+    pub fn list_with_labels(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(ListEntry, usize)>, LiminalDsError>> + Send + '_>> {
+        let prefix = prefix.map_or_else(|| "objects/".to_string(), |p| format!("objects/{p}"));
+        Box::pin(try_stream! {
+            let mut entries = self.label_entries(prefix, include_deleted);
+            let mut waiting: Option<(String, Vec<String>)> = None;
+            while let Some((entry, layer)) = entries.try_next().await? {
+                let same_group = matches!(&entry, LabelMergeEntry::Label { prefix, .. }
+                    if waiting.as_ref().is_some_and(|(name, _)| name == prefix));
+                if !same_group {
+                    if let Some((name, labels)) = waiting.take() {
+                        if !labels.is_empty() { yield PrefixEntry::Directory { name, labels }; }
+                    }
+                }
+                match entry {
+                    LabelMergeEntry::Label { prefix, label, present, .. } => {
+                        let (_, labels) = waiting.get_or_insert_with(|| (prefix, Vec::new()));
+                        if present { labels.push(label); }
+                    }
+                    LabelMergeEntry::Leaf(entry) => yield PrefixEntry::Leaf((entry, layer)),
+                    LabelMergeEntry::Directory(_) => unreachable!(),
+                }
+            }
+            if let Some((name, labels)) = waiting {
+                if !labels.is_empty() { yield PrefixEntry::Directory { name, labels }; }
+            }
+        })
+    }
+
+    /// Flat label listing with ordered, bounded concurrent metadata reads.
+    pub fn list_with_labels_and_metadata(
+        &self,
+        prefix: Option<&str>,
+        include_deleted: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(SystemMetadata, usize)>, LiminalDsError>> + Send + '_>> {
+        Box::pin(self.list_with_labels(prefix, include_deleted).map(move |result| async move {
+            Ok(match result? {
+                PrefixEntry::Directory { name, labels } => PrefixEntry::Directory { name, labels },
+                PrefixEntry::Leaf((entry, layer)) => PrefixEntry::Leaf((
+                    self.fetch_metadata_for_entry(&entry, layer).await?, layer,
+                )),
             })
-        }))
+        }).buffered(Self::LIST_METADATA_CONCURRENCY))
     }
 
     /// Returns a stream of every `(name, version)` pair matching the prefix,
@@ -950,8 +1081,8 @@ impl LiminalDS {
     ///
     /// Uses delimiter-based grouping from each storage layer.
     /// Directory prefixes and leaves are interleaved in byte order of the
-    /// directory prefix or leaf index key through the version, using O(k) memory
-    /// for k layers.
+    /// directory prefix or leaf index key through the version. Memory holds one
+    /// head per layer and a name-length-bounded stack of waiting label groups.
     pub fn list_prefixes(
         &self,
         prefix: Option<&str>,
@@ -991,7 +1122,7 @@ impl LiminalDS {
                         let store = store.clone();
                         async move {
                             Ok::<PrefixEntry<SystemMetadata>, LiminalDsError>(match result? {
-                                PrefixEntry::Directory(prefix) => PrefixEntry::Directory(prefix),
+                                PrefixEntry::Directory { name, labels } => PrefixEntry::Directory { name, labels },
                                 PrefixEntry::Leaf((entry, layer_idx)) => PrefixEntry::Leaf(
                                     store.fetch_metadata_for_entry(&entry, layer_idx).await?,
                                 ),
@@ -1662,20 +1793,74 @@ impl MergeEntry for ListEntry {
     }
 }
 
-impl MergeEntry for PrefixEntry<ListEntry> {
+enum LabelMergeEntry {
+    Directory(String),
+    Leaf(ListEntry),
+    Label { key: String, prefix: String, label: String, present: bool },
+}
+
+impl LabelMergeEntry {
+    fn from_object(key: String, size: u64) -> Option<Self> {
+        if let Some(parsed) = ParsedObjectKey::parse(&key) {
+            return Some(Self::Leaf(ListEntry::from(parsed)));
+        }
+        let (prefix, label, relative_key) = parse_label_key(&key)?;
+        let label = label.to_string();
+        Some(Self::Label { key: relative_key.to_owned(), prefix, label, present: size == 0 })
+    }
+}
+
+impl MergeEntry for LabelMergeEntry {
     fn key_prefix(&self) -> (&str, &[u8]) {
         match self {
-            PrefixEntry::Directory(prefix) => (prefix, b""),
-            PrefixEntry::Leaf(entry) => entry.key_prefix(),
+            Self::Directory(prefix) => (prefix, b""),
+            Self::Label { key, .. } => (key.as_str(), b""),
+            Self::Leaf(entry) => entry.key_prefix(),
         }
     }
 
     fn leaf(&self) -> Option<&ListEntry> {
         match self {
-            PrefixEntry::Directory(_) => None,
-            PrefixEntry::Leaf(entry) => Some(entry),
+            Self::Directory(_) | Self::Label { .. } => None,
+            Self::Leaf(entry) => Some(entry),
         }
     }
+}
+
+/// Labels precede their directory, but dotted siblings can intervene. Only
+/// nested waiting prefixes survive, so stack depth is bounded by name length.
+fn attach_directory_labels<'a>(
+    mut entries: Pin<Box<dyn Stream<Item = Result<(LabelMergeEntry, usize), LiminalDsError>> + Send + 'a>>,
+) -> Pin<Box<dyn Stream<Item = Result<PrefixEntry<(ListEntry, usize)>, LiminalDsError>> + Send + 'a>> {
+    Box::pin(try_stream! {
+        let mut waiting: Vec<(String, Vec<String>)> = Vec::new();
+        while let Some((entry, layer)) = entries.try_next().await? {
+            let (key, suffix) = entry.key_prefix();
+            while let Some((prefix, _)) = waiting.last() {
+                let base = prefix.strip_suffix('/').unwrap();
+                let in_range = key.strip_prefix(base).is_some_and(|rest| {
+                    rest.starts_with('.') || (rest.is_empty() && suffix.starts_with(b"."))
+                });
+                if key == prefix || in_range { break; }
+                waiting.pop();
+            }
+            match entry {
+                LabelMergeEntry::Label { prefix, label, present, .. } => {
+                    if !waiting.last().is_some_and(|(name, _)| name == &prefix) {
+                        waiting.push((prefix, Vec::new()));
+                    }
+                    if present { waiting.last_mut().unwrap().1.push(label); }
+                }
+                LabelMergeEntry::Directory(name) => {
+                    let labels = if waiting.last().is_some_and(|(prefix, _)| prefix == &name) {
+                        waiting.pop().unwrap().1
+                    } else { Vec::new() };
+                    yield PrefixEntry::Directory { name, labels };
+                }
+                LabelMergeEntry::Leaf(entry) => yield PrefixEntry::Leaf((entry, layer)),
+            }
+        }
+    })
 }
 
 /// Wrapper for the min-heap: reversed index-key order through the version

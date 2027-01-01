@@ -128,7 +128,7 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
     let mut leaves = Vec::new();
     for entry in prefixes {
         match entry {
-            PrefixEntry::Directory(name) => directories.push(name),
+            PrefixEntry::Directory { name, .. } => directories.push(name),
             PrefixEntry::Leaf((entry, layer)) => {
                 assert_eq!(layer, 0);
                 leaves.push(entry.name);
@@ -263,14 +263,14 @@ async fn hierarchical_listing_merges_shared_directories_across_two_local_layers(
     ] {
         let entry = entries.try_next().await.unwrap().unwrap();
         let actual = match &entry {
-            PrefixEntry::Directory(name) => (name.as_str(), None),
+            PrefixEntry::Directory { name, .. } => (name.as_str(), None),
             PrefixEntry::Leaf((entry, layer)) => (entry.name.as_str(), Some(*layer)),
         };
         assert_eq!(actual, (name, layer));
 
         let entry = metadata.try_next().await.unwrap().unwrap();
         let actual = match &entry {
-            PrefixEntry::Directory(name) => (name.as_str(), true),
+            PrefixEntry::Directory { name, .. } => (name.as_str(), true),
             PrefixEntry::Leaf(meta) => (meta.name.as_str(), false),
         };
         assert_eq!(actual, (name, layer.is_none()));
@@ -645,4 +645,133 @@ async fn stored_item_streams_raw_chunks_and_versioned_ranges() {
         store.stream("streamed", Some(&second.version), None).await,
         Err(LiminalDsError::ItemNotFound { .. })
     ));
+}
+
+#[tokio::test]
+async fn prefix_labels_merge_across_local_layers_and_listing_shapes() {
+    let lower_dir = tempfile::tempdir().unwrap();
+    let upper_dir = tempfile::tempdir().unwrap();
+    let lower_root = file_root(&lower_dir);
+    let lower = LiminalDS::new(vec![lower_root.clone()]).await.unwrap();
+    for name in [
+        "sensors/temperature.json",
+        "sensors/temperature.json/station",
+        "sensors/temperature/nested/station",
+        "sensors/temperature/station",
+    ] {
+        lower.put(name, Bytes::from_static(b"reading"), binary_type(), json!({}))
+            .await.unwrap();
+    }
+    for (prefix, labels) in [
+        ("sensors/temperature/", &["approved", "restored"][..]),
+        ("sensors/temperature.json/", &["json"][..]),
+        ("sensors/temperature/nested/", &["nested"][..]),
+        ("sensors/empty/", &["empty"][..]),
+    ] {
+        lower.set_prefix_labels(prefix, labels, &[]).await.unwrap();
+    }
+    let store = LiminalDS::new(vec![lower_root, file_root(&upper_dir)]).await.unwrap();
+    store.set_prefix_labels("sensors/temperature/", &["beta"], &["approved", "restored"])
+        .await.unwrap();
+    store.set_prefix_labels("sensors/temperature/", &["restored"], &[]).await.unwrap();
+
+    for (store, temperature_labels) in [
+        (&lower, vec!["approved", "restored"]),
+        (&store, vec!["beta", "restored"]),
+    ] {
+        for (prefix, labels) in [
+            ("sensors/temperature/", temperature_labels.clone()),
+            ("sensors/temperature.json/", vec!["json"]),
+            ("sensors/temperature/nested/", vec!["nested"]),
+            ("sensors/empty/", vec!["empty"]),
+        ] {
+            assert_eq!(store.get_prefix_labels(prefix).await.unwrap(), labels);
+        }
+        let mut entries = store.list_prefixes(Some("sensors/"), false);
+        let mut metadata = store.list_prefixes_with_metadata(Some("sensors/"), false);
+        for (name, labels) in [
+            ("sensors/temperature.json", None),
+            ("sensors/temperature.json/", Some(vec!["json"])),
+            ("sensors/temperature/", Some(temperature_labels.clone())),
+        ] {
+            let entry = entries.try_next().await.unwrap().unwrap();
+            let meta = metadata.try_next().await.unwrap().unwrap();
+            match (entry, meta, labels) {
+                (PrefixEntry::Directory { name: actual, labels: actual_labels },
+                 PrefixEntry::Directory { name: meta_name, labels: meta_labels }, Some(labels)) => {
+                    assert_eq!(actual, name);
+                    assert_eq!(meta_name, name);
+                    assert_eq!(actual_labels, labels);
+                    assert_eq!(meta_labels, labels);
+                }
+                (PrefixEntry::Leaf((entry, layer)), PrefixEntry::Leaf(meta), None) => {
+                    assert_eq!(entry.name, name);
+                    assert_eq!(entry.version, meta.version);
+                    assert_eq!(meta.name, name);
+                    assert_eq!(layer, 0);
+                }
+                actual => panic!("unexpected hierarchical entry: {actual:?}"),
+            }
+        }
+        assert!(entries.try_next().await.unwrap().is_none());
+        assert!(metadata.try_next().await.unwrap().is_none());
+
+        let mut entries = store.list_with_labels(Some("sensors/"), false);
+        let mut metadata = store.list_with_labels_and_metadata(Some("sensors/"), false);
+        let mut leaves = store.list(Some("sensors/"), false);
+        for (name, labels) in [
+            ("sensors/empty/", Some(vec!["empty"])),
+            ("sensors/temperature/", Some(temperature_labels)),
+            ("sensors/temperature.json/", Some(vec!["json"])),
+            ("sensors/temperature.json", None),
+            ("sensors/temperature.json/station", None),
+            ("sensors/temperature/nested/", Some(vec!["nested"])),
+            ("sensors/temperature/nested/station", None),
+            ("sensors/temperature/station", None),
+        ] {
+            let entry = entries.try_next().await.unwrap().unwrap();
+            let meta = metadata.try_next().await.unwrap().unwrap();
+            match (entry, meta, labels) {
+                (PrefixEntry::Directory { name: actual, labels: actual_labels },
+                 PrefixEntry::Directory { name: meta_name, labels: meta_labels }, Some(labels)) => {
+                    assert_eq!(actual, name);
+                    assert_eq!(meta_name, name);
+                    assert_eq!(actual_labels, labels);
+                    assert_eq!(meta_labels, labels);
+                }
+                (PrefixEntry::Leaf((entry, layer)), PrefixEntry::Leaf((meta, meta_layer)), None) => {
+                    let (ordinary, ordinary_layer) = leaves.try_next().await.unwrap().unwrap();
+                    assert_eq!(entry.name, name);
+                    assert_eq!(meta.name, name);
+                    assert_eq!(entry.version, ordinary.version);
+                    assert_eq!(entry.version, meta.version);
+                    assert_eq!(layer, ordinary_layer);
+                    assert_eq!(layer, meta_layer);
+                }
+                actual => panic!("unexpected flat entry: {actual:?}"),
+            }
+        }
+        assert!(entries.try_next().await.unwrap().is_none());
+        assert!(metadata.try_next().await.unwrap().is_none());
+        assert!(leaves.try_next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn prefix_label_limit_allows_replacement_without_partial_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let labels: Vec<_> = (0..16).map(|index| format!("label-{index:02}")).collect();
+    let borrowed: Vec<_> = labels.iter().map(String::as_str).collect();
+    store.set_prefix_labels("sensors/", &borrowed, &[]).await.unwrap();
+    assert_eq!(store.get_prefix_labels("sensors/").await.unwrap(), labels);
+    assert!(matches!(
+        store.set_prefix_labels("sensors/", &["seventeenth"], &[]).await,
+        Err(LiminalDsError::InvalidParameter { .. })
+    ));
+    assert_eq!(store.get_prefix_labels("sensors/").await.unwrap(), labels);
+    store.set_prefix_labels("sensors/", &["replacement"], &["label-00"]).await.unwrap();
+    let expected: Vec<_> = labels.into_iter().skip(1)
+        .chain(std::iter::once("replacement".to_string())).collect();
+    assert_eq!(store.get_prefix_labels("sensors/").await.unwrap(), expected);
 }

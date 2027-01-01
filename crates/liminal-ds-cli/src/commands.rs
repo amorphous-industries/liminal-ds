@@ -222,7 +222,7 @@ fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
                 .list_prefixes_with_metadata(prefix, deleted)
                 .map(|entry| {
                     Ok(match entry? {
-                        PrefixEntry::Directory(name) => output::prefix(&name),
+                        PrefixEntry::Directory { name, .. } => output::prefix(&name),
                         PrefixEntry::Leaf(meta) => output::metadata_leaf(&meta),
                     })
                 }),
@@ -230,7 +230,7 @@ fn listing<'a>(store: &'a LiminalDS, options: &ListOptions) -> Records<'a> {
     } else {
         Box::pin(store.list_prefixes(prefix, deleted).map(move |entry| {
             Ok(match entry? {
-                PrefixEntry::Directory(name) => output::prefix(&name),
+                PrefixEntry::Directory { name, .. } => output::prefix(&name),
                 PrefixEntry::Leaf((entry, index)) => {
                     let absolute = uri(store, index, &entry.name, &entry.version)?;
                     output::leaf(output::list_entry(&entry, Some(absolute)))
