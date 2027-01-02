@@ -492,11 +492,12 @@ embeds an absolute machine path, so it resolves only where that path holds the s
 Requests and round trips are what reads cost on S3. On a local root each request
 is a file operation, so the difference between paths matters little.
 
-| Read | Round trips |
+| Read | Round trips / request stages |
 |---|---|
-| `get(name)`, latest | 3: LIST of the item's versions → metadata GET → data GET. The LIST grows with the item's history. |
-| `get(name, version)` | 3: a narrow LIST of that version's keys → metadata GET → data GET |
-| `get_metadata` | the same minus the data GET |
+| `get(name)`, latest | 2: LIST of the item's versions → parallel metadata and data GETs on the winning layer. The LIST grows with the item's history. |
+| `get(name, version)` | 1: a narrow LIST of that version's keys, metadata GET and data GET overlap |
+| `get_metadata(name)`, latest | 2: LIST of the item's versions → metadata GET on the winning layer |
+| `get_metadata(name, version)` | 1: narrow LIST and metadata GET overlap |
 | `stream(name, version, range)` | `get_metadata` cost, then one ranged data GET per chunk of at most 8 MiB; empty clipped ranges make no data requests |
 | `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
@@ -516,10 +517,24 @@ without rechecking liveness. The same private committed-read helper serves
 bounds committed follower reads. Uncommitted append streams have no index key
 and cannot be read with `stream`.
 
-The batch reads run single-item reads concurrently, 64 at a time by default.
+The counts for ordinary reads assume one LIST page and omit retries. A known
+version speculatively reads metadata (and payload for `get`) while listing on
+every layer: one metadata GET per layer, plus one payload GET per layer for
+`get`, alongside each layer's narrow LIST. These are two requests per layer
+for metadata, three for `get`, despite the single overlapping round trip.
+Latest reads first merge LISTs across layers, then fetch metadata and payload
+in parallel only on the winning layer. The layers' initial LISTs overlap;
+pagination can add round trips.
+`stream` uses the metadata-only resolution path before its lazy payload reads.
 
-Ordinary reads confirm the version is live by listing it before returning the
-payload. `durable_length` and nonempty `read_range` paths also check the exact-version
+The batch reads run single-item reads concurrently, 64 at a time by default.
+This bounds item reads, not storage requests: each item may issue multiple
+requests, including overlapping requests.
+
+Ordinary reads confirm the version is live by listing it before returning a
+result. The listing is authoritative for liveness and layer selection;
+speculative metadata or payload never makes an unindexed or deleted version
+visible. `durable_length` and nonempty `read_range` paths also check the exact-version
 index first. Stream followers may yield staged bytes before checking publication
 or deletion, checking the index when staging is exhausted or missing. Once they
 cache committed metadata they probe the deletion marker before reading data;

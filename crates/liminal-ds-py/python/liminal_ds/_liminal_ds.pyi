@@ -520,6 +520,9 @@ class LiminalDS:
     ) -> list[MetadataDict | Exception]:
         """Fetch metadata for multiple items concurrently.
 
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
+
         Returns a list of the same length as *uris*.  Each element is either
         a metadata dict (on success) or an exception object (on per-item failure).
         """
@@ -532,6 +535,9 @@ class LiminalDS:
         concurrency: int | None = None,
     ) -> list[tuple[bytes, MetadataDict] | Exception]:
         """Fetch raw bytes for multiple items concurrently.
+
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
 
         Returns a list of the same length as *uris*.  Each element is either
         a ``(bytes, metadata_dict)`` tuple or an exception object.
@@ -546,6 +552,9 @@ class LiminalDS:
     ) -> list[tuple[Any, MetadataDict] | Exception]:
         """Fetch and decode Feather items concurrently.
 
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
+
         Returns a list of the same length as *uris*.  Each element is either
         a ``(pyarrow.RecordBatch, metadata_dict)`` tuple or an exception object.
         """
@@ -559,6 +568,9 @@ class LiminalDS:
     ) -> list[tuple[Any, MetadataDict] | Exception]:
         """Fetch and deserialize JSON items concurrently.
 
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
+
         Returns a list of the same length as *uris*.  Each element is either
         a ``(object, metadata_dict)`` tuple or an exception object.
         """
@@ -571,6 +583,9 @@ class LiminalDS:
         concurrency: int | None = None,
     ) -> list[tuple[Any, MetadataDict] | Exception]:
         """Fetch multiple items concurrently with automatic type-based deserialization.
+
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
 
         Each item is deserialized according to its stored ``content_type``:
         ``json`` → Python object, ``feather`` → ``pyarrow.RecordBatch``,
@@ -651,10 +666,11 @@ async def get_lineage(
         Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
     check_fresh:
         When ``True``, calls ``get_history`` per unique item to populate
-        ``latest_version``. **Warning:** incurs one extra S3 call per unique
-        item in the graph.
+        ``latest_version``. **Warning:** incurs an extra paginated LIST per
+        unique item per layer.
     concurrency:
-        Cap on in-flight S3 operations per store. Defaults to 64.
+        Cap on in-flight item reads per store. Defaults to 64. Each item read
+        may issue multiple overlapping storage requests.
 
     Returns
     -------
