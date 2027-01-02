@@ -35,7 +35,7 @@ check: lint fmt typecheck ## Run all linters and type-checks
 
 rust-test: ## Run Rust unit tests
 	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli -p liminal-ds-storage -p liminal-ds-s3-backend -p liminal-ds-local-backend --lib --bins
-	cargo test -p liminal-ds --test local_store
+	cargo test -p liminal-ds --test local_store --test local_stream
 	cargo test -p liminal-ds-deleter --test local_hard_delete
 
 feature-check: ## Check Python feature isolation and the local-only CLI build
