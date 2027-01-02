@@ -698,13 +698,10 @@ impl<W: Write> StreamingTable<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.flushed {
+        if self.flushed || self.buffer.is_empty() {
             return Ok(());
         }
         self.flushed = true;
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
         writeln!(
             self.out,
             "{}",
@@ -1150,6 +1147,7 @@ mod tests {
         );
         let mut listing = Vec::new();
         let mut table = StreamingTable::new(vec!["content_type", "written_at"], &mut listing);
+        table.flush().unwrap(); // A directory before the first row must not drop the header.
         table.add(&record).unwrap();
         table.flush().unwrap();
 

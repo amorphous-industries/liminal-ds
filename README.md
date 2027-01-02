@@ -268,6 +268,7 @@ A store can consist of multiple **layers**, each an independent store root. Laye
 - **Writes** always go to the last layer.
 - **Reads and listings** merge each name/version across layers: the highest layer index wins for the same name and version.
 - **Latest means newest live version:** unversioned reads choose the highest version whose merged winner is live. A deletion marker hides only its version; removing the newest version exposes the previous live version, even across layers. An item is missing only when no version is live.
+- **Directories outlive logical deletion:** hierarchical listings show a directory while any key lies beneath it, including deletion markers. A prefix whose contents are all logically deleted therefore still appears until [hard deletion](#hard-deletion-liminal-ds-deleter). Flat listings omit its deleted items by default, so use one to check whether a prefix has live items.
 - Layering enables copy-on-write clone patterns: a new store can point at the same store root as an existing store with an additional writable layer on top.
 
 > **Note on clock skew:** Versions order by timestamp, then random tail. Version order trusts writers' clocks, which are assumed synchronized (NTP). Versions written more than a few milliseconds apart order correctly, including across machines. Writes within one microsecond order randomly, not necessarily in write order. Clock skew is an accepted limitation: the check detects gross skew but never corrects timestamps.
