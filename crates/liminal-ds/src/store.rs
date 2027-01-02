@@ -758,23 +758,22 @@ impl LiminalDS {
         let (name, effective_version) = resolve_read_target(name, version, &self.layers)?;
         let fetch = |layer_idx, version: LdsVersion| {
             let name = &name;
-            async move {
-                let metadata = async {
+            (
+                maybe_done(Box::pin(async move {
                     self.get_object_bytes(layer_idx, &metadata_key(&version), name).await
-                };
-                let data = async {
+                })),
+                maybe_done(Box::pin(async move {
                     if payload {
                         self.get_object_bytes(layer_idx, &data_key(&version), name).await.map(Some)
                     } else {
                         Ok(None)
                     }
-                };
-                futures_util::join!(metadata, data)
-            }
+                })),
+            )
         };
         let mut requests: Vec<_> = effective_version.as_ref().map(|version| {
             (0..self.layers.len())
-                .map(|layer_idx| maybe_done(Box::pin(fetch(layer_idx, *version))))
+                .map(|layer_idx| fetch(layer_idx, *version))
                 .collect()
         }).unwrap_or_default();
 
@@ -822,23 +821,30 @@ impl LiminalDS {
         let (entry, layer_idx) = poll_fn(|cx| {
             // Poll all GETs regardless of their outcomes. Only the listing can
             // authorize returning one; cancellation stays inside this future.
-            for request in &mut requests {
-                let _ = Pin::new(request).poll(cx);
+            for (metadata_request, data_request) in &mut requests {
+                let _ = Pin::new(metadata_request).poll(cx);
+                let _ = Pin::new(data_request).poll(cx);
             }
             listing.as_mut().poll(cx)
         }).await?;
 
-        let (metadata_bytes, data) = if effective_version.is_some() {
-            let mut winner = requests.swap_remove(layer_idx);
+        let (mut metadata_request, mut data_request) = if effective_version.is_some() {
+            let winner = requests.swap_remove(layer_idx);
             drop(requests);
-            (&mut winner).await;
-            Pin::new(&mut winner).take_output().expect("completed read")
+            winner
         } else {
-            fetch(layer_idx, entry.version).await
+            fetch(layer_idx, entry.version)
         };
-        // Metadata decoding keeps precedence over payload errors.
-        let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes?)?;
-        let data = data?;
+        poll_fn(|cx| {
+            let _ = Pin::new(&mut data_request).poll(cx);
+            Pin::new(&mut metadata_request).poll(cx)
+        }).await;
+        let metadata_bytes = Pin::new(&mut metadata_request)
+            .take_output().expect("completed metadata read")?;
+        // Metadata fetch and decoding errors cancel the payload request.
+        let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
+        (&mut data_request).await;
+        let data = Pin::new(&mut data_request).take_output().expect("completed payload read")?;
         debug!(elapsed_ms = t.elapsed().as_millis() as u64, "read_item resolved");
         Ok((data, metadata, layer_idx))
     }
@@ -2405,17 +2411,17 @@ mod tests {
         }
 
         struct GatedStorage {
-            local: Arc<LocalStorage>,
+            inner: Arc<dyn Storage>,
             gates: Arc<Gates>,
         }
 
         impl Storage for GatedStorage {
             fn service_time(&self) -> BoxFuture<'_, Result<Option<ServiceTime>, StorageError>> {
-                self.local.service_time()
+                self.inner.service_time()
             }
 
             fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
-                self.local.put(key, data)
+                self.inner.put(key, data)
             }
 
             fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
@@ -2437,7 +2443,7 @@ mod tests {
                             self.gates.payloads.wait().await;
                         }
                     }
-                    self.local.get(key).await
+                    self.inner.get(key).await
                 })
             }
 
@@ -2446,7 +2452,7 @@ mod tests {
                 key: &'a str,
                 range: Range<u64>,
             ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
-                self.local.get_range(key, range)
+                self.inner.get_range(key, range)
             }
 
             fn compose<'a>(
@@ -2454,11 +2460,11 @@ mod tests {
                 dest: &'a str,
                 sources: BoxStream<'a, Result<StorageObject, StorageError>>,
             ) -> BoxFuture<'a, Result<(), StorageError>> {
-                self.local.compose(dest, sources)
+                self.inner.compose(dest, sources)
             }
 
             fn tag_disposable<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
-                self.local.tag_disposable(key)
+                self.inner.tag_disposable(key)
             }
 
             fn list<'a>(
@@ -2468,7 +2474,7 @@ mod tests {
             ) -> BoxStream<'a, Result<StorageObject, StorageError>> {
                 Box::pin(try_stream! {
                     self.gates.requests.wait().await;
-                    let mut listing = self.local.list(prefix, start_after);
+                    let mut listing = self.inner.list(prefix, start_after);
                     while let Some(object) = listing.next().await {
                         yield object?;
                     }
@@ -2482,7 +2488,7 @@ mod tests {
                 &'a self,
                 prefix: &'a str,
             ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
-                self.local.list_delimited(prefix)
+                self.inner.list_delimited(prefix)
             }
         }
 
@@ -2534,7 +2540,7 @@ mod tests {
                 payloads: Barrier::new(2),
             });
             let storages = locals.into_iter().map(|local| {
-                Arc::new(GatedStorage { local, gates: gates.clone() }) as Arc<dyn Storage>
+                Arc::new(GatedStorage { inner: local, gates: gates.clone() }) as Arc<dyn Storage>
             }).collect();
             let store = LiminalDS::from_storages(layers, storages);
             let requested_version = if matches!(case, Case::Latest) { None } else { Some(&version) };
