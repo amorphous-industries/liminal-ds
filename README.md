@@ -570,7 +570,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
 | | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
 | **Streams (Rust only)** | `create_stream` | Create an unpublished stream on the write layer; returns writer and in-program reader |
-| | `reopen_stream` | Reopen an uncommitted stream by name and version on the write layer; returns writer and reader without writing storage |
+| | `reopen_stream` | Reopen an uncommitted stream by name and version on the write layer; returns writer and reader, writing only the staging head if it is missing |
 | | `follow_stream` | Follow durable bytes from an offset using an absolute, versioned URI |
 | | `durable_length` | Read durable byte length before or after commit on the URI's root |
 | | `read_range` | Stream raw bytes in a half-open range, clipped to durable bytes; absolute, versioned URI required |
@@ -697,7 +697,7 @@ Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
 | Operation | S3 actions |
 |---|---|
 | Reads: `get`, `stream`, `list`, history, `read_range`, following, `reopen_stream` | `s3:ListBucket`, `s3:GetObject` |
-| Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
+| Writes: `put`, deletion markers, `create_stream`, `sync`, `reopen_stream` (only if the head is missing) | `s3:PutObject` |
 | Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
 | Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |
 

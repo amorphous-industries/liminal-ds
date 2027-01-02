@@ -372,6 +372,7 @@ impl LiminalDS {
 
     /// Reopens an uncommitted append stream on the write layer, under the same
     /// version and URI. The reader starts at zero with durable bytes available.
+    /// Reopening writes only the staging head if it is missing.
     ///
     /// Only reopen when you know the previous writer has stopped. LiminalDS does
     /// not check, lock or fence. A paused writer, or a dead process's request
@@ -443,7 +444,8 @@ impl LiminalDS {
     }
 
     /// Discovers unpublished streams in index-key order, merging all layers.
-    /// Open writers are included; missing or broken staging has no durable length.
+    /// Open writers are included. A new stream can have length zero before its
+    /// head is written; broken or purged staging has no durable length.
     pub fn list_uncommitted_streams(
         &self,
         prefix: Option<&str>,
@@ -600,7 +602,7 @@ impl LiminalDS {
         let staged = match crate::stream::staged_length(
             self.storages[index].as_ref(), &name, &version, uri,
         ).await {
-            Ok((length, hint)) if length >= hint => return Ok(length),
+            Ok((length, hint)) if hint.is_none_or(|hint| length >= hint) => return Ok(length),
             Ok((length, _)) => Ok(length),
             Err(error @ LiminalDsError::StagingMissing { .. }) => Err(error),
             Err(error) => return Err(error),
