@@ -9,11 +9,11 @@ use aws_sdk_s3::{
     error::ProvideErrorMetadata,
     error::SdkError,
     operation::list_objects_v2::ListObjectsV2Output,
-    primitives::{ByteStream, DateTime, DateTimeFormat},
+    primitives::{AggregatedBytes, ByteStream, DateTime, DateTimeFormat},
     types::{CompletedMultipartUpload, CompletedPart, Tag, Tagging},
     Client,
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::{future::BoxFuture, stream::BoxStream, StreamExt};
 use tracing::{debug, warn};
 
@@ -84,8 +84,17 @@ fn next_part(parts: &[CompletedPart]) -> Result<i32, StorageError> {
     Ok(parts.len() as i32 + 1)
 }
 
+fn fill_part(buffer: &mut Vec<u8>, data: &mut impl Buf) {
+    while data.has_remaining() && buffer.len() < MIN_PART as usize {
+        let chunk = data.chunk();
+        let count = chunk.len().min(MIN_PART as usize - buffer.len());
+        buffer.extend_from_slice(&chunk[..count]);
+        data.advance(count);
+    }
+}
+
 enum ComposeSource {
-    Small(Bytes),
+    Small(AggregatedBytes),
     Large(StorageObject),
 }
 
@@ -162,7 +171,7 @@ impl S3Storage {
         key: &str,
         range: Range<u64>,
         source_etag: Option<&str>,
-    ) -> Result<Bytes, StorageError> {
+    ) -> Result<AggregatedBytes, StorageError> {
         let response = self
             .client
             .get_object()
@@ -192,9 +201,8 @@ impl S3Storage {
             .body
             .collect()
             .await
-            .map_err(|e| StorageError::Other(e.to_string()))?
-            .into_bytes();
-        if data.len() as u64 != expected {
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        if data.remaining() as u64 != expected {
             return Err(StorageError::Other(
                 "S3 returned an inexact byte range body".into(),
             ));
@@ -205,7 +213,7 @@ impl S3Storage {
     fn prefetch_small_source(
         &self,
         source: &StorageObject,
-    ) -> AbortOnDrop<Result<Bytes, StorageError>> {
+    ) -> AbortOnDrop<Result<AggregatedBytes, StorageError>> {
         let request = self
             .client
             .get_object()
@@ -222,9 +230,8 @@ impl S3Storage {
                 .body
                 .collect()
                 .await
-                .map_err(|e| StorageError::Other(e.to_string()))?
-                .into_bytes();
-            if data.len() as u64 != size {
+                .map_err(|e| StorageError::Other(e.to_string()))?;
+            if data.remaining() as u64 != size {
                 return Err(size_changed());
             }
             Ok(data)
@@ -444,7 +451,7 @@ impl Storage for S3Storage {
             if range.is_empty() {
                 return Ok(Bytes::new());
             }
-            self.read_range(key, range, None).await
+            Ok(self.read_range(key, range, None).await?.into_bytes())
         })
     }
 
@@ -483,9 +490,8 @@ impl Storage for S3Storage {
                 while let Some(source) = sources.next().await {
                     let source = match source? {
                         ComposeSource::Large(source) => source,
-                        ComposeSource::Small(data) => {
-                            let split = data.len().min(MIN_PART as usize - buffer.len());
-                            buffer.extend_from_slice(&data[..split]);
+                        ComposeSource::Small(mut data) => {
+                            fill_part(&mut buffer, &mut data);
                             if buffer.len() as u64 == MIN_PART {
                                 self.upload_buffer(
                                     dest,
@@ -495,7 +501,7 @@ impl Storage for S3Storage {
                                 )
                                 .await?;
                                 buffer = Vec::with_capacity(MIN_PART as usize);
-                                buffer.extend_from_slice(&data[split..]);
+                                fill_part(&mut buffer, &mut data);
                             }
                             continue;
                         }
@@ -564,11 +570,16 @@ impl Storage for S3Storage {
                             offset += length;
                         } else {
                             let length = remaining.min(MIN_PART - buffer.len() as u64);
-                            let data = self
-                                .read_range(&source.key, offset..offset + length, Some(source_etag))
-                                .await?;
-                            buffer.extend_from_slice(&data);
-                            drop(data);
+                            {
+                                let mut data = self
+                                    .read_range(
+                                        &source.key,
+                                        offset..offset + length,
+                                        Some(source_etag),
+                                    )
+                                    .await?;
+                                fill_part(&mut buffer, &mut data);
+                            }
                             offset += length;
                             if buffer.len() as u64 == MIN_PART {
                                 self.upload_buffer(
