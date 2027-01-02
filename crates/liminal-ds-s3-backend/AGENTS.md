@@ -46,11 +46,13 @@ is needed.
 
 - `get_range` uses half-open byte ranges and rejects short or inexact responses.
   Empty ranges return empty bytes without I/O.
-- `compose` consumes sources in stream order, never collecting them. It buffers
-  at most one 5 MiB upload part (plus one bounded range response), copies aligned
-  source ranges directly in parts from 5 MiB through 5 GiB, and allows only the
-  final buffered multipart part below 5 MiB. Totals below 5 MiB, including zero,
-  use ordinary PUT. At most 10,000 part descriptors are retained.
+- `compose` reads sources below 5 MiB with whole-object GETs, up to 8 at a time,
+  and assembles them in stream order without collecting the source stream.
+  Payload memory is bounded by 8 sources below 5 MiB plus one 5 MiB upload part.
+  It copies aligned ranges of larger sources directly in parts from 5 MiB
+  through 5 GiB and allows only the final multipart part below 5 MiB. Totals
+  below 5 MiB, including zero, use ordinary PUT. At most 10,000 part descriptors
+  are retained.
 - Percent-encode copy-source bucket/key paths; literal `%`, spaces, Unicode,
   `?` and `#` must not change the source key. Map missing sources to NotFound,
   including copy failures. Abort an active multipart upload on every returned

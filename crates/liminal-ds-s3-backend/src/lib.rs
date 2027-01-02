@@ -21,6 +21,7 @@ use liminal_ds_storage::{ServiceTime, Storage, StorageEntry, StorageError, Stora
 
 const LOG_TARGET: &str = "liminal_ds::storage::s3";
 const MIN_PART: u64 = 5 * 1024 * 1024;
+const COMPOSE_READ_AHEAD: usize = 8;
 const MAX_PART: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
 
@@ -83,12 +84,17 @@ fn next_part(parts: &[CompletedPart]) -> Result<i32, StorageError> {
     Ok(parts.len() as i32 + 1)
 }
 
-/// Cancels a pending page request when its stream is dropped.
+enum ComposeSource {
+    Small(Bytes),
+    Large(StorageObject),
+}
+
+/// Cancels a spawned request when its owner is dropped.
 struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
 impl<T> AbortOnDrop<T> {
     async fn await_result(mut self) -> Result<T, tokio::task::JoinError> {
-        let result = self.0.as_mut().expect("pending page task").await;
+        let result = self.0.as_mut().expect("pending task").await;
         self.0.take();
         result
     }
@@ -194,6 +200,35 @@ impl S3Storage {
             ));
         }
         Ok(data)
+    }
+
+    fn prefetch_small_source(
+        &self,
+        source: &StorageObject,
+    ) -> AbortOnDrop<Result<Bytes, StorageError>> {
+        let request = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.join_key(&source.key));
+        let size = source.size;
+        AbortOnDrop(Some(tokio::spawn(async move {
+            let size_changed = || StorageError::Other("S3 compose source size changed".into());
+            let response = request.send().await.map_err(s3_error)?;
+            if response.content_length().and_then(|n| u64::try_from(n).ok()) != Some(size) {
+                return Err(size_changed());
+            }
+            let data = response
+                .body
+                .collect()
+                .await
+                .map_err(|e| StorageError::Other(e.to_string()))?
+                .into_bytes();
+            if data.len() as u64 != size {
+                return Err(size_changed());
+            }
+            Ok(data)
+        })))
     }
 
     async fn multipart_id(
@@ -416,15 +451,55 @@ impl Storage for S3Storage {
     fn compose<'a>(
         &'a self,
         dest: &'a str,
-        mut sources: BoxStream<'a, Result<StorageObject, StorageError>>,
+        sources: BoxStream<'a, Result<StorageObject, StorageError>>,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             let mut upload_id = None;
             let result = async {
+                let mut sources = sources
+                    .map(|source| {
+                        // Spawn as the slot is filled, even if assembly stops polling
+                        // the stream to upload or copy a part.
+                        let read = source
+                            .as_ref()
+                            .ok()
+                            .filter(|source| source.size < MIN_PART)
+                            .map(|source| self.prefetch_small_source(source));
+                        async move {
+                            if let Some(read) = read {
+                                let data = read
+                                    .await_result()
+                                    .await
+                                    .map_err(|e| StorageError::Other(e.to_string()))??;
+                                Ok(ComposeSource::Small(data))
+                            } else {
+                                source.map(ComposeSource::Large)
+                            }
+                        }
+                    })
+                    .buffered(COMPOSE_READ_AHEAD);
                 let mut parts = Vec::new();
                 let mut buffer = Vec::with_capacity(MIN_PART as usize);
                 while let Some(source) = sources.next().await {
-                    let source = source?;
+                    let source = match source? {
+                        ComposeSource::Large(source) => source,
+                        ComposeSource::Small(data) => {
+                            let split = data.len().min(MIN_PART as usize - buffer.len());
+                            buffer.extend_from_slice(&data[..split]);
+                            if buffer.len() as u64 == MIN_PART {
+                                self.upload_buffer(
+                                    dest,
+                                    &mut upload_id,
+                                    &mut parts,
+                                    std::mem::take(&mut buffer),
+                                )
+                                .await?;
+                                buffer = Vec::with_capacity(MIN_PART as usize);
+                                buffer.extend_from_slice(&data[split..]);
+                            }
+                            continue;
+                        }
+                    };
                     let head = self.client.head_object()
                         .bucket(&self.bucket)
                         .key(self.join_key(&source.key))
@@ -443,13 +518,9 @@ impl Storage for S3Storage {
                     {
                         return Err(StorageError::Other("S3 compose source size changed".into()));
                     }
-                    let source_etag = if source.size == 0 {
-                        None
-                    } else {
-                        Some(head.e_tag().ok_or_else(|| {
-                            StorageError::Other("S3 compose source omitted ETag".into())
-                        })?)
-                    };
+                    let source_etag = head.e_tag().ok_or_else(|| {
+                        StorageError::Other("S3 compose source omitted ETag".into())
+                    })?;
                     let mut offset = 0;
                     while offset < source.size {
                         let remaining = source.size - offset;
@@ -469,7 +540,7 @@ impl Storage for S3Storage {
                                 .upload_id(id)
                                 .part_number(number)
                                 .copy_source(copy_source(&self.bucket, &self.join_key(&source.key)))
-                                .set_copy_source_if_match(source_etag.map(str::to_owned))
+                                .copy_source_if_match(source_etag)
                                 .copy_source_range(format!(
                                     "bytes={}-{}",
                                     offset,
@@ -494,7 +565,7 @@ impl Storage for S3Storage {
                         } else {
                             let length = remaining.min(MIN_PART - buffer.len() as u64);
                             let data = self
-                                .read_range(&source.key, offset..offset + length, source_etag)
+                                .read_range(&source.key, offset..offset + length, Some(source_etag))
                                 .await?;
                             buffer.extend_from_slice(&data);
                             drop(data);
@@ -507,6 +578,7 @@ impl Storage for S3Storage {
                                     std::mem::take(&mut buffer),
                                 )
                                 .await?;
+                                buffer = Vec::with_capacity(MIN_PART as usize);
                             }
                         }
                     }

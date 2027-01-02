@@ -426,8 +426,10 @@ It also means a backend's internal workarounds never leak into LDS semantics.
   - It is optional: the `s3` Cargo feature, on by default, so local-only builds
     compile no AWS SDK.
   - A store loads AWS configuration only when it has an S3 layer.
-  - `compose` uses multipart copy for aligned source ranges, buffering small
-    pieces into 5 MiB upload parts; totals below 5 MiB use PUT. It retains at
+  - `compose` reads sources below 5 MiB with whole-object GETs, up to 8 at a
+    time, and assembles them in stream order. It uses multipart copy for aligned
+    ranges of larger sources. Payload memory is bounded by 8 sources below
+    5 MiB plus one 5 MiB upload part; totals below 5 MiB use PUT. It retains at
     most 10,000 part descriptors, not a source listing. On error, it makes a
     best-effort abort if it has an upload ID. Abort failure is logged, and the
     original error is returned. An operator `AbortIncompleteMultipartUpload`
