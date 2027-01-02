@@ -86,6 +86,9 @@ fn next_part(parts: &[CompletedPart]) -> Result<i32, StorageError> {
 
 fn fill_part(buffer: &mut Vec<u8>, data: &mut impl Buf) {
     while data.has_remaining() && buffer.len() < MIN_PART as usize {
+        if buffer.capacity() == 0 {
+            buffer.reserve_exact(MIN_PART as usize);
+        }
         let chunk = data.chunk();
         let count = chunk.len().min(MIN_PART as usize - buffer.len());
         buffer.extend_from_slice(&chunk[..count]);
@@ -486,7 +489,7 @@ impl Storage for S3Storage {
                     })
                     .buffered(COMPOSE_READ_AHEAD);
                 let mut parts = Vec::new();
-                let mut buffer = Vec::with_capacity(MIN_PART as usize);
+                let mut buffer = Vec::new();
                 while let Some(source) = sources.next().await {
                     let source = match source? {
                         ComposeSource::Large(source) => source,
@@ -500,7 +503,6 @@ impl Storage for S3Storage {
                                     std::mem::take(&mut buffer),
                                 )
                                 .await?;
-                                buffer = Vec::with_capacity(MIN_PART as usize);
                                 fill_part(&mut buffer, &mut data);
                             }
                             continue;
@@ -589,7 +591,6 @@ impl Storage for S3Storage {
                                     std::mem::take(&mut buffer),
                                 )
                                 .await?;
-                                buffer = Vec::with_capacity(MIN_PART as usize);
                             }
                         }
                     }
