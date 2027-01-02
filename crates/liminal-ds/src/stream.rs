@@ -140,6 +140,10 @@ pub(crate) async fn staged_length(
         previous = Some(end);
         first = listing.try_next().await.map_err(storage_error)?;
     }
+    // Publication can make cleanup shorten even a contiguous headless scan.
+    if hint.is_none() && stream_index_status(storage, name, version).await?.is_some() {
+        return Err(missing());
+    }
     Ok((length, hint))
 }
 

@@ -308,9 +308,14 @@ not an empty length. Otherwise it GETs the start event again, returning
 `ItemNotFound` if it is absent. The index check goes first because hard deletion
 removes the event before removing the deletion marker; `abandon_stream` removes
 the event before removing the head. These checks avoid mistaking a stream being
-removed for a new one. The length check then lists segments from the start:
-it returns zero if there are none, but the writer may already have added one
-since the head GET. Length checks and listings never write a head.
+removed for a new one. The length check then lists segments from the start
+and repeats the exact-version index LIST before returning the measured length
+or letting `reopen_stream` write a head. Visible publication or deletion yields
+`StagingMissing`: cleanup after publication can leave the listing empty or
+truncate it to a contiguous prefix. If the index is still absent, the check
+returns the measured length, zero if there are no segments. A present head,
+including a zero hint, does not incur this final LIST. Length checks and
+listings never write a head.
 
 If the staged length is shorter than the head hint or the check returns
 `StagingMissing`, `durable_length` rechecks the exact-version index once.
@@ -518,9 +523,9 @@ is a file operation, so the difference between paths matters little.
 | `get_metadata(name)`, latest | 2: LIST of the item's versions → metadata GET on the winning layer |
 | `get_metadata(name, version)` | 1: narrow LIST and metadata GET overlap |
 | `stream(name, version, range)` | `get_metadata` cost, then one ranged data GET per chunk of at most 8 MiB; empty clipped ranges make no data requests |
-| `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by index LIST → start-event GET → segment LIST from the beginning. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
+| `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by exact-version index LIST → start-event GET → segment LIST from the beginning → exact-version index LIST. A length below the hint or `StagingMissing` adds a separate caller index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
-| `reopen_stream` | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by index LIST → start-event GET → segment LIST from the beginning → head PUT. |
+| `reopen_stream` | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by exact-version index LIST → start-event GET → segment LIST from the beginning → exact-version index LIST → head PUT if still unpublished. |
 | `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and one ranged data GET per chunk of at most 8 MiB, only for unread overlapping bytes. |
 | `read_range`, after commit | index LIST → metadata GET → one ranged data GET per chunk of at most 8 MiB if the range overlaps the payload |
 | Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |

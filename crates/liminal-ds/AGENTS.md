@@ -181,11 +181,14 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   Staged length checks validate the decoded head's name and full version,
   returning `ItemNotFound` on mismatch. If the head GET finds no head, check the
   exact-version index again (`StagingMissing` if committed or deleted), then
-  check the start event again (`ItemNotFound` if absent). Otherwise list segments
-  from the beginning and return their contiguous length, zero if there are none.
-  A staged length below the hint or `StagingMissing` adds one exact-version
-  index recheck; publication uses metadata size, otherwise the original length
-  or error is returned. The hint is never authoritative; deletion propagates.
+  check the start event again (`ItemNotFound` if absent). Then list segments
+  from the beginning and repeat the exact-version index LIST. Visible publication
+  or deletion yields `StagingMissing` because cleanup may have shortened the
+  scan. Otherwise return the contiguous length, zero if there are no segments.
+  A present head, including a zero hint, skips this final LIST. A staged length
+  below the hint or `StagingMissing` adds a separate exact-version index recheck
+  by `durable_length`; publication uses metadata size, otherwise the original
+  length or error is returned. The hint is never authoritative; deletion propagates.
 - Nonempty staged ranged reads cost one index LIST plus one fixed exact
   name/version event GET (returning `ItemNotFound` if absent), then one segment
   LIST seeking strictly after the start-offset key and one ranged GET per
@@ -204,7 +207,8 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
 - `reopen_stream(name, version)` validates like `create_stream` and accesses only
   the write layer: exact-version index, start event, head and segment listing.
   If the head is missing, it writes a head with the measured durable length
-  before returning; otherwise it writes nothing. It returns a writer under the
+  only after the post-scan exact-version index LIST confirms no publication or
+  deletion; otherwise it writes nothing. It returns a writer under the
   same version and URI, with the stored content type and user metadata, durable
   segment length (not the head hint), and nothing buffered or pending. Its
   paired reader starts at 0 with that durable length already announced. An empty
