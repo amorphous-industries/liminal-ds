@@ -34,10 +34,10 @@ pub fn validate_item_name(name: &str) -> Result<(), LiminalDsError> {
     })
 }
 
-/// Returns the S3 key prefix for listing all versions of an item.
-/// e.g. `objects/my/item.`
+/// Returns the index prefix for all versions of exactly this item, e.g.
+/// `objects/my/item.LDS`. Versions start with `LDS`, and names cannot contain `.LDS`.
 pub fn objects_prefix(name: &str) -> String {
-    format!("objects/{name}.")
+    format!("objects/{name}.LDS")
 }
 
 /// Returns the exact full-token prefix for listing one version across layers.

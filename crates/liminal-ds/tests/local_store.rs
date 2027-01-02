@@ -208,6 +208,37 @@ async fn local_store_round_trip_listing_history_delete_and_lineage() {
 }
 
 #[tokio::test]
+async fn history_and_latest_are_isolated_from_similarly_named_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let mut written = Vec::new();
+    for name in ["model", "model.json", "model2"] {
+        let first = store
+            .put(name, Bytes::from_static(b"first"), binary_type(), json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let payload = Bytes::from(format!("{name} second"));
+        let second = store
+            .put(name, payload.clone(), binary_type(), json!({}))
+            .await
+            .unwrap();
+        written.push((name, [first.version, second.version], payload));
+    }
+
+    for (name, versions, payload) in written {
+        let mut history = store.get_history(name, false).unwrap();
+        for version in versions {
+            let (entry, _) = history.try_next().await.unwrap().unwrap();
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.version, version);
+        }
+        assert!(history.try_next().await.unwrap().is_none());
+        assert_eq!(store.get(name, None).await.unwrap().0, payload);
+    }
+}
+
+#[tokio::test]
 async fn upper_deletion_wins_with_an_intervening_lower_key() {
     let lower_dir = tempfile::tempdir().unwrap();
     let upper_dir = tempfile::tempdir().unwrap();

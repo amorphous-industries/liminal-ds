@@ -787,7 +787,7 @@ impl LiminalDS {
         };
 
         let t = Instant::now();
-        let stream = self.version_entry_stream(&name, &s3_prefix, true);
+        let stream = self.version_entry_stream(&s3_prefix, true);
         futures_util::pin_mut!(stream);
 
         // For specific version: the stream should yield exactly one entry
@@ -1140,50 +1140,30 @@ impl LiminalDS {
             });
         }
         let prefix = objects_prefix(&resolved_name);
-        Ok(self.version_entry_stream(&resolved_name, &prefix, include_deleted))
+        Ok(self.version_entry_stream(&prefix, include_deleted))
     }
 
     /// Build a merged, deduped stream of `(ListEntry, layer_idx)` pairs from
     /// all layers.
     ///
-    /// `name` is the exact item name to filter on (the S3 prefix may be broader
-    /// than the exact name).  `s3_prefix` controls the `ListObjectsV2` prefix
-    /// sent to each layer — callers choose between:
-    /// - `objects/{name}.` — all versions of this item
-    /// - `objects/{name}.{version}.` — a single version across layers
+    /// `prefix` is the index prefix sent to each layer. Callers choose between:
+    /// - `objects/{name}.LDS` — all versions of this item
+    /// - `objects/{name}.{version}` — a single version and its deletion marker
     ///
     /// The returned stream is sorted by version (oldest first) with cross-layer
     /// LWW dedup applied.
     fn version_entry_stream(
         &self,
-        name: &str,
-        s3_prefix: &str,
+        prefix: &str,
         include_deleted: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send + '_>> {
-        let name = name.to_string();
-        let s3_prefix = s3_prefix.to_string();
-
         let layer_streams: Vec<_> = self
             .layers
             .iter()
             .enumerate()
             .map(|(layer_idx, _)| {
-                let name = name.clone();
-                let s = self.list_objects_prefix(layer_idx, &s3_prefix);
-                // The S3 prefix may match longer names (e.g. prefix "foo"
-                // matches "foobar"), so we still need an exact-name filter.
-                Box::pin(s.filter_map(move |r| {
-                    let name = name.clone();
-                    async move {
-                        match r {
-                            Err(e) => Some(Err(e)),
-                            Ok(pk) if pk.name() == name => {
-                                Some(Ok((ListEntry::from(pk), layer_idx)))
-                            }
-                            _ => None,
-                        }
-                    }
-                }))
+                let s = self.list_objects_prefix(layer_idx, prefix);
+                Box::pin(s.map(move |r| r.map(|pk| (ListEntry::from(pk), layer_idx))))
                     as Pin<Box<dyn Stream<Item = Result<(ListEntry, usize), LiminalDsError>> + Send>>
             })
             .collect();
@@ -1335,7 +1315,7 @@ impl LiminalDS {
         let (layer_idx, layer) = self.write_target()?;
         let (name, _) = resolve_delete_target(name, Some(version), layer)?;
         let prefix = version_prefix(&name, version);
-        let stream = self.version_entry_stream(&name, &prefix, true);
+        let stream = self.version_entry_stream(&prefix, true);
         futures_util::pin_mut!(stream);
         let _ = match stream.next().await {
             Some(result) => result?,
@@ -1458,7 +1438,7 @@ impl LiminalDS {
                 let (layer_idx, _) = self.write_target()?;
                 if !known {
                     let prefix = version_prefix(&name, &version);
-                    let entries = self.version_entry_stream(&name, &prefix, true);
+                    let entries = self.version_entry_stream(&prefix, true);
                     futures_util::pin_mut!(entries);
                     match entries.next().await {
                         Some(entry) => { entry?; }
