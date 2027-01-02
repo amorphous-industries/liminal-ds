@@ -10,7 +10,7 @@ hard-delete = []
 liminal-ds-storage = { path = "../liminal-ds-storage" }
 aws-config = "1"
 aws-sdk-s3 = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 async-stream = "0.3"
 bytes = "1"

@@ -8,7 +8,7 @@ default = ["s3"]
 s3 = ["dep:liminal-ds-s3-backend"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 liminal-ds-storage = { path = "../liminal-ds-storage" }
 liminal-ds-s3-backend = { path = "../liminal-ds-s3-backend", optional = true }
 liminal-ds-local-backend = { path = "../liminal-ds-local-backend" }
