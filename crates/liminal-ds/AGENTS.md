@@ -174,17 +174,18 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   index LIST; a deletion marker returns `ItemNotFound`.
 - Committed length costs that LIST plus one metadata GET. A committed range
   adds one ranged data GET per chunk of at most 8 MiB if it overlaps the payload.
-  Uncommitted length adds one head GET and one segment LIST when the hint is
-  correct, seeking directly to the hinted segment, regardless of earlier stream
-  length. A zero or
-  ahead-of-segments hint lists from the start; an ahead hint needs a second LIST.
-  Listings paginate if necessary. Staged length checks validate the decoded
-  head's name and full version, returning `ItemNotFound` on mismatch. A missing
-  head requires an exact name/version event GET: a missing event returns
-  `ItemNotFound`; an existing event returns `StagingMissing`. A staged length
-  below the hint or `StagingMissing` conditionally adds one exact-version index
-  recheck; publication uses metadata size, otherwise the original length or
-  error is returned. The hint is never authoritative; deletion propagates.
+  Uncommitted length adds a start-event GET, a head GET and one segment LIST
+  when the hint is correct, seeking directly to the hinted segment regardless of
+  earlier stream length. A zero hint lists from the start; an ahead-of-segments
+  hint needs a second LIST from the start. Listings paginate if necessary.
+  Staged length checks validate the decoded head's name and full version,
+  returning `ItemNotFound` on mismatch. If the head GET finds no head, check the
+  exact-version index again (`StagingMissing` if committed or deleted), then
+  check the start event again (`ItemNotFound` if absent). Otherwise list segments
+  from the beginning and return their contiguous length, zero if there are none.
+  A staged length below the hint or `StagingMissing` adds one exact-version
+  index recheck; publication uses metadata size, otherwise the original length
+  or error is returned. The hint is never authoritative; deletion propagates.
 - Nonempty staged ranged reads cost one index LIST plus one fixed exact
   name/version event GET (returning `ItemNotFound` if absent), then one segment
   LIST seeking strictly after the start-offset key and one ranged GET per
@@ -196,27 +197,29 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
   one ranged data GET per chunk of at most 8 MiB from the next unread byte.
   Otherwise the original EOF or staging error is retained. There is no polling
   or replay.
-- `StagingMissing { uri }` means staging segments are missing or not contiguous
-  (also returned when a start event exists without its head). Length checks
-  contiguity over the listed suffix; range reads check it over the requested
-  span.
-- `reopen_stream(name, version)` validates like `create_stream` and reads only
+- `StagingMissing { uri }` means staging segments are missing or not contiguous,
+  or the head is absent and the index shows the version was committed or deleted.
+  Length checks contiguity over the listed suffix; range reads check it over the
+  requested span.
+- `reopen_stream(name, version)` validates like `create_stream` and accesses only
   the write layer: exact-version index, start event, head and segment listing.
-  It writes nothing and returns a writer under the same version and URI, with
-  the stored content type and user metadata, durable segment length (not the
-  head hint), and nothing buffered or pending. Its paired reader starts at 0
-  with that durable length already announced. An empty `sync` returns the
-  durable length without I/O; it can exceed the last length the previous writer
-  saw returned. Unsynced bytes from the previous writer are lost.
+  If the head is missing, it writes a head with the measured durable length
+  before returning; otherwise it writes nothing. It returns a writer under the
+  same version and URI, with the stored content type and user metadata, durable
+  segment length (not the head hint), and nothing buffered or pending. Its
+  paired reader starts at 0 with that durable length already announced. An empty
+  `sync` returns the durable length without I/O; it can exceed the last length
+  the previous writer saw returned. Unsynced bytes from that writer are lost.
   A committed stream is `InvalidParameter` with name `version`; a deleted
   stream, absent start event (including a stream on another layer), or mismatched
-  head identity is `ItemNotFound`. A missing head, visible gap or durable length
-  below the head hint is `StagingMissing`; other storage and decoding errors
-  propagate. The caller must know the previous writer has stopped: LiminalDS
-  does not check, lock or fence writers. A paused writer or an in-flight request
-  from a dead process counts as running. Concurrent writers can silently
-  overwrite each other's synced segments and still commit, leave overlapping
-  segments so commit fails, or replace data the other writer already published.
+  head identity is `ItemNotFound`. A visible gap or durable length below a
+  present head hint is `StagingMissing`; other storage and decoding errors,
+  including errors writing the head, propagate. The caller must know the
+  previous writer has stopped: LiminalDS does not check, lock or fence writers.
+  A paused writer or an in-flight request from a dead process counts as running.
+  Concurrent writers can silently overwrite each other's synced segments and
+  still commit, leave overlapping segments so commit fails, or replace data the
+  other writer already published.
 
 ### Discovery and staging inspection
 

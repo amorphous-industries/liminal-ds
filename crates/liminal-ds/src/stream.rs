@@ -93,37 +93,34 @@ pub(crate) async fn staged_length(
     name: &str,
     version: &LdsVersion,
     uri: &str,
-) -> Result<(u64, u64), LiminalDsError> {
-    if let Some(length) = staged_length_if_head_exists(storage, name, version, uri).await? {
-        return Ok(length);
-    }
-    require_start_event(storage, name, version).await?;
-    Err(LiminalDsError::StagingMissing { uri: uri.to_string() })
-}
-
-async fn staged_length_if_head_exists(
-    storage: &dyn Storage,
-    name: &str,
-    version: &LdsVersion,
-    uri: &str,
-) -> Result<Option<(u64, u64)>, LiminalDsError> {
+) -> Result<(u64, Option<u64>), LiminalDsError> {
     let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
-    let bytes = match storage.get(&staging_head_key(version)).await {
-        Ok(bytes) => bytes,
-        Err(StorageError::NotFound) => return Ok(None),
+    let hint = match storage.get(&staging_head_key(version)).await {
+        Ok(bytes) => {
+            let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
+            if head.name != name || head.version != *version {
+                return Err(LiminalDsError::ItemNotFound { name: name.to_string() });
+            }
+            Some(head.length)
+        }
+        Err(StorageError::NotFound) => {
+            // Purged staging is not an empty stream. Check the event after the
+            // index so hard deletion cannot leave us relying on a stale event.
+            if stream_index_status(storage, name, version).await?.is_some() {
+                return Err(missing());
+            }
+            require_start_event(storage, name, version).await?;
+            None
+        }
         Err(error) => return Err(storage_error(error)),
     };
-    let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
-    if head.name != name || head.version != *version {
-        return Err(LiminalDsError::ItemNotFound { name: name.to_string() });
-    }
-    let hint = head.length;
     let prefix = staging_prefix(version);
-    let seek = staging_segment_key(version, hint.saturating_sub(1));
-    let mut listing = storage.list(&prefix, if hint > 0 { Some(&seek) } else { None });
+    let anchor = hint.filter(|&length| length > 0);
+    let seek = anchor.map(|end| staging_segment_key(version, end - 1));
+    let mut listing = storage.list(&prefix, seek.as_deref());
     let mut first = listing.try_next().await.map_err(storage_error)?;
     let mut previous = Some(0);
-    if hint > 0 {
+    if let Some(hint) = anchor {
         let hint_key = staging_segment_key(version, hint);
         if first.as_ref().is_some_and(|object| object.key == hint_key) {
             // The hinted segment anchors this suffix; its predecessors aren't scanned.
@@ -143,7 +140,7 @@ async fn staged_length_if_head_exists(
         previous = Some(end);
         first = listing.try_next().await.map_err(storage_error)?;
     }
-    Ok(Some((length, hint)))
+    Ok((length, hint))
 }
 
 pub(crate) fn staged_range<'a>(
@@ -469,13 +466,11 @@ impl StreamWriter {
             })?;
         let start: StreamStart = serde_json::from_slice(&bytes)?;
         let uri = LdsUri::absolute(&layer, &name, &version).to_string();
-        let Some((length, hint)) = staged_length_if_head_exists(
-            storage.as_ref(), &name, &version, &uri,
-        ).await? else {
-            return Err(LiminalDsError::StagingMissing { uri });
-        };
-        if length < hint {
-            return Err(LiminalDsError::StagingMissing { uri });
+        let (length, hint) = staged_length(storage.as_ref(), &name, &version, &uri).await?;
+        match hint {
+            Some(hint) if length < hint => return Err(LiminalDsError::StagingMissing { uri }),
+            None => Self::write_head(storage.as_ref(), &name, &version, length).await?,
+            Some(_) => {}
         }
         Ok(Self::pair(storage, layer, name, version, start, length))
     }

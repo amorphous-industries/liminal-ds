@@ -253,13 +253,17 @@ only the write layer's exact-version index, reads the start event for content
 type and user metadata, then reads the head and lists the durable segments.
 It returns a writer with that durable length and the same version and URI,
 with nothing buffered or pending, plus a reader starting at offset 0 with the
-durable length already announced. Reopening writes nothing. A committed stream
-is `InvalidParameter` for `version`; a deleted stream, absent start event or
-mismatched head identity is `ItemNotFound`. Missing staging, a visible gap or
-a durable length below the head hint is `StagingMissing`. Other storage and
-decoding errors propagate. Bytes appended but not synced by the previous writer
-are lost. An empty `sync` on the new writer returns the durable length without
-I/O; that length can exceed the last one the previous writer saw returned.
+durable length already announced. If the head is missing, reopening writes it
+with the measured durable length before returning; otherwise it writes nothing.
+The head must exist before the writer puts any segments, since `staged_streams`
+classifies segments without a head as orphaned and `purge_staging` removes them.
+A committed stream is `InvalidParameter` for `version`; a deleted stream, absent
+start event or mismatched head identity is `ItemNotFound`. A visible gap or a
+measured length below a present head hint is `StagingMissing`. Storage and
+decoding errors, including errors writing the head, propagate. Bytes appended
+but not synced by the previous writer are lost. An empty `sync` on the new
+writer returns the durable length without I/O; that length can exceed the last
+one the previous writer saw returned.
 
 **Sync rules.** The caller must ensure there is only one writer per stream at
 a time. Failure and cancellation both preserve the pending segment's bytes and
@@ -293,12 +297,25 @@ missing start event is `ItemNotFound`. It then reads the head and verifies a non
 hint minus one. If the hinted segment exists, it anchors a contiguous suffix;
 its predecessors are not scanned. If absent, the reader lists from the start.
 A zero hint also lists from the start. The head can lag or run ahead of the
-segments; only listed segments establish length. A missing head with an existing
-start event, or a gap in the checked span, produces `StagingMissing`.
-If the staged length is shorter than the head hint or staging is missing,
-`durable_length` rechecks the exact-version index once. Publication switches
-to the metadata size; otherwise the original length or error is retained.
-The hint never becomes an authoritative length.
+segments; only listed segments establish length. A gap in the checked span
+produces `StagingMissing`.
+
+Creation writes the start event first: without it, `purge_staging` could treat
+an already-written head as orphaned and remove it. A stream can therefore be
+listed before its head exists. After a missing head GET, the length check lists
+the exact-version index. A committed or deleted version yields `StagingMissing`,
+not an empty length. Otherwise it GETs the start event again, returning
+`ItemNotFound` if it is absent. The index check goes first because hard deletion
+removes the event before removing the deletion marker; `abandon_stream` removes
+the event before removing the head. These checks avoid mistaking a stream being
+removed for a new one. The length check then lists segments from the start:
+it returns zero if there are none, but the writer may already have added one
+since the head GET. Length checks and listings never write a head.
+
+If the staged length is shorter than the head hint or the check returns
+`StagingMissing`, `durable_length` rechecks the exact-version index once.
+Publication switches to the metadata size; otherwise the original length or
+error is retained. The hint never becomes an authoritative length.
 
 **Following.** `follow_stream(uri, from)` returns an independently owned
 `StreamFollower`. Its `next` yields `FollowEvent::Bytes`, `Pending`,
@@ -327,13 +344,15 @@ or the original error. Both conditional rechecks propagate logical deletion.
 
 **Discovery and classification.** `list_uncommitted_streams` merges start events
 across layers and merge-joins them against the ordinary index, including deleted
-versions, to exclude published versions. It includes active writers. Length is
-unavailable when the length check detects missing or malformed staging: only
-`StagingMissing`, `ItemNotFound` and `Serialization` errors from `staged_length`
-map to an absent length; other errors propagate. A numeric length does not
-guarantee that all earlier segments are readable: finding the hinted segment
-skips its predecessors. For example, a hint of 10 and an intact segment `[5,10)`
-can yield length 10 even when `[0,5)` is missing. `stream_status` reports
+versions, to exclude published versions. It includes active writers, and a new
+stream with no head or segments is listed with length zero. If publication and
+staging cleanup occur after the index pass, the entry can still be yielded, but
+without a length. Only `StagingMissing`, `ItemNotFound` and `Serialization`
+errors from `staged_length` map to an absent length; other errors propagate.
+A numeric length does not guarantee that all earlier segments are readable:
+finding the hinted segment skips its predecessors. For example, a hint of 10 and
+an intact segment `[5,10)` can yield length 10 even when `[0,5)` is missing.
+`stream_status` reports
 `Uncommitted`, `Committed` or `Deleted` on the URI's own layer.
 `staged_streams(layer)` classifies one tail at a time using its head identity,
 start event and index on that layer. Every discovered tail gets an exact head
@@ -499,9 +518,9 @@ is a file operation, so the difference between paths matters little.
 | `get_metadata(name)`, latest | 2: LIST of the item's versions → metadata GET on the winning layer |
 | `get_metadata(name, version)` | 1: narrow LIST and metadata GET overlap |
 | `stream(name, version, range)` | `get_metadata` cost, then one ranged data GET per chunk of at most 8 MiB; empty clipped ranges make no data requests |
-| `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
+| `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by index LIST → start-event GET → segment LIST from the beginning. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
-| `reopen_stream` | index LIST → start-event GET → head GET → segment LIST from hint minus one; like `durable_length`, a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. |
+| `reopen_stream` | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment restarts the LIST from the beginning. A lagging hint scans the suffix. With no head, the head GET is followed by index LIST → start-event GET → segment LIST from the beginning → head PUT. |
 | `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and one ranged data GET per chunk of at most 8 MiB, only for unread overlapping bytes. |
 | `read_range`, after commit | index LIST → metadata GET → one ranged data GET per chunk of at most 8 MiB if the range overlaps the payload |
 | Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |

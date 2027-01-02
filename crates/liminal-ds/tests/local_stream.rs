@@ -198,6 +198,40 @@ async fn local_stream_reopen_and_commit() {
 }
 
 #[tokio::test]
+async fn local_stream_reopen_without_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let name = "streams/raw.bin";
+    let (writer, _reader) = store
+        .create_stream(name, binary_type(), json!({}))
+        .await
+        .unwrap();
+    let version = *writer.version();
+    let uri = writer.uri().to_string();
+    drop(writer);
+    let head = dir.path().join(staging_head_key(&version));
+    fs::remove_file(&head).unwrap();
+
+    let mut entries = store.list_uncommitted_streams(None);
+    let entry = entries.try_next().await.unwrap().unwrap();
+    assert_eq!((entry.name.as_str(), entry.version), (name, version));
+    assert_eq!(entry.durable_length, Some(0));
+    assert!(entries.try_next().await.unwrap().is_none());
+    assert_eq!(store.durable_length(&uri).await.unwrap(), 0);
+    assert!(store.read_range(&uri, 0..1).try_next().await.unwrap().is_none());
+    assert!(!head.exists());
+
+    let (mut writer, _reader) = store.reopen_stream(name, &version).await.unwrap();
+    assert!(head.is_file());
+    writer.append(b"resumed");
+    writer.sync().await.unwrap();
+    assert_eq!(store.durable_length(&uri).await.unwrap(), 7);
+    writer.commit().await.unwrap();
+    let (bytes, _, _) = store.get(&uri, None).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"resumed");
+}
+
+#[tokio::test]
 async fn local_stream_reopen_rejections() {
     let dir = tempfile::tempdir().unwrap();
     let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
@@ -720,6 +754,35 @@ async fn local_stream_discovery_and_staging_classification() {
     assert_eq!(store.stream_status(&open_uri).await.unwrap(), StreamStatus::Uncommitted);
     assert_eq!(store.stream_status(&committed_uri).await.unwrap(), StreamStatus::Committed);
     assert_eq!(store.stream_status(&deleted_uri).await.unwrap(), StreamStatus::Deleted);
+}
+
+#[tokio::test]
+async fn local_stream_discovery_during_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    let (_a, _reader_a) = store
+        .create_stream("a", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let (mut b, _reader_b) = store
+        .create_stream("b", binary_type(), json!({}))
+        .await
+        .unwrap();
+    let version = *b.version();
+    b.append(b"published");
+
+    let mut entries = store.list_uncommitted_streams(None);
+    assert_eq!(entries.try_next().await.unwrap().unwrap().name, "a");
+
+    // The listing has already read the index, but the length check has not run for b.
+    b.commit().await.unwrap();
+    fs::remove_dir_all(dir.path().join(staging_prefix(&version))).unwrap();
+    fs::remove_file(dir.path().join(staging_head_key(&version))).unwrap();
+
+    let entry = entries.try_next().await.unwrap().unwrap();
+    assert_eq!((entry.name.as_str(), entry.version), ("b", version));
+    assert_eq!(entry.durable_length, None);
+    assert!(entries.try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]
