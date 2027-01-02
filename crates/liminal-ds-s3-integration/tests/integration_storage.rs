@@ -121,11 +121,10 @@ async fn compose_and_check(store: &dyn Storage, sizes: &[usize]) {
 #[ignore = "requires AWS credentials and the test-liminal-ds S3 bucket"]
 async fn compose_mixed_large_and_small_sources_is_byte_exact() {
     let (store, _) = storage().await;
-    compose_and_check(
-        &store,
-        &[6 * 1024 * 1024, 1024, 1024, 7 * 1024 * 1024, 2 * 1024],
-    )
-    .await;
+    let mut sizes = vec![6 * 1024 * 1024, 1024, 1024, 7 * 1024 * 1024, 2 * 1024];
+    sizes.extend([700 * 1024; 12]);
+    sizes.push(0);
+    compose_and_check(&store, &sizes).await;
 }
 
 #[tokio::test]
