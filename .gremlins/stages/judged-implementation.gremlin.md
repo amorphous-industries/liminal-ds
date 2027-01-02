@@ -64,7 +64,7 @@ Answer two questions about the current checkout:
 
 Look only far enough to recognize the planned deliverables. An equivalent implementation counts. Use a previous verdict only to locate unfinished work from the original plan; ignore any review feedback it contains.
 
-For the second question, read the whole change since the base commit `{diff_base}`, committed and uncommitted: `git diff {diff_base}` (plus `git status` for untracked files). Ignore anything at or before `{diff_base}`. List each user-visible behavior, command, option, public API, key binding, config setting, file or document it adds or changes. Each one must be named or clearly required by the plan. Code that only serves a planned item counts as planned: helpers, refactors the plan asked for, tests of planned behavior, and docs the plan asked to update. These count as unrequested:
+For the second question, first list every changed file since the base commit `{diff_base}`, committed and uncommitted, with `git diff --stat {diff_base}` and `git status` for untracked files. Then run `git diff {diff_base} -- <path>` for each file whose changes you must check against the plan. Ignore anything at or before `{diff_base}`. List each user-visible behavior, command, option, public API, key binding, config setting, file or document it adds or changes. Each one must be named or clearly required by the plan. Code that only serves a planned item counts as planned: helpers, refactors the plan asked for, tests of planned behavior, and docs the plan asked to update. These count as unrequested:
 
 - A feature, command, option, key binding or setting the plan does not mention.
 - A change to existing behavior the plan does not ask for, or one its limits say to keep.

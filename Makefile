@@ -34,9 +34,9 @@ check: lint fmt typecheck ## Run all linters and type-checks
 # ---------------------------------------------------------------------------
 
 rust-test: ## Run Rust unit tests
-	cargo test -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli -p liminal-ds-storage -p liminal-ds-s3-backend -p liminal-ds-local-backend --lib --bins
-	cargo test -p liminal-ds --test local_store --test local_stream
-	cargo test -p liminal-ds-deleter --test local_hard_delete
+	cargo test -q -p liminal-ds -p liminal-ds-deleter -p liminal-ds-cli -p liminal-ds-storage -p liminal-ds-s3-backend -p liminal-ds-local-backend --lib --bins
+	cargo test -q -p liminal-ds --test local_store --test local_stream
+	cargo test -q -p liminal-ds-deleter --test local_hard_delete
 
 feature-check: ## Check Python feature isolation and the local-only CLI build
 	@tree=$$(cargo tree -p liminal-ds-py -e features) || exit $$?; \
@@ -50,7 +50,7 @@ feature-check: ## Check Python feature isolation and the local-only CLI build
 	cargo check -p liminal-ds-cli --no-default-features
 
 python-test: ## Run Python unit tests (requires `make dev` first)
-	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -v
+	cd $(PYTHON_DIR) && python -m pytest tests/test_unit.py -q
 
 integration-test: ## Run integration tests (requires AWS creds + S3 bucket)
 	cargo test -p liminal-ds-s3-integration -p liminal-ds-cli --tests -- --ignored
