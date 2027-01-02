@@ -51,15 +51,22 @@ them.
 To run a targeted Rust test:
 
 ```bash
-cargo test -p liminal-ds --lib -- <test_name>
+cargo test -q -p <crate> --lib <filter>
+cargo test -q -p <crate> --test <file> <filter>
 ```
 
 To run a targeted Python test:
 
 ```bash
 py_dev_env   # only needed if Rust code changed since the last build
-cd crates/liminal-ds-py && python -m pytest tests/test_unit.py -k <name>
+cd crates/liminal-ds-py && python -m pytest tests/test_unit.py -q -k <name>
 ```
+
+`-q` prints a dot per passing test and the full output of each failure. Always pass `-q` and a filter that names the tests for the code you changed.
+
+### Reading a change
+
+First run `git diff --stat` (or `git diff --stat <base>` when there is a base commit) and `git status` for untracked files. Then run `git diff -- <path>` (or `git diff <base> -- <path>`) only for the files you need; never print the whole diff of a change.
 
 ## Batch replacement over iterative edits
 
