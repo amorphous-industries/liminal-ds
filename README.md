@@ -65,7 +65,7 @@ The `objects/` prefix is the **index** of the store. Every committed item versio
 - The `.` between `{name}` and `{version}` is the sole separator. Because versions always begin with `LDS`, a key can be unambiguously split at the last `.LDS` occurrence.
 - `.DELETED` sorts lexicographically after the version tail. Within one layer, a deletion marker wins over a live entry for the same name and version.
 - The `objects/` key is written **last** in a put operation, making it the atomic commit point.
-- Listing all versions of a single item is done by scanning the prefix `objects/{name}.`, which is anchored with a trailing dot to avoid matching items whose names share the same string prefix.
+- Listing all versions of a single item scans `objects/{name}.LDS`. Since names cannot contain `.LDS`, this matches no other item, including `{name}.json`.
 
 **Example keys:**
 
