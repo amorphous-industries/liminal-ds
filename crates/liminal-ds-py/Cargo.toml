@@ -14,7 +14,7 @@ pyo3 = { version = "0.28", features = ["extension-module"] }
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }
 pyo3-log = "0.13"
 tracing = { version = "0.1", features = ["log"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 chrono = "0.4"
 serde_json = "1"
 bytes = "1"
