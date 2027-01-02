@@ -12,27 +12,14 @@ import asyncio
 import datetime
 import uuid
 
+import pandas as pd
+import pyarrow as pa
 import pytest
 import pytest_asyncio
 
 import liminal_ds
 from liminal_ds import get_lineage
 from liminal_ds.lineage import parents_from
-
-try:
-    import pyarrow as pa
-
-    HAS_PYARROW = True
-except ImportError:
-    HAS_PYARROW = False
-
-try:
-    import pandas as pd
-
-    HAS_PANDAS = True
-except ImportError:
-    HAS_PANDAS = False
-
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
@@ -251,7 +238,6 @@ class TestDelete:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestFeather:
     async def test_put_get_feather(self, store):
         batch = pa.record_batch(
@@ -296,7 +282,6 @@ class TestFeather:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
 class TestDataFrame:
     async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
@@ -417,7 +402,6 @@ class TestJsonMethods:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestFeatherMethods:
     async def test_put_get_round_trip(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
@@ -456,7 +440,6 @@ class TestFeatherMethods:
         assert metadata["version"] == meta_v1["version"]
 
 
-@pytest.mark.skipif(not HAS_PANDAS or not HAS_PYARROW, reason="pandas/pyarrow not installed")
 class TestFeatherDataFrameMethods:
     async def test_put_get_dataframe(self, store):
         df = pd.DataFrame({"x": [1, 2, 3], "y": ["a", "b", "c"]})
@@ -556,7 +539,6 @@ class TestPutAutoSerialization:
         data, _ = await store.get("auto/json_bytes")
         assert data == {"raw": True}
 
-    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_put_feather_recordbatch(self, store):
         """put() with content_type='feather' and a RecordBatch auto-serializes."""
         batch = pa.record_batch({"x": [1, 2, 3], "y": [4.0, 5.0, 6.0]})
@@ -567,7 +549,6 @@ class TestPutAutoSerialization:
         assert got_batch.num_rows == 3
         assert got_batch.column_names == ["x", "y"]
 
-    @pytest.mark.skipif(not HAS_PYARROW or not HAS_PANDAS, reason="pyarrow/pandas not installed")
     async def test_put_feather_dataframe(self, store):
         """put() with content_type='feather' and a DataFrame auto-serializes."""
         df = pd.DataFrame({"a": [10, 20], "b": [0.1, 0.2]})
@@ -601,7 +582,6 @@ class TestGetAutoDeserialization:
         assert data == {"key": "value"}
         assert isinstance(data, dict)
 
-    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_get_feather_returns_recordbatch(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
         await store.put_feather("deser/feather", batch)
@@ -670,7 +650,6 @@ class TestMetadataUri:
         assert "uri" in got_meta
         assert got_meta["uri"] == meta["uri"]
 
-    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_put_feather_returns_uri(self, store):
         batch = pa.record_batch({"x": [1, 2, 3]})
         meta = await store.put_feather("items/a", batch)
@@ -1274,7 +1253,6 @@ class TestBatchGetRaw:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
 class TestBatchGetFeather:
     async def test_all_found_returns_tuples(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
@@ -1509,7 +1487,6 @@ class TestBatchGet:
         assert data == b"raw bytes"
         assert meta_dict["name"] == "auto/bin_item"
 
-    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_arrow_item_returns_recordbatch(self, store):
         batch = pa.record_batch({"col": [1, 2, 3]})
         meta = await store.put_feather("auto/arrow_item", batch)
@@ -1522,7 +1499,6 @@ class TestBatchGet:
         assert got.equals(batch)
         assert meta_dict["name"] == "auto/arrow_item"
 
-    @pytest.mark.skipif(not HAS_PYARROW, reason="pyarrow not installed")
     async def test_mixed_types_in_single_batch(self, store):
         meta_json = await store.put_json("auto/mixed_json", {"x": 1})
         meta_bin = await store.put("auto/mixed_bin", b"hello", "binary")
