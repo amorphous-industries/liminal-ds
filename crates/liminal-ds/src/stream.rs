@@ -94,13 +94,23 @@ pub(crate) async fn staged_length(
     version: &LdsVersion,
     uri: &str,
 ) -> Result<(u64, u64), LiminalDsError> {
+    if let Some(length) = staged_length_if_head_exists(storage, name, version, uri).await? {
+        return Ok(length);
+    }
+    require_start_event(storage, name, version).await?;
+    Err(LiminalDsError::StagingMissing { uri: uri.to_string() })
+}
+
+async fn staged_length_if_head_exists(
+    storage: &dyn Storage,
+    name: &str,
+    version: &LdsVersion,
+    uri: &str,
+) -> Result<Option<(u64, u64)>, LiminalDsError> {
     let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
     let bytes = match storage.get(&staging_head_key(version)).await {
         Ok(bytes) => bytes,
-        Err(StorageError::NotFound) => {
-            require_start_event(storage, name, version).await?;
-            return Err(missing());
-        }
+        Err(StorageError::NotFound) => return Ok(None),
         Err(error) => return Err(storage_error(error)),
     };
     let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
@@ -133,7 +143,7 @@ pub(crate) async fn staged_length(
         previous = Some(end);
         first = listing.try_next().await.map_err(storage_error)?;
     }
-    Ok((length, hint))
+    Ok(Some((length, hint)))
 }
 
 pub(crate) fn staged_range<'a>(
@@ -419,18 +429,10 @@ impl StreamWriter {
         content_type: ContentType,
         user_metadata: serde_json::Value,
     ) -> Result<(Self, StreamReader), LiminalDsError> {
-        let (state, receiver) = watch::channel(WriterState::default());
-        let writer = Self {
-            storage,
-            layer,
-            name,
-            version: LdsVersion::new(),
-            start: StreamStart { content_type, user_metadata },
-            buffer: BytesMut::new(),
-            pending: None,
-            length: 0,
-            state,
-        };
+        let (writer, reader) = Self::pair(
+            storage, layer, name, LdsVersion::new(),
+            StreamStart { content_type, user_metadata }, 0,
+        );
         writer
             .storage
             .put(
@@ -440,6 +442,57 @@ impl StreamWriter {
             .await
             .map_err(storage_error)?;
         Self::write_head(writer.storage.as_ref(), &writer.name, &writer.version, 0).await?;
+        Ok((writer, reader))
+    }
+
+    pub(crate) async fn reopen(
+        storage: Arc<dyn Storage>,
+        layer: Layer,
+        name: String,
+        version: LdsVersion,
+    ) -> Result<(Self, StreamReader), LiminalDsError> {
+        match stream_index_status(storage.as_ref(), &name, &version).await? {
+            Some(StreamStatus::Deleted) => {
+                return Err(LiminalDsError::ItemNotFound { name });
+            }
+            Some(StreamStatus::Committed) => {
+                return Err(LiminalDsError::InvalidParameter {
+                    name: "version".into(), reason: "stream is already committed".into(),
+                });
+            }
+            _ => {}
+        }
+        let bytes = storage.get(&stream_event_key(&name, &version)).await
+            .map_err(|error| match error {
+                StorageError::NotFound => LiminalDsError::ItemNotFound { name: name.clone() },
+                other => storage_error(other),
+            })?;
+        let start: StreamStart = serde_json::from_slice(&bytes)?;
+        let uri = LdsUri::absolute(&layer, &name, &version).to_string();
+        let Some((length, hint)) = staged_length_if_head_exists(
+            storage.as_ref(), &name, &version, &uri,
+        ).await? else {
+            return Err(LiminalDsError::StagingMissing { uri });
+        };
+        if length < hint {
+            return Err(LiminalDsError::StagingMissing { uri });
+        }
+        Ok(Self::pair(storage, layer, name, version, start, length))
+    }
+
+    fn pair(
+        storage: Arc<dyn Storage>,
+        layer: Layer,
+        name: String,
+        version: LdsVersion,
+        start: StreamStart,
+        length: u64,
+    ) -> (Self, StreamReader) {
+        let (state, receiver) = watch::channel(WriterState { length, committed: None });
+        let writer = Self {
+            storage, layer, name, version, start,
+            buffer: BytesMut::new(), pending: None, length, state,
+        };
         let reader = StreamReader {
             cursor: StreamCursor::new(
                 Arc::clone(&writer.storage), writer.version, writer.uri().to_string(), 0,
@@ -448,7 +501,7 @@ impl StreamWriter {
             state: receiver,
             committed: None,
         };
-        Ok((writer, reader))
+        (writer, reader)
     }
 
     /// Returns the absolute, versioned URI on the stream's write layer.

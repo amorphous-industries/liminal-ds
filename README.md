@@ -368,7 +368,8 @@ therefore have no fixed outcome count.
 
 #### Append streams (Rust only)
 
-A stream has one writer on one root. Appends stay in memory until `sync`;
+A stream lives on one root and must have only one writer at a time. Appends
+stay in memory until `sync`;
 `commit` publishes an ordinary version. The absolute, versioned URI lets another
 consumer follow durable bytes before or after commit.
 
@@ -403,7 +404,33 @@ while let Some(bytes) = chunks.try_next().await? {
 observed, following uses composed data and no longer needs staging. The paired
 `StreamReader` uses writer notifications (`changed().await`) instead of polling
 the index. Empty syncs do no I/O; failed or cancelled syncs retry the same segment.
-Dropping a writer leaves its stream unpublished, with no reopen/resume API.
+Dropping a writer leaves its stream unpublished. In a later process, once the
+previous writer has stopped, reopen that uncommitted stream on the same write
+root using its saved name and version.
+Once `lds abandon` removes the start event, the stream cannot be reopened.
+
+```rust
+// `version` is the saved LdsVersion of a stream whose writer stopped without
+// committing, not the version committed above.
+let (mut writer, _reader) = store.reopen_stream("logs/run", &version).await?;
+let durable_length = writer.sync().await?; // No I/O; resume input at this offset.
+// Read the next input bytes starting at durable_length, then:
+writer.append(b"next bytes\n");
+let metadata = writer.commit().await?; // Same version and URI.
+```
+
+**Only reopen when you know the previous writer has stopped.** LiminalDS does
+not check, lock or fence writers. A paused writer, or a dead process's request
+still on its way to storage, counts as running. Two writers on one stream can
+silently overwrite each other's synced segments and still commit; leave
+overlapping segments so commit fails; or replace the data of a version the
+other writer has already published. Coordination is the caller's responsibility.
+
+Bytes appended but not synced by the previous writer are lost. Calling `sync`
+on the new writer before appending returns the durable length without I/O,
+telling the caller where to resume. This length can exceed the last length the
+previous writer saw returned. The paired reader starts at offset 0 and can read
+previously synced bytes immediately, without waiting for a new sync.
 
 ### Python
 
@@ -543,6 +570,7 @@ The table below lists all methods available on `LiminalDS`. Rust and Python APIs
 | **Delete** | `delete` | Write a deletion marker for a required, specific version |
 | | `batch_delete` | Stream per-version deletion outcomes for specific versions, all versions of names, and/or prefixes |
 | **Streams (Rust only)** | `create_stream` | Create an unpublished stream on the write layer; returns writer and in-program reader |
+| | `reopen_stream` | Reopen an uncommitted stream by name and version on the write layer; returns writer and reader without writing storage |
 | | `follow_stream` | Follow durable bytes from an offset using an absolute, versioned URI |
 | | `durable_length` | Read durable byte length before or after commit on the URI's root |
 | | `read_range` | Stream raw bytes in a half-open range, clipped to durable bytes; absolute, versioned URI required |
@@ -668,7 +696,7 @@ Grant these actions on the bucket (`s3:ListBucket`) and on the root's keys
 
 | Operation | S3 actions |
 |---|---|
-| Reads: `get`, `stream`, `list`, history, `read_range`, following | `s3:ListBucket`, `s3:GetObject` |
+| Reads: `get`, `stream`, `list`, history, `read_range`, following, `reopen_stream` | `s3:ListBucket`, `s3:GetObject` |
 | Writes: `put`, deletion markers, `create_stream`, `sync` | `s3:PutObject` |
 | Stream `commit` | `s3:PutObject` (multipart upload and part copies), `s3:GetObject` (segment reads and HEADs), `s3:AbortMultipartUpload`, `s3:PutObjectTagging` |
 | Hard delete, `lds purge-staging`, `lds abandon` | `s3:DeleteObject` |

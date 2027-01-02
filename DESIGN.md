@@ -248,10 +248,22 @@ size threshold. `sync` writes one segment, then updates the head and notifies
 the reader. `commit` consumes the writer, flushes pending bytes, streams the
 segments into `compose` at `data/{tail}`, then writes metadata, then the
 zero-byte index key. The result is an ordinary version readable by `get`.
-Dropping the writer does not commit it; there is no reopen/resume API.
+Dropping the writer does not commit it. `reopen_stream(name, version)` checks
+only the write layer's exact-version index, reads the start event for content
+type and user metadata, then reads the head and lists the durable segments.
+It returns a writer with that durable length and the same version and URI,
+with nothing buffered or pending, plus a reader starting at offset 0 with the
+durable length already announced. Reopening writes nothing. A committed stream
+is `InvalidParameter` for `version`; a deleted stream, absent start event or
+mismatched head identity is `ItemNotFound`. Missing staging, a visible gap or
+a durable length below the head hint is `StagingMissing`. Other storage and
+decoding errors propagate. Bytes appended but not synced by the previous writer
+are lost. An empty `sync` on the new writer returns the durable length without
+I/O; that length can exceed the last one the previous writer saw returned.
 
-**Sync rules.** There is one writer per stream. Failure and cancellation both
-preserve the pending segment's bytes and end-offset key. Dropping an in-flight
+**Sync rules.** The caller must ensure there is only one writer per stream at
+a time. Failure and cancellation both preserve the pending segment's bytes and
+end-offset key. Dropping an in-flight
 sync future leaves the writer holding the attempt, which the next sync resumes.
 After an I/O error, the next sync starts a fresh attempt, rewriting the same
 segment before updating the head, even if only the head write failed. Retrying
@@ -259,6 +271,14 @@ uses the same key, without loss or duplication of bytes. Later appends wait for
 a subsequent sync. An empty sync writes nothing, and segments are never empty.
 Writer memory is bounded by bytes buffered since sync plus one pending segment;
 callers choose when to sync.
+
+**Concurrent writers.** Only reopen when the previous writer has stopped. A
+paused writer, or a dead process's request still on its way to storage, counts
+as running. Two writers on one stream can silently overwrite each other's
+synced segments and still commit; leave overlapping segments so commit fails;
+or replace the data of a version the other writer has already published.
+LiminalDS does not check, lock or fence writers: it documents these risks and
+leaves coordination to the caller.
 
 **Why end-offset keys.** Each segment key contains its exclusive end offset,
 zero-padded to 20 decimal digits, so numeric and byte order agree. A LIST with
@@ -480,6 +500,7 @@ is a file operation, so the difference between paths matters little.
 | `stream(name, version, range)` | `get_metadata` cost, then one ranged data GET per chunk of at most 8 MiB; empty clipped ranges make no data requests |
 | `durable_length`, before commit | index LIST → start-event GET → head GET → segment LIST from hint minus one; a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. A length below the hint or `StagingMissing` adds one index recheck, then a metadata GET if published. |
 | `durable_length`, after commit | index LIST → metadata GET |
+| `reopen_stream` | index LIST → start-event GET → head GET → segment LIST from hint minus one; like `durable_length`, a missing hinted segment adds a restart LIST from the beginning. A lagging hint scans the suffix. |
 | `read_range`, before commit | index LIST → start-event GET → seeking segment LIST; one ranged GET per overlapping segment. No head GET or scan of preceding segments. Unfinished staged EOF or `StagingMissing` adds one index recheck; publication adds metadata GET and one ranged data GET per chunk of at most 8 MiB, only for unread overlapping bytes. |
 | `read_range`, after commit | index LIST → metadata GET → one ranged data GET per chunk of at most 8 MiB if the range overlaps the payload |
 | Follower poll, before observing commit | once-only start-event GET; then staging LIST → ranged GET if bytes exist, otherwise exact-version index LIST. Publication adds metadata GET and, if needed, a ranged data GET. |
@@ -527,8 +548,9 @@ Two consequences for callers:
   themselves.
 - **Writer liveness.** A follower cannot tell a slow writer from a dead one.
   `Pending` is not EOF, and uncommitted discovery includes active writers.
-  Abandoning a stream relies on the caller knowing its writer is gone; there
-  is no lease or fencing to make abandonment safe against an active writer.
+  Reopening a stream with `reopen_stream`, like abandoning one, relies on the
+  caller knowing its writer is gone; there is no lease or fencing to make either
+  operation safe against an active writer.
 - **Clock skew.** LDS trusts writers' clocks and offers no ordering across
   machines beyond synchronized clocks. It detects gross skew; it doesn't correct
   it.

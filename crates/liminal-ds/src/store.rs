@@ -370,6 +370,32 @@ impl LiminalDS {
         ).await
     }
 
+    /// Reopens an uncommitted append stream on the write layer, under the same
+    /// version and URI. The reader starts at zero with durable bytes available.
+    ///
+    /// Only reopen when you know the previous writer has stopped. LiminalDS does
+    /// not check, lock or fence. A paused writer, or a dead process's request
+    /// still on its way to storage, counts as running.
+    /// Two writers can silently overwrite each other's synced segments and still
+    /// commit; leave overlapping segments so commit fails; or replace the data
+    /// of a version the other writer has already published.
+    ///
+    /// Bytes appended but not synced by the previous writer are lost. Before
+    /// appending, call `sync` on the new writer: it returns the durable length
+    /// without I/O, telling you where to resume. That length can exceed the last
+    /// one the previous writer saw returned.
+    pub async fn reopen_stream(
+        &self,
+        name: &str,
+        version: &LdsVersion,
+    ) -> Result<(crate::StreamWriter, crate::StreamReader), LiminalDsError> {
+        let (layer_idx, layer) = self.write_target()?;
+        let name = validate_write_target(name, layer)?;
+        crate::StreamWriter::reopen(
+            Arc::clone(&self.storages[layer_idx]), layer.clone(), name, *version,
+        ).await
+    }
+
     /// Follows durable bytes on the layer named by an absolute, versioned URI.
     /// The follower owns its storage handle; callers choose when to call `next`.
     pub fn follow_stream(&self, uri: &str, from: u64) -> Result<crate::StreamFollower, LiminalDsError> {

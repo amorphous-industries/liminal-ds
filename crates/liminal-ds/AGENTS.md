@@ -199,7 +199,24 @@ and concurrency. Rust has no `batch_get` or `put_dataframe` methods.
 - `StagingMissing { uri }` means staging segments are missing or not contiguous
   (also returned when a start event exists without its head). Length checks
   contiguity over the listed suffix; range reads check it over the requested
-  span. No reopening/resuming streams is provided.
+  span.
+- `reopen_stream(name, version)` validates like `create_stream` and reads only
+  the write layer: exact-version index, start event, head and segment listing.
+  It writes nothing and returns a writer under the same version and URI, with
+  the stored content type and user metadata, durable segment length (not the
+  head hint), and nothing buffered or pending. Its paired reader starts at 0
+  with that durable length already announced. An empty `sync` returns the
+  durable length without I/O; it can exceed the last length the previous writer
+  saw returned. Unsynced bytes from the previous writer are lost.
+  A committed stream is `InvalidParameter` with name `version`; a deleted
+  stream, absent start event (including a stream on another layer), or mismatched
+  head identity is `ItemNotFound`. A missing head, visible gap or durable length
+  below the head hint is `StagingMissing`; other storage and decoding errors
+  propagate. The caller must know the previous writer has stopped: LiminalDS
+  does not check, lock or fence writers. A paused writer or an in-flight request
+  from a dead process counts as running. Concurrent writers can silently
+  overwrite each other's synced segments and still commit, leave overlapping
+  segments so commit fails, or replace data the other writer already published.
 
 ### Discovery and staging inspection
 
