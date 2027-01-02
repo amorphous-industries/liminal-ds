@@ -1224,9 +1224,6 @@ impl PyLiminalDS {
 
     /// Fetch and deserialize JSON items concurrently.
     ///
-    /// ``concurrency`` caps in-flight item reads (default 64), not storage
-    /// requests. Each item read may issue multiple overlapping requests.
-    ///
     /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
     /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
     /// against the store's layers.
@@ -1311,9 +1308,6 @@ impl PyLiminalDS {
     }
 
     /// Fetch multiple items concurrently with automatic type-based deserialization.
-    ///
-    /// ``concurrency`` caps in-flight item reads (default 64), not storage
-    /// requests. Each item read may issue multiple overlapping requests.
     ///
     /// Each element of `uris` is an absolute ``lds://`` URI or a relative URI
     /// (``"name"`` or ``"name?version=..."``).  Absolute URIs are resolved
@@ -2102,8 +2096,8 @@ impl PyLdsUri {
 ///     Max hops to follow. ``None`` = full ancestry. ``0`` = seed only.
 /// check_fresh : bool
 ///     When ``True``, calls ``get_history`` per unique item to populate
-///     ``latest_version``. **Warning:** incurs an extra paginated LIST per
-///     unique item per layer.
+///     ``latest_version``. **Warning:** incurs one extra S3 call per
+///     unique item in the graph.
 /// concurrency : int | None
 ///     Cap on in-flight item reads per store. Defaults to 64. Each item read
 ///     may issue multiple overlapping storage requests.
