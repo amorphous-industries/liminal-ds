@@ -520,6 +520,9 @@ class LiminalDS:
     ) -> list[MetadataDict | Exception]:
         """Fetch metadata for multiple items concurrently.
 
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
+
         Returns a list of the same length as *uris*.  Each element is either
         a metadata dict (on success) or an exception object (on per-item failure).
         """
@@ -533,6 +536,9 @@ class LiminalDS:
     ) -> list[tuple[bytes, MetadataDict] | Exception]:
         """Fetch raw bytes for multiple items concurrently.
 
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
+
         Returns a list of the same length as *uris*.  Each element is either
         a ``(bytes, metadata_dict)`` tuple or an exception object.
         """
@@ -545,6 +551,9 @@ class LiminalDS:
         concurrency: int | None = None,
     ) -> list[tuple[Any, MetadataDict] | Exception]:
         """Fetch and decode Feather items concurrently.
+
+        ``concurrency`` caps in-flight item reads (default 64), not storage
+        requests. Each item read may issue multiple overlapping requests.
 
         Returns a list of the same length as *uris*.  Each element is either
         a ``(pyarrow.RecordBatch, metadata_dict)`` tuple or an exception object.
@@ -654,7 +663,8 @@ async def get_lineage(
         ``latest_version``. **Warning:** incurs one extra S3 call per unique
         item in the graph.
     concurrency:
-        Cap on in-flight S3 operations per store. Defaults to 64.
+        Cap on in-flight item reads per store. Defaults to 64. Each item read
+        may issue multiple overlapping storage requests.
 
     Returns
     -------

@@ -376,8 +376,13 @@ impl Storage for S3Storage {
                 .bucket(&self.bucket)
                 .key(self.join_key(key))
                 .send().await.map_err(|e| {
-                    warn!(target: LOG_TARGET, error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get failed");
-                    s3_error(e)
+                    let error = s3_error(e);
+                    if matches!(&error, StorageError::NotFound) {
+                        debug!(target: LOG_TARGET, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get missing key");
+                    } else {
+                        warn!(target: LOG_TARGET, error = %error, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get failed");
+                    }
+                    error
                 })?;
             let data = response.body.collect().await.map_err(|e| {
                 warn!(target: LOG_TARGET, error = %e, elapsed_ms = started.elapsed().as_millis() as u64, "S3 get body failed");

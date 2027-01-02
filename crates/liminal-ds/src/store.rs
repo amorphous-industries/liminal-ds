@@ -729,19 +729,53 @@ impl LiminalDS {
 
     /// Fetch metadata for a single item without downloading the data blob.
     ///
-    /// Scans all layers with last-writer-wins semantics (identical to `get()`).
-    /// Returns `(SystemMetadata, layer_idx)`. Saves exactly one S3 GET vs
-    /// `get()` by skipping the data-blob fetch. When `version` is `None` the
-    /// same `ListObjectsV2` calls are still required to find the newest live version.
-    ///
-    /// `get()` delegates to this method and then fetches the data blob.
+    /// Returns `(SystemMetadata, layer_idx)` with last-writer-wins semantics.
+    /// A known version starts the narrow listing and a metadata GET per layer
+    /// together; only the listing decides liveness and the serving layer.
+    /// A latest read lists the whole history before fetching the winner's
+    /// metadata. Neither path fetches the payload.
     #[instrument(level = "debug", skip(self), fields(name, versioned = version.is_some()))]
     pub async fn get_metadata(
         &self,
         name: &str,
         version: Option<&LdsVersion>,
     ) -> Result<(SystemMetadata, usize), LiminalDsError> {
+        let (_, metadata, layer_idx) = self.read_item(name, version, false).await?;
+        Ok((metadata, layer_idx))
+    }
+
+    /// The index alone selects a live winner. Early GET outcomes are retained
+    /// until that decision, and losing requests are dropped without waiting.
+    async fn read_item(
+        &self,
+        name: &str,
+        version: Option<&LdsVersion>,
+        payload: bool,
+    ) -> Result<(Option<Bytes>, SystemMetadata, usize), LiminalDsError> {
+        use std::future::Future;
+        use futures_util::future::{maybe_done, poll_fn};
+
         let (name, effective_version) = resolve_read_target(name, version, &self.layers)?;
+        let fetch = |layer_idx, version: LdsVersion| {
+            let name = &name;
+            (
+                maybe_done(Box::pin(async move {
+                    self.get_object_bytes(layer_idx, &metadata_key(&version), name).await
+                })),
+                maybe_done(Box::pin(async move {
+                    if payload {
+                        self.get_object_bytes(layer_idx, &data_key(&version), name).await.map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })),
+            )
+        };
+        let mut requests: Vec<_> = effective_version.as_ref().map(|version| {
+            (0..self.layers.len())
+                .map(|layer_idx| fetch(layer_idx, *version))
+                .collect()
+        }).unwrap_or_default();
 
         // Build the S3 prefix: narrow to a single version if specified,
         // or all versions for latest-version resolution.
@@ -757,44 +791,72 @@ impl LiminalDS {
         // For specific version: the stream should yield exactly one entry
         // (or its deletion marker). For latest: consume to the end and
         // take the last live entry (highest live version wins via sorted merge).
-        let winning = if effective_version.is_some() {
-            // Specific version: take the first (and only) deduped entry.
-            stream.next().await
-        } else {
-            // Latest version: consume the entire stream, keep the last live entry.
-            let mut last = None;
-            while let Some(result) = stream.next().await {
-                let (entry, layer_idx) = result?;
-                if !entry.is_deleted {
-                    last = Some(Ok((entry, layer_idx)));
+        let listing = async {
+            let winning = if effective_version.is_some() {
+                // Specific version: take the first (and only) deduped entry.
+                stream.next().await
+            } else {
+                // Latest version: consume the history, retaining one live entry.
+                let mut last = None;
+                while let Some(result) = stream.next().await {
+                    let (entry, layer_idx) = result?;
+                    if !entry.is_deleted {
+                        last = Some(Ok((entry, layer_idx)));
+                    }
                 }
+                last
+            };
+
+            let (entry, layer_idx) = match winning {
+                Some(result) => result?,
+                None => return Err(LiminalDsError::ItemNotFound { name: name.clone() }),
+            };
+            if entry.is_deleted {
+                debug!(name = %name, "version is a deletion marker");
+                return Err(LiminalDsError::ItemNotFound { name: name.clone() });
             }
-            last
+            Ok((entry, layer_idx))
         };
+        futures_util::pin_mut!(listing);
+        let (entry, layer_idx) = poll_fn(|cx| {
+            // Poll all GETs regardless of their outcomes. Only the listing can
+            // authorize returning one; cancellation stays inside this future.
+            for (metadata_request, data_request) in &mut requests {
+                let _ = Pin::new(metadata_request).poll(cx);
+                let _ = Pin::new(data_request).poll(cx);
+            }
+            listing.as_mut().poll(cx)
+        }).await?;
 
-        let (entry, layer_idx) = match winning {
-            Some(result) => result?,
-            None => return Err(LiminalDsError::ItemNotFound { name }),
+        let (mut metadata_request, mut data_request) = if effective_version.is_some() {
+            let winner = requests.swap_remove(layer_idx);
+            drop(requests);
+            winner
+        } else {
+            fetch(layer_idx, entry.version)
         };
-
-        if entry.is_deleted {
-            debug!(name = %name, "version is a deletion marker");
-            return Err(LiminalDsError::ItemNotFound { name });
-        }
-
-        // Fetch the metadata blob for the winning entry.
-        let metadata_bytes =
-            self.get_object_bytes(layer_idx, &metadata_key(&entry.version), &name).await?;
+        poll_fn(|cx| {
+            let _ = Pin::new(&mut data_request).poll(cx);
+            Pin::new(&mut metadata_request).poll(cx)
+        }).await;
+        let metadata_bytes = Pin::new(&mut metadata_request)
+            .take_output().expect("completed metadata read")?;
+        // Metadata fetch and decoding errors cancel the payload request.
         let metadata: SystemMetadata = serde_json::from_slice(&metadata_bytes)?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata resolved");
-        Ok((metadata, layer_idx))
+        (&mut data_request).await;
+        let data = Pin::new(&mut data_request).take_output().expect("completed payload read")?;
+        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "read_item resolved");
+        Ok((data, metadata, layer_idx))
     }
 
     /// Retrieves a specific version of `name`, or the latest version if
     /// `version` is `None`.
     ///
     /// Returns the raw data bytes, the associated `SystemMetadata`, and the
-    /// index of the layer the item was found on.
+    /// index of the layer the item was found on. For known versions, listing,
+    /// metadata and payload requests start together on every layer, but only
+    /// the listing selects the live winner. For latest reads, the whole history
+    /// is listed first, then the winner's metadata and payload are fetched together.
     #[instrument(level = "debug", skip(self), fields(name))]
     pub async fn get(
         &self,
@@ -803,13 +865,8 @@ impl LiminalDS {
     ) -> Result<(Bytes, SystemMetadata, usize), LiminalDsError> {
         let get_start = Instant::now();
 
-        let t = Instant::now();
-        let (meta, layer_idx) = self.get_metadata(name, version).await?;
-        debug!(elapsed_ms = t.elapsed().as_millis() as u64, "get_metadata");
-
-        let data = self
-            .get_object_bytes(layer_idx, &data_key(&meta.version), name)
-            .await?;
+        let (data, meta, layer_idx) = self.read_item(name, version, true).await?;
+        let data = data.expect("payload requested");
 
         info!(%name, total_ms = get_start.elapsed().as_millis() as u64, data_size = data.len(), "get succeeded");
         Ok((data, meta, layer_idx))
@@ -1420,9 +1477,9 @@ impl LiminalDS {
     /// the same order as the input slice. One failed item does not abort the
     /// batch — its slot holds an `Err`.
     ///
-    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64 — `get_metadata` is I/O-bound (S3 GET), so a value far above the
-    /// CPU core count is appropriate. Must be >= 1.
+    /// `concurrency` caps in-flight item reads, each of which may issue several
+    /// storage requests. Defaults to 64 — reads are I/O-bound, so a value far
+    /// above the CPU core count is appropriate. Must be >= 1.
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_metadata(
         &self,
@@ -1479,8 +1536,8 @@ impl LiminalDS {
     /// Returns `UnsupportedContentType` for any item whose stored content type
     /// is not Feather.
     ///
-    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64. Panics if `concurrency` is `Some(0)`.
+    /// `concurrency` caps in-flight item reads, each of which may issue several
+    /// storage requests. Defaults to 64. Panics if `concurrency` is `Some(0)`.
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_feather(
         &self,
@@ -1534,8 +1591,8 @@ impl LiminalDS {
     /// the same order as the input slice. One failed item does not abort the
     /// batch — its slot holds an `Err`.
     ///
-    /// `concurrency` caps the number of in-flight S3 operations. Defaults to
-    /// 64. Panics if `concurrency` is `Some(0)`.
+    /// `concurrency` caps in-flight item reads, each of which may issue several
+    /// storage requests. Defaults to 64. Panics if `concurrency` is `Some(0)`.
     #[instrument(level = "debug", skip(self, items), fields(batch_size = items.len(), concurrency))]
     pub async fn batch_get_raw(
         &self,
@@ -1745,7 +1802,8 @@ impl<T: MergeEntry> Ord for HeapItem<T> {
 ///
 /// Each input stream must yield `(entry, layer_idx)` pairs in byte order of
 /// directory prefixes or leaf index keys through the version. Directories and
-/// leaves are merged together, with one head per layer.
+/// leaves are merged together, with one head per layer. First entries from
+/// all layers are requested concurrently.
 fn kway_merge<'a, T: MergeEntry + 'a>(
     streams: Vec<Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>>>,
 ) -> Pin<Box<dyn Stream<Item = Result<(T, usize), LiminalDsError>> + Send + 'a>> {
@@ -1753,13 +1811,17 @@ fn kway_merge<'a, T: MergeEntry + 'a>(
         let mut streams = streams;
         let mut heap = BinaryHeap::new();
 
-        // Seed the heap with the first item from each stream.
-        for (stream_idx, s) in streams.iter_mut().enumerate() {
-            if let Some(result) = s.next().await {
-                let (entry, layer_idx) = result?;
+        // Seed concurrently, retaining at most one head per layer.
+        let mut heads = streams.iter_mut().enumerate().map(|(stream_idx, s)| async move {
+            Ok::<_, LiminalDsError>((stream_idx, s.next().await.transpose()?))
+        }).collect::<stream::FuturesUnordered<_>>();
+        while let Some(result) = heads.next().await {
+            let (stream_idx, head) = result?;
+            if let Some((entry, layer_idx)) = head {
                 heap.push(HeapItem { entry, layer_idx, stream_idx });
             }
         }
+        drop(heads);
 
         while let Some(HeapItem { entry, layer_idx, stream_idx }) = heap.pop() {
             // Pull the next item from the same stream to maintain the heap invariant.
@@ -2029,7 +2091,8 @@ async fn resolve_seed(
 /// - `check_fresh` — when `true`, calls `get_history` per unique item to
 ///   populate `latest_version`. **Warning:** this incurs one extra S3
 ///   `get_history` call per unique item in the graph.
-/// - `concurrency` — cap on in-flight S3 operations per store. Defaults to 64.
+/// - `concurrency` — cap on in-flight item reads per store. Each read may issue
+///   several storage requests. Defaults to 64.
 ///   Must be >= 1.
 ///
 /// # Errors
@@ -2325,6 +2388,182 @@ mod tests {
     use super::*;
 
     use futures_util::{future::BoxFuture, stream::BoxStream};
+
+    #[tokio::test]
+    async fn get_overlaps_layer_io_and_preserves_resolution() {
+        use liminal_ds_storage::{ServiceTime, StorageObject};
+        use std::time::Duration;
+        use tokio::sync::Barrier;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            KnownLowerVersion,
+            UpperDeletion,
+            Latest,
+        }
+
+        struct Gates {
+            case: Case,
+            requests: Barrier,
+            listings_done: AtomicUsize,
+            gets: AtomicUsize,
+            payloads: Barrier,
+        }
+
+        struct GatedStorage {
+            inner: Arc<dyn Storage>,
+            gates: Arc<Gates>,
+        }
+
+        impl Storage for GatedStorage {
+            fn service_time(&self) -> BoxFuture<'_, Result<Option<ServiceTime>, StorageError>> {
+                self.inner.service_time()
+            }
+
+            fn put<'a>(&'a self, key: &'a str, data: Bytes) -> BoxFuture<'a, Result<(), StorageError>> {
+                self.inner.put(key, data)
+            }
+
+            fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+                Box::pin(async move {
+                    self.gates.gets.fetch_add(1, Ordering::SeqCst);
+                    match self.gates.case {
+                        Case::KnownLowerVersion => {
+                            // Two listings plus metadata and payload in both layers
+                            // must all be polled before any request can finish.
+                            self.gates.requests.wait().await;
+                        }
+                        Case::UpperDeletion => {
+                            // A tombstone must resolve without waiting for any GET.
+                            return std::future::pending().await;
+                        }
+                        Case::Latest => {
+                            assert_eq!(self.gates.listings_done.load(Ordering::SeqCst), 2,
+                                "GET started before both listings finished");
+                            self.gates.payloads.wait().await;
+                        }
+                    }
+                    self.inner.get(key).await
+                })
+            }
+
+            fn get_range<'a>(
+                &'a self,
+                key: &'a str,
+                range: Range<u64>,
+            ) -> BoxFuture<'a, Result<Bytes, StorageError>> {
+                self.inner.get_range(key, range)
+            }
+
+            fn compose<'a>(
+                &'a self,
+                dest: &'a str,
+                sources: BoxStream<'a, Result<StorageObject, StorageError>>,
+            ) -> BoxFuture<'a, Result<(), StorageError>> {
+                self.inner.compose(dest, sources)
+            }
+
+            fn tag_disposable<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+                self.inner.tag_disposable(key)
+            }
+
+            fn list<'a>(
+                &'a self,
+                prefix: &'a str,
+                start_after: Option<&'a str>,
+            ) -> BoxStream<'a, Result<StorageObject, StorageError>> {
+                Box::pin(try_stream! {
+                    self.gates.requests.wait().await;
+                    let mut listing = self.inner.list(prefix, start_after);
+                    while let Some(object) = listing.next().await {
+                        yield object?;
+                    }
+                    if matches!(self.gates.case, Case::Latest) {
+                        self.gates.listings_done.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            }
+
+            fn list_delimited<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxStream<'a, Result<StorageEntry, StorageError>> {
+                self.inner.list_delimited(prefix)
+            }
+        }
+
+        for case in [Case::KnownLowerVersion, Case::UpperDeletion, Case::Latest] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut layers = Vec::new();
+            let mut locals = Vec::new();
+            let name = "gated/item";
+            let version = make_entry(name, 20, false).version;
+            let older = make_entry(name, 10, false).version;
+            let expected_data = Bytes::from_static(b"lower payload");
+            let expected_metadata = SystemMetadata::new(
+                name.to_owned(), version, expected_data.len() as u64,
+                ContentType::Binary { mime_type: "application/octet-stream".into() },
+                serde_json::json!({"layer": "lower"}),
+            );
+
+            for layer_idx in 0..2 {
+                let path = directory.path().join(format!("layer-{layer_idx}"));
+                let local = Arc::new(LocalStorage::new(path.to_str().unwrap()));
+                layers.push(Layer::parse(&format!("file://{}", path.display())).unwrap());
+                if layer_idx == 0 {
+                    local.put(&data_key(&version), expected_data.clone()).await.unwrap();
+                    publish_version(local.as_ref(), &expected_metadata,
+                        Bytes::from(serde_json::to_vec(&expected_metadata).unwrap()))
+                        .await.unwrap();
+                } else if matches!(case, Case::UpperDeletion) {
+                    local.put(&deletion_key(name, &version), Bytes::new()).await.unwrap();
+                } else {
+                    // The upper layer is populated, but cannot win this read.
+                    let metadata = SystemMetadata::new(
+                        name.to_owned(), older, 5,
+                        ContentType::Binary { mime_type: "application/octet-stream".into() },
+                        serde_json::json!({"layer": "upper"}),
+                    );
+                    local.put(&data_key(&older), Bytes::from_static(b"older")).await.unwrap();
+                    publish_version(local.as_ref(), &metadata,
+                        Bytes::from(serde_json::to_vec(&metadata).unwrap()))
+                        .await.unwrap();
+                }
+                locals.push(local);
+            }
+
+            let gates = Arc::new(Gates {
+                case,
+                requests: Barrier::new(if matches!(case, Case::KnownLowerVersion) { 6 } else { 2 }),
+                listings_done: AtomicUsize::new(0),
+                gets: AtomicUsize::new(0),
+                payloads: Barrier::new(2),
+            });
+            let storages = locals.into_iter().map(|local| {
+                Arc::new(GatedStorage { inner: local, gates: gates.clone() }) as Arc<dyn Storage>
+            }).collect();
+            let store = LiminalDS::from_storages(layers, storages);
+            let requested_version = if matches!(case, Case::Latest) { None } else { Some(&version) };
+            let result = tokio::time::timeout(
+                Duration::from_secs(5), store.get(name, requested_version),
+            ).await.unwrap_or_else(|_| panic!("{case:?}: read did not complete through I/O gates"));
+
+            if matches!(case, Case::UpperDeletion) {
+                assert!(matches!(result, Err(LiminalDsError::ItemNotFound { name: missing }) if missing == name),
+                    "{case:?}: expected tombstone to win");
+                assert_eq!(gates.gets.load(Ordering::SeqCst), 4,
+                    "all GETs started and remained unanswered");
+            } else {
+                let (data, metadata, layer_idx) = result.unwrap();
+                assert_eq!(data, expected_data, "{case:?}");
+                assert_eq!(serde_json::to_value(metadata).unwrap(),
+                    serde_json::to_value(&expected_metadata).unwrap(), "{case:?}");
+                assert_eq!(layer_idx, 0, "{case:?}");
+                assert_eq!(gates.gets.load(Ordering::SeqCst),
+                    if matches!(case, Case::Latest) { 2 } else { 4 }, "{case:?}");
+            }
+        }
+    }
 
     struct StubStorage;
 
