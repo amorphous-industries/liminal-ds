@@ -406,11 +406,12 @@ observed, following uses composed data and no longer needs staging. The paired
 the index. Empty syncs do no I/O; failed or cancelled syncs retry the same segment.
 Dropping a writer leaves its stream unpublished. In a later process, once the
 previous writer has stopped, reopen that uncommitted stream on the same write
-root using its saved name and version:
+root using its saved name and version.
+Once `lds abandon` removes the start event, the stream cannot be reopened.
 
 ```rust
-// `version` is the saved LdsVersion of an abandoned, uncommitted stream,
-// not the version already committed in the example above.
+// `version` is the saved LdsVersion of a stream whose writer stopped without
+// committing, not the version committed above.
 let (mut writer, _reader) = store.reopen_stream("logs/run", &version).await?;
 let durable_length = writer.sync().await?; // No I/O; resume input at this offset.
 // Read the next input bytes starting at durable_length, then:

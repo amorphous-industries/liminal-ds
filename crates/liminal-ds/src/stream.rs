@@ -94,13 +94,23 @@ pub(crate) async fn staged_length(
     version: &LdsVersion,
     uri: &str,
 ) -> Result<(u64, u64), LiminalDsError> {
+    if let Some(length) = staged_length_if_head_exists(storage, name, version, uri).await? {
+        return Ok(length);
+    }
+    require_start_event(storage, name, version).await?;
+    Err(LiminalDsError::StagingMissing { uri: uri.to_string() })
+}
+
+async fn staged_length_if_head_exists(
+    storage: &dyn Storage,
+    name: &str,
+    version: &LdsVersion,
+    uri: &str,
+) -> Result<Option<(u64, u64)>, LiminalDsError> {
     let missing = || LiminalDsError::StagingMissing { uri: uri.to_string() };
     let bytes = match storage.get(&staging_head_key(version)).await {
         Ok(bytes) => bytes,
-        Err(StorageError::NotFound) => {
-            require_start_event(storage, name, version).await?;
-            return Err(missing());
-        }
+        Err(StorageError::NotFound) => return Ok(None),
         Err(error) => return Err(storage_error(error)),
     };
     let head: Head<String, LdsVersion> = serde_json::from_slice(&bytes)?;
@@ -133,7 +143,7 @@ pub(crate) async fn staged_length(
         previous = Some(end);
         first = listing.try_next().await.map_err(storage_error)?;
     }
-    Ok((length, hint))
+    Ok(Some((length, hint)))
 }
 
 pub(crate) fn staged_range<'a>(
@@ -459,7 +469,11 @@ impl StreamWriter {
             })?;
         let start: StreamStart = serde_json::from_slice(&bytes)?;
         let uri = LdsUri::absolute(&layer, &name, &version).to_string();
-        let (length, hint) = staged_length(storage.as_ref(), &name, &version, &uri).await?;
+        let Some((length, hint)) = staged_length_if_head_exists(
+            storage.as_ref(), &name, &version, &uri,
+        ).await? else {
+            return Err(LiminalDsError::StagingMissing { uri });
+        };
         if length < hint {
             return Err(LiminalDsError::StagingMissing { uri });
         }
