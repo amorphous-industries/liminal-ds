@@ -145,6 +145,105 @@ async fn local_stream_sync_and_commit_round_trip() {
 }
 
 #[tokio::test]
+async fn local_stream_reopen_and_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = file_root(&dir);
+    let store = LiminalDS::new(vec![root.clone()]).await.unwrap();
+    let name = "reopened/raw.bin";
+    let content_type = ContentType::Binary { mime_type: "application/x-stream-test".into() };
+    let user_metadata = json!({"owner": "reopen-test"});
+    let (mut writer, _reader) = store
+        .create_stream(name, content_type.clone(), user_metadata.clone())
+        .await.unwrap();
+    let version = *writer.version();
+    let uri = writer.uri().to_string();
+    let mut follower = store.follow_stream(&uri, 0).unwrap();
+    for segment in [b"first-".as_slice(), b"second".as_slice()] {
+        writer.append(segment);
+        writer.sync().await.unwrap();
+        match follower.next().await.unwrap() {
+            FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), segment),
+            _ => panic!("expected original synced bytes"),
+        }
+    }
+    writer.append(b"unsynced");
+    drop(writer);
+    fs::write(
+        dir.path().join(staging_head_key(&version)),
+        serde_json::to_vec(&json!({"name": name, "version": version, "length": 6})).unwrap(),
+    ).unwrap();
+
+    let reopened = LiminalDS::new(vec![root]).await.unwrap();
+    let (mut writer, mut reader) = reopened.reopen_stream(name, &version).await.unwrap();
+    // Reading before even an empty sync proves that existing bytes are announced.
+    match reader.next().await.unwrap() {
+        FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), b"first-"),
+        _ => panic!("expected bytes synced before reopen"),
+    }
+    assert_eq!(writer.sync().await.unwrap(), 12);
+    assert_eq!(*writer.version(), version);
+    assert_eq!(writer.uri().to_string(), uri);
+    writer.append(b"-new");
+    assert_eq!(writer.sync().await.unwrap(), 16);
+    match follower.next().await.unwrap() {
+        FollowEvent::Bytes(bytes) => assert_eq!(bytes.as_ref(), b"-new"),
+        _ => panic!("expected bytes synced after reopen"),
+    }
+    writer.commit().await.unwrap();
+    let (bytes, metadata, _) = reopened.get(&uri, None).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"first-second-new");
+    assert_eq!(metadata.version, version);
+    assert_eq!(metadata.content_type, content_type);
+    assert_eq!(metadata.user_metadata, user_metadata);
+}
+
+#[tokio::test]
+async fn local_stream_reopen_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
+    for (name, expected) in [
+        ("committed", "InvalidParameter"),
+        ("deleted", "ItemNotFound"),
+        ("never-created", "ItemNotFound"),
+        ("missing-segment", "StagingMissing"),
+    ] {
+        let version = if name == "never-created" {
+            LdsVersion::new()
+        } else {
+            let (mut writer, _reader) = store
+                .create_stream(name, binary_type(), json!({}))
+                .await.unwrap();
+            let version = *writer.version();
+            writer.append(b"first");
+            writer.sync().await.unwrap();
+            writer.append(b"last");
+            writer.sync().await.unwrap();
+            if name == "missing-segment" {
+                drop(writer);
+                fs::remove_file(dir.path().join(staging_segment_key(&version, 9))).unwrap();
+            } else {
+                writer.commit().await.unwrap();
+                if name == "deleted" {
+                    store.delete(name, &version).await.unwrap();
+                }
+            }
+            version
+        };
+        let error = match store.reopen_stream(name, &version).await {
+            Err(error) => error,
+            Ok(_) => panic!("expected {expected} for {name}"),
+        };
+        assert!(match (expected, error) {
+            ("InvalidParameter", LiminalDsError::InvalidParameter { name, reason }) =>
+                name == "version" && reason.contains("already committed"),
+            ("ItemNotFound", LiminalDsError::ItemNotFound { .. }) => true,
+            ("StagingMissing", LiminalDsError::StagingMissing { .. }) => true,
+            _ => false,
+        }, "expected {expected} for {name}");
+    }
+}
+
+#[tokio::test]
 async fn local_stream_follow_with_reader_notifications() {
     let dir = tempfile::tempdir().unwrap();
     let store = LiminalDS::new(vec![file_root(&dir)]).await.unwrap();
